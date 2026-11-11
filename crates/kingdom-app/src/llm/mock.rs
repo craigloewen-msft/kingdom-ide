@@ -903,4 +903,38 @@ mod tests {
             draft.body
         );
     }
+
+    /// A fix plan opens carrying its review's whole conversation -- deeds,
+    /// findings and all -- so the mock must read it as the start of a
+    /// proposing conversation, not as a review to carry on with. It is told
+    /// apart by what it is offered (no `submit_review`) and where it works.
+    #[tokio::test]
+    async fn a_fix_carrying_its_reviews_history_proposes_rather_than_reviews() {
+        use kingdom_core::{Message, ToolCall, ToolOutcome};
+
+        let mut look = ToolCall::started("mock-review-look-1", "bash", serde_json::json!({}));
+        look.outcome = Some(ToolOutcome::done("abc123 Fix login"));
+        let mut submitted =
+            ToolCall::started("mock-review-1", "submit_review", serde_json::json!({}));
+        submitted.outcome = Some(ToolOutcome::done("Findings handed to the user."));
+
+        let mut fixing = brief("Review pull request #42");
+        fixing.turns.extend([
+            Turn::Tool(look),
+            Turn::Tool(submitted),
+            Turn::Message(Message::new(
+                Speaker::User,
+                "Now fix what your review found.",
+            )),
+        ]);
+        fixing.system_prompt.workspace = format!("Pull request #42. {FIXING_MARK}");
+        fixing.tools = crate::llm::ToolSpec::all(kingdom_core::Permissions::Propose);
+
+        let answer = MockModel.take_turn(&fixing).await.unwrap();
+        let Reply::Acts(acts) = answer.reply else {
+            panic!("expected the draft-and-propose pair");
+        };
+        let tools: Vec<&str> = acts.calls.iter().map(|a| a.tool.as_str()).collect();
+        assert_eq!(tools, ["patch", "propose_plan"]);
+    }
 }

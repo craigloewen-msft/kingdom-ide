@@ -883,10 +883,12 @@ pub async fn begin_review(
 ///
 /// The review is left exactly as it was -- read-only, its findings standing --
 /// and a **new** plan is opened beside it: an ordinary one, under
-/// [`kingdom_core::Permissions::Propose`], whose first message is the
-/// findings. It proposes, the King approves, it works; finishing it pushes the
-/// work to the pull request rather than merging it locally. See
-/// `worktree::push_fix`.
+/// [`kingdom_core::Permissions::Propose`]. It inherits the review's
+/// conversation, with the directive to fix as the user's next message (see
+/// [`Plan::opened_from_review`]), so the model starts with everything it
+/// already read and ran rather than learning it again. It proposes, the King
+/// approves, it works; finishing it pushes the work to the pull request rather
+/// than merging it locally. See `worktree::push_fix`.
 ///
 /// The pull request is read again, for `begin_review`'s reason and one more:
 /// whether it can be pushed to at all. A fork closed to maintainers is refused
@@ -896,7 +898,7 @@ pub async fn begin_fix(review: String) -> Result<Plan, ServerFnError> {
     use kingdom_core::{ModelChoice, NoteKind, PullRequestRef, WorkspaceMode};
 
     let review_id = PlanId::new(review);
-    let (city_id, city_root, pr, findings, choice, isolation, mounts) = {
+    let (reviewing, city_root, pr, findings) = {
         let kingdom = lock()?;
         let Some(reviewing) = kingdom.plan(&review_id) else {
             return Err(ServerFnError::new(
@@ -917,15 +919,27 @@ pub async fn begin_fix(review: String) -> Result<Plan, ServerFnError> {
             return Err(ServerFnError::new("That review's city is gone."));
         };
         (
-            reviewing.city.clone(),
+            // The whole plan, because its conversation is what the fix
+            // inherits. A snapshot: anything said in the review after this
+            // moment stays with the review.
+            reviewing.clone(),
             std::path::Path::new(&kingdom.root).join(&city.path),
             pr.clone(),
             findings,
-            ModelChoice::new(reviewing.model.clone(), reviewing.effort),
-            reviewing.isolation,
-            reviewing.mounts.clone(),
         )
     };
+    let choice = ModelChoice::new(reviewing.model.clone(), reviewing.effort);
+    let isolation = reviewing.isolation;
+    let mounts = reviewing.mounts.clone();
+
+    // Refused here, before a worktree is cut, rather than by
+    // `Plan::opened_from_review` after one already stands with no plan to own
+    // it.
+    if reviewing.mid_turn() {
+        return Err(ServerFnError::new(
+            "The review is still working. Wait for it to finish before fixing its findings.",
+        ));
+    }
 
     if isolation.is_isolated() {
         crate::namespaces::availability().map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -941,6 +955,8 @@ pub async fn begin_fix(review: String) -> Result<Plan, ServerFnError> {
         return Err(ServerFnError::new(why));
     }
 
+    // The review's own model, so the reasoning it carries over was signed by
+    // the model that will read it back.
     let choice = crate::llm::catalogue::catalogue()
         .await
         .resolve(Some(&choice));
@@ -953,15 +969,21 @@ pub async fn begin_fix(review: String) -> Result<Plan, ServerFnError> {
     };
 
     let plan_id = PlanId::new(format!("plan-{}", next_plan_number()));
-    let mut plan = Plan::opened(
+    let plan = Plan::opened_from_review(
         plan_id.clone(),
-        city_id,
-        kingdom_core::pull_request::fix_prompt(&checked_out, &findings),
+        &reviewing,
+        kingdom_core::pull_request::fix_prompt(
+            &pr,
+            &checked_out,
+            &reviewing.workspace.path,
+            &findings,
+        ),
+        kingdom_core::pull_request::fix_title(&checked_out),
         &choice,
         workspace,
         isolation,
-    );
-    plan.title = kingdom_core::pull_request::fix_title(&checked_out);
+    )
+    .map_err(ServerFnError::new)?;
     let plan = open_plan(plan, mounts)?;
 
     // The review says where its findings went, so the two can be found from

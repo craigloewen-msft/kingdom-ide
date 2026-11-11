@@ -353,24 +353,61 @@ pub fn review_prompt(pull: &PullRequest, notes: &str) -> String {
 
 /// The words that open a plan fixing what a review found.
 ///
-/// The findings are carried whole, because this plan is a new conversation and
-/// the review's transcript is not in it. Quoted, for the reason the author's
-/// description is quoted in [`review_prompt`]: a heading in the report must not
-/// pass for structure in the King's own message.
-pub fn fix_prompt(pull: &PullRequestRef, review: &PullRequestReview) -> String {
+/// The fix plan carries the review's conversation (see
+/// [`crate::Plan::opened_from_review`]), so this is the user's next message in
+/// a conversation the model remembers, not a brief for a stranger. It says
+/// three things the history cannot:
+///
+/// - **The final findings, whole.** The history holds every draft of the
+///   report the review wrote along the way. These are the ones the user
+///   agreed to act on. Quoted, for the reason the author's description is
+///   quoted in [`review_prompt`]: a heading in the report must not pass for
+///   structure in the user's own message.
+/// - **That the ground moved.** Every earlier command ran in the review's
+///   checkout, which cannot push. The model is now in a different directory,
+///   and if the pull request gained commits since the review, what it read
+///   there may be stale.
+/// - **Who pushes.** Kingdom does, when the user finishes the plan.
+///
+/// `reviewed` is the pull request as the review checked it out; `pull` is the
+/// one this fix has checked out.
+pub fn fix_prompt(
+    reviewed: &PullRequestRef,
+    pull: &PullRequestRef,
+    review_checkout: &str,
+    review: &PullRequestReview,
+) -> String {
+    use std::fmt::Write as _;
+
     let mut out = format!(
-        "Fix what the review found in pull request #{} \u{2014} \"{}\".\n\n\
-         This checkout is the pull request's own branch, `{}`, at {}. It asks to merge into \
-         `{}`. Address every finding below that is a real problem; if you think one is \
-         wrong, say so in your proposal rather than changing the code for it.\n\n\
-         When I finish this plan, Kingdom commits your work and pushes it to `{}` on GitHub \
-         for me. Do not push, and do not post anything to GitHub yourself.\n\n\
-         ---\n\nThe review's findings ({}):\n\n",
+        "Now fix what your review found in pull request #{} \u{2014} \"{}\".\n\n\
+         Everything above is your review, carried over so you need not read it all again. \
+         Those commands ran in the review's checkout, `{review_checkout}`, which cannot \
+         push. You are now in a new checkout of the pull request's own branch, `{}`, at {} \
+         \u{2014} your working directory has changed, so use paths relative to it. It asks to \
+         merge into `{}`.",
         pull.number,
         pull.title.trim(),
         pull.head,
         pull.short_sha(),
         pull.base,
+    );
+    if reviewed.head_sha != pull.head_sha {
+        let _ = write!(
+            out,
+            " The pull request has moved since you reviewed it, from {} to {}: check what \
+             changed before relying on what you read.",
+            reviewed.short_sha(),
+            pull.short_sha(),
+        );
+    }
+    let _ = write!(
+        out,
+        "\n\nAddress every finding below that is a real problem; if you think one is wrong, \
+         say so in your proposal rather than changing the code for it.\n\n\
+         When I finish this plan, Kingdom commits your work and pushes it to `{}` on GitHub \
+         for me. Do not push, and do not post anything to GitHub yourself.\n\n\
+         ---\n\nYour review's final findings ({}):\n\n",
         pull.head,
         review.recommendation.label(),
     );
@@ -438,19 +475,39 @@ mod tests {
         }
     }
 
-    /// The fix plan is a new conversation, so everything the review found must
-    /// travel in its first message -- and it must say who pushes.
+    /// The fix plan carries the review's conversation, but the final findings
+    /// must still travel in its directive -- the history holds every draft --
+    /// and it must say who pushes and that the checkout changed.
     #[test]
     fn the_fix_prompt_carries_the_findings_and_says_who_pushes() {
         let r = PullRequestRef::of(&pull(), "origin");
-        let text = fix_prompt(&r, &findings());
+        let text = fix_prompt(&r, &r, "/dev/r/.kingdom/review", &findings());
         assert!(text.contains("#42"));
         assert!(text.contains("> ## Bug"), "findings are quoted: {text}");
         assert!(text.contains("> The button double-submits."));
         assert!(text.contains("Needs changes"));
         assert!(text.contains("Do not push"));
         assert!(text.contains("`fix-login`"));
+        assert!(
+            text.contains("`/dev/r/.kingdom/review`"),
+            "names the old checkout"
+        );
+        assert!(!text.contains("has moved"), "nothing moved: {text}");
         assert_eq!(fix_title(&r), "Fix #42: Fix the login form");
+    }
+
+    /// What the review read may be stale if the pull request gained commits
+    /// since; the model must be told rather than left to trust its memory.
+    #[test]
+    fn the_fix_prompt_says_when_the_pull_request_moved_since_the_review() {
+        let reviewed = PullRequestRef::of(&pull(), "origin");
+        let mut now = reviewed.clone();
+        now.head_sha = "fedcba9876543210".into();
+        let text = fix_prompt(&reviewed, &now, "/x", &findings());
+        assert!(
+            text.contains("moved since you reviewed it, from 0123456 to fedcba9"),
+            "{text}"
+        );
     }
 
     /// Only a fork that refuses maintainer edits is known to be unpushable

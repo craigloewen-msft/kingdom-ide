@@ -29,12 +29,37 @@ commands run with `gh` logged out and every `git push` refused.
 
 Acting on the findings is a separate plan. **Fix these findings** on the card
 calls `api::begin_fix`, which opens an ordinary `Propose` plan on the pull
-request's own branch (`WorkspaceMode::PullRequestFix`), briefed with the
-findings. It proposes, the King approves, it works — and its Done offers
-**Push to #N** instead of a local merge: `worktree::push_fix` squashes the work
-into one commit, replays it onto the pull request's current tip and pushes it,
-never forced. A refusal for want of permission is said plainly; a pull request
-that moved under the fix is a divergence, with a "Catch up" button.
+request's own branch (`WorkspaceMode::PullRequestFix`). It **inherits the
+review's conversation** (`Plan::opened_from_review`): every message and tool
+call is copied in order, then a `NoteKind::Carried` note marks the seam, then
+the directive (`pull_request::fix_prompt`) is added as the King's next
+message. Without the history, the court read the whole pull request a second
+time to learn what it had just reported. The directive still quotes the final
+findings, because the history holds every draft of them. It also says that
+the working directory changed and, if the pull request moved since the review,
+from which commit to which.
+
+What is *not* carried, and why:
+
+- the review's notes, which describe a checkout that cannot push and would
+  contradict this one;
+- its artifacts, which are paths into the review's workspace and would draw
+  broken here;
+- its proposal, findings and annotations, because only the conversation
+  crosses over.
+
+Anything that asks whether *this* plan's model has started reads
+`Plan::own_transcript`, the part after the seam. Counting the carried deeds
+would stop the chamber from ever starting the fix's first turn. A review
+mid-turn is refused before a worktree is cut.
+
+It is still a second plan because the review's checkout refuses pushes and
+`Review` never widens. It proposes, the King approves, it works, and its Done
+offers **Push to #N** instead of a local merge: `worktree::push_fix` squashes
+the work into one commit, replays it onto the pull request's current tip and
+pushes it, never forced. A refusal for want of permission is said plainly. A
+pull request that moved under the fix is a divergence, with a "Catch up"
+button.
 
 Nothing is parked while he reads. The turn genuinely ends, so a server restart
 mid-review loses nothing — the proposal is on the plan and the plan is on disk.

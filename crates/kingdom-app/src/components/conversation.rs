@@ -330,15 +330,14 @@ pub fn Conversation() -> impl IntoView {
     // refuses this too -- this is the half that avoids the pointless request.
     Effect::new(move |_| {
         let Some(p) = plan.get() else { return };
-        let model_has_moved = p.transcript.iter().any(|e| match e {
-            Entry::Message(u) => u.speaker == Speaker::Assistant,
-            Entry::Tool(_) => true,
-            Entry::Note(_) => false,
-        });
+        //
+        // `model_has_moved` reads only the plan's own side of any history it
+        // inherited: a fix opens carrying its review's deeds, and counting
+        // those would mean its first turn never began.
         let unstarted = p.status == PlanStatus::Drafting
             && !p.is_busy()
             && !p.is_subagent()
-            && !model_has_moved;
+            && !p.model_has_moved();
         if unstarted && !draft.pending().get_untracked() {
             draft.dispatch(p.id.clone());
         }

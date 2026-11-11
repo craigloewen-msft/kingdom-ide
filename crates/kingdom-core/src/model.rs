@@ -1309,6 +1309,136 @@ impl Plan {
         plan
     }
 
+    /// A plan opened to fix what a review found, carrying the review's
+    /// conversation with it.
+    ///
+    /// The review read the pull request, ran it, and talked it over with the
+    /// user. Opening the fix as a blank conversation threw all of that away and
+    /// made the model learn it again from scratch. So the review's messages
+    /// and tool calls are copied in, in their original order, and `prompt`
+    /// (the directive to fix) is added after them as the user's next message.
+    /// The model picks up where the review stopped.
+    ///
+    /// It is still a separate plan, and has to be: the review's checkout
+    /// refuses pushes and its [`Permissions::Review`] never widens. This plan
+    /// gets its own checkout, opens under [`Permissions::Propose`] like any
+    /// other plan, and carries none of the review's proposal, findings or
+    /// annotations. Only the conversation comes across.
+    ///
+    /// The review's notes are left behind. They describe *its* checkout --
+    /// "this checkout cannot push" -- and would contradict this one. In their
+    /// place one note marks where the carried history ends, so the user can
+    /// see which part came from where.
+    ///
+    /// Refused while the review is mid-turn. A tool call copied while still in
+    /// flight could never settle here, and a turn still running may yet change
+    /// the findings being acted on.
+    pub fn opened_from_review(
+        id: PlanId,
+        review: &Plan,
+        prompt: impl Into<String>,
+        title: impl Into<String>,
+        choice: &ModelChoice,
+        workspace: Workspace,
+        isolation: Isolation,
+    ) -> Result<Self, String> {
+        if review.mid_turn() {
+            return Err(
+                "The review is still working. Wait for it to finish before fixing its findings."
+                    .to_string(),
+            );
+        }
+
+        let mut plan = Self::opened(
+            id,
+            review.city.clone(),
+            prompt,
+            choice,
+            workspace,
+            isolation,
+        );
+        plan.title = title.into();
+
+        let directive = std::mem::take(&mut plan.transcript);
+        plan.transcript = review
+            .transcript
+            .iter()
+            .filter(|e| !matches!(e, Entry::Note(_)))
+            .cloned()
+            .map(|mut e| {
+                // An artifact is a path relative to the plan's own workspace,
+                // and these were left in the review's. Resolved against this
+                // one they would draw as broken pictures. The model never
+                // reads artifacts, and the call's output still names the file.
+                if let Entry::Tool(ToolCall {
+                    outcome: Some(ToolOutcome::Done { artifacts, .. }),
+                    ..
+                }) = &mut e
+                {
+                    artifacts.clear();
+                }
+                e
+            })
+            .collect();
+        plan.note(
+            NoteKind::Carried,
+            format!(
+                "Everything above was carried over from the review, {} (\"{}\"), so the \
+                 court starts this fix knowing what it already read and ran there.",
+                review.id, review.title
+            ),
+        );
+        plan.transcript.extend(directive);
+        Ok(plan)
+    }
+
+    /// True while a turn is running or could still be: drafting, holding a
+    /// turn, or with a tool call not yet settled.
+    ///
+    /// Wider than [`Plan::is_busy`], which only says a turn is held right now.
+    /// What [`Plan::opened_from_review`] needs to know is whether the
+    /// conversation is finished enough to copy, and a plan between rounds of
+    /// a turn is not.
+    pub fn mid_turn(&self) -> bool {
+        self.status == PlanStatus::Drafting
+            || self.is_busy()
+            || self
+                .transcript
+                .iter()
+                .any(|e| matches!(e, Entry::Tool(t) if t.in_flight()))
+    }
+
+    /// The part of the transcript this plan wrote itself: everything after
+    /// the history it inherited, if it inherited any, otherwise all of it.
+    ///
+    /// For questions about *this* plan's progress -- has its model started? --
+    /// which inherited deeds would otherwise answer wrongly. Not for building
+    /// a request: the model is meant to see the inherited part, and
+    /// [`Plan::turns`] gives it.
+    pub fn own_transcript(&self) -> &[Entry] {
+        let seam = self
+            .transcript
+            .iter()
+            .rposition(|e| matches!(e, Entry::Note(n) if n.kind == NoteKind::Carried));
+        match seam {
+            Some(at) => &self.transcript[at + 1..],
+            None => &self.transcript,
+        }
+    }
+
+    /// True once this plan's model has spoken or acted.
+    ///
+    /// Notes don't count: a plan is born with a workspace note already in its
+    /// log. History inherited from another plan doesn't count either; see
+    /// [`Plan::own_transcript`].
+    pub fn model_has_moved(&self) -> bool {
+        self.own_transcript().iter().any(|e| match e {
+            Entry::Message(u) => u.speaker == Speaker::Assistant,
+            Entry::Tool(_) => true,
+            Entry::Note(_) => false,
+        })
+    }
+
     /// True when this plan is reviewing a pull request.
     pub fn is_review(&self) -> bool {
         self.workspace.mode.pull_request().is_some()
@@ -2852,6 +2982,13 @@ pub enum NoteKind {
     /// shows that something was taken out even though it can no longer show
     /// what. See [`Plan::delete_entry`].
     Deleted,
+    /// Where the history this plan inherited from another ends and its own
+    /// begins. See [`Plan::opened_from_review`].
+    ///
+    /// Its own kind so [`Plan::own_transcript`] can find it. Only this plan's
+    /// side of the seam says whether its model has started, and a plan that
+    /// read its inherited deeds as its own would never begin its first turn.
+    Carried,
 }
 
 impl NoteKind {
@@ -2870,6 +3007,7 @@ impl NoteKind {
             // matched on by the turn loop, not to be coloured differently.
             NoteKind::EmptyReply => "failed",
             NoteKind::Deleted => "workspace",
+            NoteKind::Carried => "workspace",
         }
     }
 }
@@ -5259,6 +5397,179 @@ mod pull_request_review_tests {
         assert_eq!(outcome.summary(), "Pushed to fix-login on #42 as abcdef0.");
         plan.settle(outcome);
         assert_eq!(plan.status, PlanStatus::Merged);
+    }
+
+    /// A review that has looked, talked and handed back its findings.
+    fn reviewed() -> Plan {
+        let mut plan = review();
+        plan.begin_tool_call(ToolCall::started(
+            "look-1",
+            "bash",
+            serde_json::json!({ "cmd": "git log" }),
+        ));
+        plan.settle_tool_call("look-1", ToolOutcome::done("abc123 Fix login"));
+        plan.say(Speaker::Assistant, "The button double-submits.");
+        plan.say(Speaker::User, "Is that the only bug?");
+        plan.say(Speaker::Assistant, "Yes.");
+        plan.submit_review(
+            "# Bug",
+            "# Bug\n\nIt double-submits.",
+            Recommendation::Changes,
+        );
+        plan.status = PlanStatus::AwaitingReview;
+        plan
+    }
+
+    fn fix_workspace(reviewing: &Plan) -> Workspace {
+        let pr = reviewing.workspace.mode.pull_request().unwrap().clone();
+        Workspace {
+            mode: WorkspaceMode::PullRequestFix(pr),
+            path: "/dev/r/.kingdom/def".into(),
+            branch: Some("kingdom/fix-42".into()),
+            id: Some("def".into()),
+            base: None,
+        }
+    }
+
+    fn fix(reviewing: &Plan) -> Result<Plan, String> {
+        Plan::opened_from_review(
+            PlanId::new("plan-8"),
+            reviewing,
+            "Now fix what you found.",
+            "Fix #42: Fix login",
+            &ModelChoice::new("mock", None),
+            fix_workspace(reviewing),
+            Isolation::Shared,
+        )
+    }
+
+    /// The point of the whole thing: the model fixing the findings is handed
+    /// everything it read and said while finding them, in order, and then the
+    /// directive -- not a blank conversation with a quotation in it.
+    #[test]
+    fn a_fix_carries_the_reviews_conversation_and_ends_on_the_directive() {
+        let reviewing = reviewed();
+        let plan = fix(&reviewing).expect("a settled review can be fixed");
+
+        let carried: Vec<Turn> = reviewing.turns().collect();
+        let turns: Vec<Turn> = plan.turns().collect();
+        assert_eq!(
+            turns.len(),
+            carried.len() + 1,
+            "history, then the directive"
+        );
+        assert_eq!(
+            &turns[..carried.len()],
+            &carried[..],
+            "carried verbatim, in order"
+        );
+        assert!(matches!(
+            turns.last(),
+            Some(Turn::Message(m)) if m.speaker == Speaker::User && m.body == "Now fix what you found."
+        ));
+        assert_eq!(plan.prompt, "Now fix what you found.");
+        assert_eq!(plan.title, "Fix #42: Fix login");
+    }
+
+    /// The review's notes describe its own checkout and would contradict the
+    /// fix's; one note says where the carried part ends instead.
+    #[test]
+    fn a_fix_leaves_the_reviews_notes_behind_and_marks_the_seam() {
+        let mut reviewing = reviewed();
+        reviewing.note(NoteKind::Workspace, "This checkout cannot push.");
+        let plan = fix(&reviewing).unwrap();
+
+        let notes: Vec<&str> = plan
+            .transcript
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Note(n) => Some(n.body.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("plan-7"), "{notes:?}");
+        let seam = plan
+            .transcript
+            .iter()
+            .position(|e| matches!(e, Entry::Note(_)))
+            .unwrap();
+        assert_eq!(seam, plan.transcript.len() - 2, "just before the directive");
+    }
+
+    /// Only the conversation comes across. The fix proposes before it works,
+    /// like any plan, and has no findings or proposal of its own yet.
+    #[test]
+    fn a_fix_starts_proposing_with_nothing_of_the_reviews_standing() {
+        let plan = fix(&reviewed()).unwrap();
+        assert_eq!(plan.permissions, Permissions::Propose);
+        assert_eq!(plan.status, PlanStatus::Drafting);
+        assert!(plan.pr_review.is_none());
+        assert!(plan.proposal.is_none());
+        assert!(!plan.is_review());
+        assert_eq!(plan.workspace.mode.fixing().map(|p| p.number), Some(42));
+    }
+
+    /// The review's deeds are history, not progress: a fix whose own model
+    /// has not yet moved must read as unstarted, or its first turn would
+    /// never be sent.
+    #[test]
+    fn a_fix_is_unstarted_until_its_own_model_moves() {
+        let reviewing = reviewed();
+        assert!(reviewing.model_has_moved());
+        let mut plan = fix(&reviewing).unwrap();
+        assert!(!plan.model_has_moved(), "the carried deeds are not its own");
+        assert_eq!(plan.own_transcript().len(), 1, "only the directive");
+
+        plan.say(Speaker::Assistant, "Here is my plan.");
+        assert!(plan.model_has_moved());
+    }
+
+    /// A screenshot the review took lives in the review's workspace; the fix
+    /// would resolve it against its own and draw a broken picture.
+    #[test]
+    fn a_fix_does_not_carry_pictures_it_cannot_serve() {
+        let mut reviewing = reviewed();
+        reviewing.begin_tool_call(ToolCall::started(
+            "shot-1",
+            "browser_take_screenshot",
+            serde_json::json!({}),
+        ));
+        reviewing.settle_tool_call(
+            "shot-1",
+            ToolOutcome::Done {
+                output: "Saved .kingdom/artifacts/shot.png".into(),
+                images: Vec::new(),
+                artifacts: vec![ToolArtifact {
+                    path: ".kingdom/artifacts/shot.png".into(),
+                    media_type: "image/png".into(),
+                }],
+            },
+        );
+        let plan = fix(&reviewing).unwrap();
+        let shot = plan
+            .transcript
+            .iter()
+            .find_map(|e| match e {
+                Entry::Tool(t) if t.id == "shot-1" => Some(t),
+                _ => None,
+            })
+            .expect("the call is carried");
+        assert!(shot.artifacts().is_empty());
+        assert_eq!(shot.report(), "Saved .kingdom/artifacts/shot.png");
+    }
+
+    /// A review mid-turn cannot be carried: a tool call still running would
+    /// never settle in the fix.
+    #[test]
+    fn a_review_still_working_cannot_be_carried_into_a_fix() {
+        let mut reviewing = reviewed();
+        reviewing.status = PlanStatus::Drafting;
+        assert!(fix(&reviewing).is_err());
+
+        let mut reviewing = reviewed();
+        reviewing.begin_tool_call(ToolCall::started("look-2", "bash", serde_json::json!({})));
+        assert!(fix(&reviewing).is_err());
     }
 }
 
