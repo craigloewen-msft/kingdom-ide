@@ -544,6 +544,15 @@ fn messages(brief: &Brief, can_see: bool) -> Vec<Value> {
                 // Results follow the whole batch, in the order the calls were
                 // made. The gateway matches them by id, but a reader of this
                 // request should see them in the order they happened.
+                //
+                // Every result comes before any picture. A picture rides as a
+                // `user` message (see `shown`), and Anthropic -- which Copilot
+                // passes Claude models through to -- requires *all* of a
+                // reply's tool results immediately after it. A picture between
+                // two results is a 400 naming the later call, and since the
+                // request is rebuilt from the transcript, it is the same 400
+                // on every retry. So pictures wait until the batch is answered.
+                let mut pictures = Vec::new();
                 for tool_call in batch {
                     // Belt as well as braces: `ToolSpec::for_model` already keeps
                     // `read_image` away from a model with no vision, so a tool call
@@ -580,10 +589,9 @@ fn messages(brief: &Brief, can_see: bool) -> Vec<Value> {
                         },
                     }));
 
-                    if let Some(message) = picture {
-                        out.push(message);
-                    }
+                    pictures.extend(picture);
                 }
+                out.extend(pictures);
 
                 reply += 1;
             }
@@ -1024,6 +1032,10 @@ fn ceil_boundary(text: &str, at: usize) -> usize {
 /// `image_url` parts on. Phoenix hits this same wall and gives up, dropping the
 /// images outright (`phoenix-llm/src/openai.rs`); a shown picture is worth a
 /// synthetic turn.
+///
+/// **Where it goes.** After *every* result of the batch it belongs to, never
+/// between two of them: Anthropic rejects a reply whose tool results do not all
+/// sit immediately after it. See the loop in [`messages`].
 ///
 /// **Why this is safe.** The message is built here, from a [`ToolCall`], and
 /// exists only inside this request body. It is never a `Turn::Message`, never
@@ -1742,6 +1754,59 @@ mod tests {
         }
     }
 
+    /// Every assistant turn that asked for tools is followed *directly* by one
+    /// result per call, ids in order, with nothing in between.
+    ///
+    /// The rule Anthropic enforces and OpenAI does not, which is why breaking it
+    /// went unnoticed until a Claude model hit it: "`tool_use` ids were found
+    /// without `tool_result` blocks immediately after".
+    fn assert_results_follow_their_calls(messages: &[Value]) {
+        for (at, message) in messages.iter().enumerate() {
+            let Some(calls) = message["tool_calls"].as_array() else {
+                continue;
+            };
+            for (offset, call) in calls.iter().enumerate() {
+                let next = messages.get(at + 1 + offset);
+                assert!(
+                    next.is_some_and(|m| m["role"] == "tool" && m["tool_call_id"] == call["id"]),
+                    "call {} must be answered at message {}, got {next:#?}",
+                    call["id"],
+                    at + 1 + offset,
+                );
+            }
+        }
+    }
+
+    /// The 400 a Claude model kept dying on: a reply that read two images.
+    ///
+    /// Each picture used to follow its own result, so the first picture's
+    /// synthetic `user` message landed between the two results and Anthropic
+    /// refused the second call as unanswered -- on every retry, because the
+    /// request is rebuilt from the same transcript.
+    #[test]
+    fn a_batchs_pictures_follow_all_of_its_results() {
+        let looked = |id: &str| {
+            let mut tool_call = call(id, Some("reply-1"), None);
+            tool_call.outcome = Some(kingdom_core::ToolOutcome::seen(
+                format!("Looked at {id}."),
+                a_picture(),
+            ));
+            tool_call
+        };
+        let messages = messages(
+            &brief_with(vec![Turn::Tool(looked("a")), Turn::Tool(looked("b"))]),
+            true,
+        );
+
+        assert_results_follow_their_calls(&messages);
+        let roles: Vec<_> = messages.iter().map(|m| m["role"].clone()).collect();
+        assert_eq!(
+            roles,
+            ["system", "assistant", "tool", "tool", "user", "user"],
+            "both results, then both pictures"
+        );
+    }
+
     /// The regression this whole change exists for.
     ///
     /// A reasoning model that is not handed back its own thinking loses the
@@ -1851,6 +1916,7 @@ mod tests {
 
         // Every call still gets its result, whatever the grouping did.
         assert_eq!(messages.iter().filter(|m| m["role"] == "tool").count(), 3);
+        assert_results_follow_their_calls(&messages);
     }
 
     /// A record written before batches existed must still replay correctly.
@@ -1969,6 +2035,7 @@ mod tests {
     #[test]
     fn a_picture_follows_its_tool_result_as_a_user_message() {
         let messages = messages(&brief_with_tool_call(a_picture()), true);
+        assert_results_follow_their_calls(&messages);
 
         let tool = messages
             .iter()
@@ -2024,6 +2091,7 @@ mod tests {
         // Every call still gets its result -- shedding the picture must not
         // shed the call, which the model matches against its own tool_call id.
         assert_eq!(messages.iter().filter(|m| m["role"] == "tool").count(), 10);
+        assert_results_follow_their_calls(&messages);
     }
 
     /// The signature half of the same bound, and the larger half in practice.
