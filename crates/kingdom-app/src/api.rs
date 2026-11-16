@@ -3195,6 +3195,37 @@ pub async fn list_models() -> Result<ModelCatalogue, ServerFnError> {
 ///
 /// Takes no lock and answers `()`: it neither reads nor changes the records,
 /// and a plan that has no shell is not an error, it is the ordinary case.
+/// The King's standing choices for a new plan, kept in his profile so every
+/// browser and every port he opens Kingdom on starts from them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Preferences {
+    /// Catalogue id of the model last chosen.
+    pub model: Option<String>,
+    /// Effort by wire name; `None` is the model's own default.
+    pub effort: Option<String>,
+    pub isolation: Option<kingdom_core::Isolation>,
+}
+
+impl Preferences {
+    /// Whether nothing has been recorded yet.
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none() && self.isolation.is_none()
+    }
+}
+
+/// Reads the King's standing choices from `settings.json`.
+#[server(LoadPreferences, "/api")]
+pub async fn load_preferences() -> Result<Preferences, ServerFnError> {
+    Ok(crate::profile::preferences())
+}
+
+/// Records the King's standing choices in `settings.json`.
+#[server(SavePreferences, "/api")]
+pub async fn save_preferences(preferences: Preferences) -> Result<(), ServerFnError> {
+    crate::profile::remember_preferences(&preferences)
+        .map_err(|e| ServerFnError::new(format!("could not remember your choices: {e}")))
+}
+
 #[server(EndTerminal, "/api")]
 pub async fn end_terminal(plan: String) -> Result<(), ServerFnError> {
     crate::terminal::shutdown(&PlanId::new(plan));

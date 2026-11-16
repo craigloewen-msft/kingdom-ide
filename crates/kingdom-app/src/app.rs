@@ -367,6 +367,7 @@ impl KingdomState {
     pub fn choose_model(&self, choice: ModelChoice) {
         store_choice(&choice);
         self.choice.set(Some(choice));
+        self.save_preferences();
     }
 
     /// Records how the next plan should be isolated, and remembers it.
@@ -379,6 +380,22 @@ impl KingdomState {
     pub fn choose_isolation(&self, mode: Isolation) {
         store_isolation(&mode);
         self.isolation.set(mode);
+        self.save_preferences();
+    }
+
+    /// Sends the standing model and isolation to the King's profile, so the
+    /// next browser or port he opens Kingdom on starts from them too.
+    fn save_preferences(&self) {
+        let choice = self.choice.get_untracked();
+        let preferences = crate::api::Preferences {
+            model: choice.as_ref().map(|c| c.model.clone()),
+            effort: choice
+                .as_ref()
+                .and_then(|c| c.effort)
+                .map(|e| e.wire_name().to_string()),
+            isolation: Some(self.isolation.get_untracked()),
+        };
+        send_preferences(preferences);
     }
 
     /// Folds the cities rail away, or brings it back, remembering which.
@@ -517,6 +534,67 @@ fn restore_isolation(mode: RwSignal<Isolation>) {
 
     #[cfg(not(feature = "hydrate"))]
     let _ = mode;
+}
+
+fn send_preferences(preferences: crate::api::Preferences) {
+    #[cfg(feature = "hydrate")]
+    leptos::task::spawn_local(async move {
+        if let Err(e) = crate::api::save_preferences(preferences).await {
+            leptos::logging::warn!("could not remember your choices: {e}");
+        }
+    });
+
+    #[cfg(not(feature = "hydrate"))]
+    let _ = preferences;
+}
+
+/// Restores the model and isolation from the King's profile, which outlives
+/// any one browser's storage. Runs after the `localStorage` restores, so the
+/// profile wins when it has something; when it has nothing yet, what this
+/// browser remembered is sent up once so an existing choice carries over.
+fn restore_preferences(choice: RwSignal<Option<ModelChoice>>, isolation: RwSignal<Isolation>) {
+    #[cfg(feature = "hydrate")]
+    Effect::new(move |_| {
+        leptos::task::spawn_local(async move {
+            let Ok(stored) = crate::api::load_preferences().await else {
+                return;
+            };
+            if stored.is_empty() {
+                let local = choice.get_untracked();
+                let has_local = local.is_some()
+                    || local_storage()
+                        .and_then(|s| s.get_item(ISOLATION_KEY).ok().flatten())
+                        .is_some();
+                if has_local {
+                    send_preferences(crate::api::Preferences {
+                        model: local.as_ref().map(|c| c.model.clone()),
+                        effort: local
+                            .as_ref()
+                            .and_then(|c| c.effort)
+                            .map(|e| e.wire_name().to_string()),
+                        isolation: Some(isolation.get_untracked()),
+                    });
+                }
+                return;
+            }
+            if let Some(model) = stored.model {
+                let effort = stored
+                    .effort
+                    .as_deref()
+                    .and_then(kingdom_core::ModelEffort::from_wire);
+                let next = ModelChoice::new(model, effort);
+                store_choice(&next);
+                choice.set(Some(next));
+            }
+            if let Some(mode) = stored.isolation {
+                store_isolation(&mode);
+                isolation.set(mode);
+            }
+        });
+    });
+
+    #[cfg(not(feature = "hydrate"))]
+    let _ = (choice, isolation);
 }
 
 fn store_isolation(mode: &Isolation) {
@@ -863,6 +941,7 @@ pub fn App() -> impl IntoView {
     restore_choice(state.choice);
     restore_workspace(state.workspace);
     restore_isolation(state.isolation);
+    restore_preferences(state.choice, state.isolation);
     restore_rail_collapsed(state.rail_collapsed, state.rail_preference);
     // After the restore, so "enough room again" gives back the King's own
     // preference rather than the default standing in for it.

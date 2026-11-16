@@ -130,7 +130,7 @@ folder he opened:
 
 ```
 ~/.kingdom/
-  settings.json                durable IDE settings; today, the last kingdom opened
+  settings.json                durable IDE settings: last kingdom, model, effort, isolation
   services.toml                shared resources the King keeps for every project
   kingdoms/<key>/
     kingdom.json               which root this folder is for

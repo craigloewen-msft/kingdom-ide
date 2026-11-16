@@ -5,7 +5,8 @@
 //!
 //! ```text
 //! ~/.kingdom/
-//!   settings.json               durable IDE settings, e.g. the last kingdom opened
+//!   settings.json               durable IDE settings: the last kingdom opened,
+//!                               and the model, effort and isolation last chosen
 //!   services.toml               shared resources the King keeps for every project
 //!   kingdoms/<key>/
 //!     kingdom.json              which root this folder is for
@@ -132,6 +133,16 @@ pub struct Settings {
     /// The kingdom root last opened, reopened at boot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_kingdom: Option<String>,
+    /// The model the King last chose, by catalogue id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The effort he last chose, by its wire name. Absent means the model's
+    /// own default, which is a different request from the `none` level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// The isolation he last chose for a new plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<kingdom_core::Isolation>,
 }
 
 fn settings_path() -> PathBuf {
@@ -177,6 +188,25 @@ pub fn last_kingdom() -> Option<PathBuf> {
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
+}
+
+/// The King's standing choices for a new plan, as last recorded.
+pub fn preferences() -> crate::api::Preferences {
+    let s = settings();
+    crate::api::Preferences {
+        model: s.model.filter(|m| !m.trim().is_empty()),
+        effort: s.effort.filter(|e| !e.trim().is_empty()),
+        isolation: s.isolation,
+    }
+}
+
+/// Records the King's standing choices, leaving every other setting alone.
+pub fn remember_preferences(p: &crate::api::Preferences) -> std::io::Result<()> {
+    let mut s = settings();
+    s.model = p.model.clone();
+    s.effort = p.effort.clone();
+    s.isolation = p.isolation;
+    save_settings(&s)
 }
 
 /// Forgets the last kingdom, so the next start asks again.
@@ -377,6 +407,45 @@ mod tests {
         .unwrap();
 
         assert_eq!(last_kingdom(), None);
+    }
+
+    #[test]
+    fn preferences_survive_a_write_and_keep_the_last_kingdom() {
+        let dir = tempfile::tempdir().unwrap();
+        let _p = Profile::at(dir.path());
+
+        assert_eq!(preferences(), crate::api::Preferences::default());
+
+        let root = dir.path().join("dev");
+        std::fs::create_dir_all(&root).unwrap();
+        remember_kingdom(&root);
+
+        let chosen = crate::api::Preferences {
+            model: Some("copilot/claude-opus-5".into()),
+            effort: Some("high".into()),
+            isolation: Some(kingdom_core::Isolation::Isolated),
+        };
+        remember_preferences(&chosen).unwrap();
+
+        assert_eq!(preferences(), chosen);
+        assert_eq!(last_kingdom(), Some(root.canonicalize().unwrap()));
+    }
+
+    /// A file written before preferences existed still reads, with none set.
+    #[test]
+    fn an_older_settings_file_has_no_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let _p = Profile::at(dir.path());
+
+        std::fs::create_dir_all(dir.path()).unwrap();
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"last_kingdom":"/tmp/dev"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(preferences(), crate::api::Preferences::default());
+        assert_eq!(last_kingdom(), Some(PathBuf::from("/tmp/dev")));
     }
 
     /// Unparseable settings must not take the profile down with them.
