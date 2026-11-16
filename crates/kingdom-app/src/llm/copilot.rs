@@ -19,6 +19,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const ENDPOINT: &str = "https://api.githubcopilot.com/chat/completions";
+/// OpenAI's Responses API. Copilot serves its newer OpenAI, xAI and Microsoft
+/// models (GPT-5.x/6.x, Grok, MAI) through this endpoint only.
+const RESPONSES_URL: &str = "https://api.githubcopilot.com/responses";
 const MODELS_ENDPOINT: &str = "https://api.githubcopilot.com/models";
 
 /// The id namespace this provider owns. Every option it offers is `copilot/…`,
@@ -37,9 +40,9 @@ const TTL: Duration = Duration::from_secs(10 * 60);
 /// Surfaced above the fold, and the pool the opening default is drawn from.
 /// Everything else is still listed, behind the picker's "show all" toggle.
 const RECOMMENDED: &[&str] = &[
-    "claude-opus-5",
-    "claude-sonnet-5",
-    "gpt-5.6-sol",
+    "claude-opus-5.5",
+    "claude-sonnet-5.5",
+    "gpt-6.1-sol",
     "gemini-3.6-flash",
 ];
 
@@ -66,11 +69,51 @@ const VENDOR_BY_PREFIX: &[(&str, &str)] = &[
     ("o3", "OpenAI"),
 ];
 
-/// We only speak chat completions today. A Responses-only model is filtered
-/// out rather than listed and broken.
+/// The two wire formats we speak. A model offering neither is filtered out
+/// rather than listed and broken; one offering both is sent chat completions.
 const CHAT_ENDPOINT: &str = "/chat/completions";
+const RESPONSES_ENDPOINT: &str = "/responses";
 
 static CACHE: Mutex<Option<(Vec<ModelOption>, Instant)>> = Mutex::new(None);
+
+/// Api names of models that must be called through `/responses`. Kept beside
+/// the catalogue rather than on `ModelOption`, because which wire format a
+/// model speaks is this provider's business, not the picker's.
+static RESPONSES_ONLY: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+/// Which endpoint a `/models` entry should be called through, if either.
+/// Older models omit the endpoint list entirely; those are chat-only.
+fn wire_of(model: &Value) -> Option<Wire> {
+    let Some(endpoints) = model["supported_endpoints"].as_array() else {
+        return Some(Wire::Chat);
+    };
+    let has = |name: &str| endpoints.iter().any(|e| e.as_str() == Some(name));
+    if has(CHAT_ENDPOINT) {
+        Some(Wire::Chat)
+    } else if has(RESPONSES_ENDPOINT) {
+        Some(Wire::Responses)
+    } else {
+        None
+    }
+}
+
+/// The request format a model is spoken to in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wire {
+    Chat,
+    Responses,
+}
+
+fn responses_only(payload: &Value) -> std::collections::HashSet<String> {
+    payload["data"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|m| wire_of(m) == Some(Wire::Responses))
+        .filter_map(|m| m["id"].as_str().map(str::to_string))
+        .collect()
+}
 
 // ---------------------------------------------------------------------------
 // The provider: what Copilot will serve, and how to open one of its models
@@ -168,6 +211,14 @@ impl Provider for CopilotProvider {
         // A model that declares reasoning levels thinks before it answers. See
         // `ToolSpec::for_model` for why that decides whether it sees `think`.
         let reasons = entry.as_ref().is_some_and(|o| !o.efforts.is_empty());
+        let api_name = choice
+            .model
+            .split_once('/')
+            .map_or(&*choice.model, |(_, n)| n);
+        let wire = match RESPONSES_ONLY.lock() {
+            Ok(set) if set.as_ref().is_some_and(|s| s.contains(api_name)) => Wire::Responses,
+            _ => Wire::Chat,
+        };
 
         Ok(Box::new(
             CopilotModel::new(
@@ -179,7 +230,8 @@ impl Provider for CopilotProvider {
                 context_window,
                 max_output_tokens,
             )
-            .reasoning(reasons),
+            .reasoning(reasons)
+            .wire(wire),
         ))
     }
 }
@@ -210,6 +262,9 @@ async fn fetch(token: &str) -> Result<Vec<ModelOption>, String> {
     let parsed: Value =
         serde_json::from_str(&body).map_err(|e| format!("Unreadable model catalogue: {e}."))?;
 
+    if let Ok(mut set) = RESPONSES_ONLY.lock() {
+        *set = Some(responses_only(&parsed));
+    }
     Ok(parse(&parsed))
 }
 
@@ -248,12 +303,7 @@ fn parse_one(model: &Value) -> Option<ModelOption> {
         return None;
     }
 
-    // Older models omit the endpoint list entirely; those are chat-only.
-    if let Some(endpoints) = model["supported_endpoints"].as_array() {
-        if !endpoints.iter().any(|e| e.as_str() == Some(CHAT_ENDPOINT)) {
-            return None;
-        }
-    }
+    wire_of(model)?;
 
     // No declared window means we do not know how much this model can hold, and
     // a guess here would be a guess the user acts on.
@@ -353,6 +403,8 @@ pub struct CopilotModel {
     /// The model's declared output budget, or `None` to fall back. See
     /// [`kingdom_core::ModelOption::max_output_tokens`] and [`FALLBACK_OUTPUT_TOKENS`].
     max_output_tokens: Option<usize>,
+    /// Which endpoint this model is spoken to through.
+    wire: Wire,
     http: reqwest::Client,
 }
 
@@ -384,6 +436,7 @@ impl CopilotModel {
             reasons: false,
             context_window,
             max_output_tokens,
+            wire: Wire::Chat,
             http: reqwest::Client::new(),
         }
     }
@@ -391,6 +444,11 @@ impl CopilotModel {
     /// Records whether this model reasons natively. See [`Model::reasons`].
     pub fn reasoning(mut self, reasons: bool) -> Self {
         self.reasons = reasons;
+        self
+    }
+
+    fn wire(mut self, wire: Wire) -> Self {
+        self.wire = wire;
         self
     }
 
@@ -1098,6 +1156,10 @@ impl Model for CopilotModel {
             &brief.tools,
             self.max_output_tokens,
         );
+        let (request, url) = match self.wire {
+            Wire::Chat => (request, ENDPOINT),
+            Wire::Responses => (responses_body(&request), RESPONSES_URL),
+        };
 
         // Measured before it goes, so a 413 can say how big "too big" was. The
         // gateway's own message never does, and "Request Entity Too Large" with
@@ -1106,7 +1168,7 @@ impl Model for CopilotModel {
 
         let response = self
             .http
-            .post(ENDPOINT)
+            .post(url)
             .bearer_auth(&self.token)
             .header("Copilot-Integration-Id", INTEGRATION_ID)
             .header("Editor-Version", EDITOR_VERSION)
@@ -1157,6 +1219,10 @@ impl Model for CopilotModel {
 
         let parsed: Value = serde_json::from_str(&body)
             .map_err(|e| ModelError::Transport(format!("unreadable response: {e}")))?;
+        let parsed = match self.wire {
+            Wire::Chat => parsed,
+            Wire::Responses => chat_from_responses(&parsed),
+        };
 
         answer_from(&parsed)
             .map(|answer| answer.weighing(sent))
@@ -1200,6 +1266,170 @@ impl Model for CopilotModel {
     fn context_window(&self) -> usize {
         self.context_window
     }
+}
+
+/// Translates a finished chat-completions request into the Responses API.
+///
+/// Done as a translation of the chat body rather than a second history walker,
+/// so shedding, batching and picture placement are decided once, in
+/// [`messages`], for both wire formats.
+fn responses_body(chat: &Value) -> Value {
+    let mut instructions = Vec::new();
+    let mut input = Vec::new();
+
+    for message in chat["messages"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        match message["role"].as_str().unwrap_or_default() {
+            "system" => instructions.push(content_text(&message["content"])),
+            "tool" => input.push(json!({
+                "type": "function_call_output",
+                "call_id": message["tool_call_id"],
+                "output": content_text(&message["content"]),
+            })),
+            role => {
+                let assistant = role == "assistant";
+                let parts: Vec<Value> = match &message["content"] {
+                    Value::String(text) if !text.is_empty() => vec![text_part(text, assistant)],
+                    Value::Array(parts) => parts
+                        .iter()
+                        .filter_map(|part| match part["type"].as_str() {
+                            Some("text") => part["text"].as_str().map(|t| text_part(t, assistant)),
+                            Some("image_url") => Some(json!({
+                                "type": "input_image",
+                                "image_url": part["image_url"]["url"],
+                            })),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if !parts.is_empty() {
+                    input.push(json!({ "type": "message", "role": role, "content": parts }));
+                }
+                for call in message["tool_calls"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                {
+                    input.push(json!({
+                        "type": "function_call",
+                        "call_id": call["id"],
+                        "name": call["function"]["name"],
+                        "arguments": call["function"]["arguments"],
+                    }));
+                }
+            }
+        }
+    }
+
+    let mut body = json!({
+        "model": chat["model"],
+        "instructions": instructions.join("\n\n"),
+        "input": input,
+        "max_output_tokens": chat["max_tokens"],
+        "store": false,
+    });
+    if let Some(effort) = chat["reasoning_effort"].as_str() {
+        body["reasoning"] = json!({ "effort": effort, "summary": "auto" });
+    }
+    if let Some(tools) = chat["tools"].as_array() {
+        body["tools"] = json!(tools
+            .iter()
+            .map(|t| json!({
+                "type": "function",
+                "name": t["function"]["name"],
+                "description": t["function"]["description"],
+                "parameters": t["function"]["parameters"],
+            }))
+            .collect::<Vec<_>>());
+        body["tool_choice"] = chat["tool_choice"].clone();
+        body["parallel_tool_calls"] = chat["parallel_tool_calls"].clone();
+    }
+    body
+}
+
+/// Assistant history is `output_text`; everything the King said is `input_text`.
+fn text_part(text: &str, assistant: bool) -> Value {
+    json!({
+        "type": if assistant { "output_text" } else { "input_text" },
+        "text": text,
+    })
+}
+
+/// Reshapes a Responses API reply as a chat-completions one, so [`answer_from`]
+/// -- and every diagnosis it makes of an empty, truncated or filtered reply --
+/// serves both wire formats.
+fn chat_from_responses(response: &Value) -> Value {
+    let mut text = Vec::new();
+    let mut calls = Vec::new();
+    let mut thinking = Vec::new();
+
+    for item in response["output"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        match item["type"].as_str() {
+            Some("message") => {
+                for part in item["content"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                {
+                    if let Some(t) = part["text"].as_str() {
+                        text.push(t.to_string());
+                    } else if let Some(r) = part["refusal"].as_str() {
+                        text.push(r.to_string());
+                    }
+                }
+            }
+            Some("function_call") => calls.push(json!({
+                "id": item["call_id"],
+                "type": "function",
+                "function": { "name": item["name"], "arguments": item["arguments"] },
+            })),
+            Some("reasoning") => {
+                for part in item["summary"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                {
+                    if let Some(t) = part["text"].as_str() {
+                        thinking.push(t.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let reason = response["incomplete_details"]["reason"].as_str();
+    let finish = match (response["status"].as_str(), reason) {
+        (Some("incomplete"), Some("max_output_tokens")) => "length",
+        (Some("incomplete"), Some("content_filter")) => "content_filter",
+        _ if !calls.is_empty() => "tool_calls",
+        _ => "stop",
+    };
+
+    let mut message = json!({ "role": "assistant", "content": text.join("") });
+    if !calls.is_empty() {
+        message["tool_calls"] = json!(calls);
+    }
+    if !thinking.is_empty() {
+        message["reasoning_text"] = json!(thinking.join("\n\n"));
+    }
+
+    let usage = &response["usage"];
+    let mut chat = json!({ "choices": [{ "message": message, "finish_reason": finish }] });
+    if let Some(total) = usage["total_tokens"].as_u64() {
+        chat["usage"] = json!({ "total_tokens": total });
+    } else if let Some(input) = usage["input_tokens"].as_u64() {
+        chat["usage"] = json!({ "prompt_tokens": input });
+    }
+    chat
 }
 
 /// Reads one chat-completions response into an [`Answer`].
@@ -2503,6 +2733,100 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_responses_request_carries_the_whole_conversation() {
+        let chat = json!({
+            "model": "gpt-6.1-sol",
+            "max_tokens": 1000,
+            "reasoning_effort": "high",
+            "messages": [
+                {"role": "system", "content": "Be good."},
+                {"role": "user", "content": "Read two files."},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "a", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"x\"}"}},
+                    {"id": "b", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "a", "content": "X"},
+                {"role": "tool", "tool_call_id": "b", "content": "Y"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "Picture:"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}
+                ]}
+            ],
+            "tools": [{"type": "function", "function": {"name": "read_file", "description": "d", "parameters": {}}}],
+            "tool_choice": "auto",
+            "parallel_tool_calls": true
+        });
+        let body = responses_body(&chat);
+        assert_eq!(body["instructions"], "Be good.");
+        assert_eq!(body["reasoning"]["effort"], "high");
+        assert_eq!(body["max_output_tokens"], 1000);
+        assert_eq!(body["tools"][0]["name"], "read_file");
+        let kinds: Vec<&str> = body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "message",
+                "function_call",
+                "function_call",
+                "function_call_output",
+                "function_call_output",
+                "message"
+            ]
+        );
+        assert_eq!(body["input"][1]["call_id"], "a");
+        assert_eq!(body["input"][4]["call_id"], "b");
+        assert_eq!(body["input"][5]["content"][1]["type"], "input_image");
+    }
+
+    #[test]
+    fn a_responses_reply_is_read_like_a_chat_reply() {
+        let acted = chat_from_responses(&json!({
+            "status": "completed",
+            "output": [
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Hmm."}]},
+                {"type": "message", "content": [{"type": "output_text", "text": "Looking."}]},
+                {"type": "function_call", "call_id": "c1", "name": "read_file", "arguments": "{\"path\":\"a\"}"}
+            ],
+            "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
+        }));
+        let answer = answer_from(&acted).unwrap();
+        assert_eq!(answer.tokens, Some(15));
+        match answer.reply {
+            Reply::Acts(acts) => {
+                assert_eq!(acts.calls[0].id, "c1");
+                assert_eq!(acts.calls[0].input["path"], "a");
+                assert_eq!(acts.narration.as_deref(), Some("Looking."));
+                assert!(acts.reasoning.is_some());
+            }
+            _ => panic!("expected tool calls"),
+        }
+
+        let spoke = chat_from_responses(&json!({
+            "status": "completed",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "Done."}]}]
+        }));
+        assert!(matches!(
+            answer_from(&spoke).unwrap().reply,
+            Reply::Spoke(_)
+        ));
+
+        let cut = chat_from_responses(&json!({
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": []
+        }));
+        assert!(matches!(answer_from(&cut), Err(ModelError::Refused(_))));
+
+        let empty = chat_from_responses(&json!({"status": "completed", "output": []}));
+        assert!(matches!(answer_from(&empty), Err(ModelError::Empty(_))));
+    }
+
     /// The `/models` shape is not ours and cannot fail at compile time, so the
     /// filters that keep unusable models out of the picker are pinned here.
     /// Each dropped case below costs the user a wasted prompt if it leaks
@@ -2512,8 +2836,8 @@ mod tests {
     fn the_catalogue_lists_only_models_it_can_actually_use() {
         let payload = serde_json::json!({"data": [
             {
-                "id": "claude-opus-5",
-                "name": "Claude Opus 5",
+                "id": "claude-opus-5.5",
+                "name": "Claude Opus 5.5",
                 "capabilities": {
                     "type": "chat",
                     "limits": {"max_context_window_tokens": 1000000},
@@ -2559,8 +2883,17 @@ mod tests {
         let ids: Vec<&str> = options.iter().map(|o| o.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["copilot/claude-opus-5", "copilot/claude-haiku-4.5"],
-            "embeddings, Responses-only, window-less and skipped models must not be offered"
+            vec![
+                "copilot/claude-opus-5.5",
+                "copilot/claude-haiku-4.5",
+                "copilot/gpt-5.6-luna"
+            ],
+            "embeddings, window-less and skipped models must not be offered"
+        );
+        assert_eq!(
+            responses_only(&payload),
+            ["gpt-5.6-luna".to_string()].into_iter().collect(),
+            "a Responses-only model must be remembered as one"
         );
 
         let opus = &options[0];
