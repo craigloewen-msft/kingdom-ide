@@ -3296,6 +3296,22 @@ pub async fn save_preferences(preferences: Preferences) -> Result<(), ServerFnEr
         .map_err(|e| ServerFnError::new(format!("could not remember your choices: {e}")))
 }
 
+/// The model browser tests go to, as saved; `None` is automatic.
+///
+/// Kept apart from [`Preferences`] because those are saved whole by the
+/// browser, and a model change there must not erase this.
+#[server(LoadBrowserModel, "/api")]
+pub async fn load_browser_model() -> Result<Option<String>, ServerFnError> {
+    Ok(crate::profile::settings().browser_model)
+}
+
+/// Records the model browser tests go to; `None` returns it to automatic.
+#[server(SaveBrowserModel, "/api")]
+pub async fn save_browser_model(model: Option<String>) -> Result<(), ServerFnError> {
+    crate::profile::remember_browser_model(model)
+        .map_err(|e| ServerFnError::new(format!("could not remember the tester: {e}")))
+}
+
 #[server(EndTerminal, "/api")]
 pub async fn end_terminal(plan: String) -> Result<(), ServerFnError> {
     crate::terminal::shutdown(&PlanId::new(plan));

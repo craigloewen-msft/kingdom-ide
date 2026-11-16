@@ -143,6 +143,10 @@ pub struct Settings {
     /// The isolation he last chose for a new plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation: Option<kingdom_core::Isolation>,
+    /// The model browser tests are handed to, by catalogue id. Absent means
+    /// "the cheapest that will do" -- see `llm::catalogue::browser_tester_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_model: Option<String>,
 }
 
 fn settings_path() -> PathBuf {
@@ -206,6 +210,23 @@ pub fn remember_preferences(p: &crate::api::Preferences) -> std::io::Result<()> 
     s.model = p.model.clone();
     s.effort = p.effort.clone();
     s.isolation = p.isolation;
+    save_settings(&s)
+}
+
+/// The model the King chose for browser tests: `KINGDOM_BROWSER_MODEL` first,
+/// then his saved setting. `None` leaves the choice to the catalogue.
+pub fn browser_model() -> Option<String> {
+    std::env::var("KINGDOM_BROWSER_MODEL")
+        .ok()
+        .or_else(|| settings().browser_model)
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+}
+
+/// Records the model for browser tests; `None` returns it to automatic.
+pub fn remember_browser_model(model: Option<String>) -> std::io::Result<()> {
+    let mut s = settings();
+    s.browser_model = model.filter(|m| !m.trim().is_empty());
     save_settings(&s)
 }
 

@@ -68,6 +68,36 @@ fn default_id(options: &[kingdom_core::ModelOption], preferred: Option<&str>) ->
         .unwrap_or_else(|| FALLBACK_ID.to_string())
 }
 
+/// Model ids that are cheap enough to hand routine browser driving to, best
+/// first. Matched as substrings of the catalogue id, so `haiku` finds
+/// `copilot/claude-haiku-4.5` without this list chasing every version bump.
+const CHEAP_FOR_BROWSING: &[&str] = &["haiku", "gpt-5-mini", "gpt-4.1-mini", "mini", "flash"];
+
+/// Which model a browser test is handed to, or `None` for "the caller's own".
+///
+/// `preferred` -- the King's `browser_model` setting or `KINGDOM_BROWSER_MODEL`
+/// -- wins if it is served. Otherwise the first cheap model on offer that can
+/// take tools (a browser tester that cannot call `browser_click` is no tester).
+/// Failing both, `None`: the work still gets done, just at the caller's price.
+/// A parameter rather than a read of the world, for the reason given on
+/// [`default_id`].
+pub fn browser_tester_id(
+    options: &[kingdom_core::ModelOption],
+    preferred: Option<&str>,
+) -> Option<String> {
+    if let Some(wanted) = preferred.map(str::trim).filter(|w| !w.is_empty()) {
+        if options.iter().any(|o| o.id == wanted) {
+            return Some(wanted.to_string());
+        }
+    }
+    CHEAP_FOR_BROWSING.iter().find_map(|needle| {
+        options
+            .iter()
+            .find(|o| o.can_act && o.id.to_ascii_lowercase().contains(needle))
+            .map(|o| o.id.clone())
+    })
+}
+
 /// Combines two providers' credential states into the one the picker shows.
 ///
 /// Deliberately pessimistic. The mock is always `Ready`, so an optimistic rule
@@ -92,6 +122,32 @@ fn worse_of(a: CredentialState, b: CredentialState) -> CredentialState {
 mod tests {
     use super::*;
     use kingdom_core::ModelOption;
+
+    #[test]
+    fn the_browser_tester_is_the_setting_then_a_cheap_model_then_nobody() {
+        let options = vec![
+            option("copilot/claude-opus-5", true),
+            option("copilot/gpt-4.1-mini", false),
+            option("copilot/claude-haiku-4.5", false),
+        ];
+        assert_eq!(
+            browser_tester_id(&options, Some("copilot/claude-opus-5")).as_deref(),
+            Some("copilot/claude-opus-5")
+        );
+        // An unserved preference falls through rather than pointing at nothing.
+        assert_eq!(
+            browser_tester_id(&options, Some("copilot/gone")).as_deref(),
+            Some("copilot/claude-haiku-4.5")
+        );
+        assert_eq!(
+            browser_tester_id(&[option("copilot/claude-opus-5", true)], None),
+            None
+        );
+        // A cheap model that cannot take tools cannot drive a browser.
+        let mut mute = option("copilot/claude-haiku-4.5", false);
+        mute.can_act = false;
+        assert_eq!(browser_tester_id(&[mute], None), None);
+    }
 
     fn option(id: &str, recommended: bool) -> ModelOption {
         ModelOption {

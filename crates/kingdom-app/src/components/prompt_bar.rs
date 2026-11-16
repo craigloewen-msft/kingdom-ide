@@ -602,6 +602,57 @@ KINGDOM_MODEL=copilot/claude-opus-5";
                     </For>
                 </div>
             </Show>
+
+            <BrowserTesterRow options=options/>
+        </div>
+    }
+}
+
+/// Which model browser tests are handed to. Kept in the King's profile
+/// rather than on the plan: it is a standing decision about cost, not about
+/// one piece of work. "Automatic" lets the server pick the cheapest that will
+/// do (`llm::catalogue::browser_tester_id`).
+#[component]
+fn BrowserTesterRow(options: Memo<Vec<ModelOption>>) -> impl IntoView {
+    let saved = Resource::new(|| (), |_| crate::api::load_browser_model());
+    let pick = move |ev: leptos::ev::Event| {
+        let value = event_target_value(&ev);
+        let model = (!value.is_empty()).then_some(value);
+        leptos::task::spawn_local(async move {
+            if let Err(e) = crate::api::save_browser_model(model).await {
+                leptos::logging::warn!("could not remember the tester: {e}");
+            }
+        });
+    };
+
+    view! {
+        <div class="effort-row tester-row">
+            <span class="effort-label">"Browser tests"</span>
+            <Suspense fallback=|| ()>
+                {move || {
+                    let current = saved.get().and_then(Result::ok).flatten().unwrap_or_default();
+                    let can_act: Vec<ModelOption> =
+                        options.get().into_iter().filter(|o| o.can_act).collect();
+                    view! {
+                        <select class="tester-select" on:change=pick>
+                            <option value="" selected=current.is_empty()>
+                                "Automatic (cheapest)"
+                            </option>
+                            {can_act
+                                .into_iter()
+                                .map(|o| {
+                                    let chosen = o.id == current;
+                                    view! {
+                                        <option value=o.id.clone() selected=chosen>
+                                            {o.label.clone()}
+                                        </option>
+                                    }
+                                })
+                                .collect_view()}
+                        </select>
+                    }
+                }}
+            </Suspense>
         </div>
     }
 }

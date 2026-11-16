@@ -673,9 +673,10 @@ const REVIEW: &str = "You are in Review mode. You are reviewing someone else's p
      1. Read what the pull request claims to do and what the user asked you to look at, then \
         `git log` and `git diff` against its base to see what changed.\n\
      2. Run it. Install what it needs, build it, start it (with `tmux_run` for anything \
-        long-running), and **exercise the change in the browser**: navigate to it, click \
-        through it, take screenshots, read the console. Test what it claims, then the edges \
-        it is likely to have missed. If it cannot be run in a browser, say why and test it \
+        long-running), and **exercise the change in the browser** with `browser_test`: \
+        give it the URL and say exactly what to click through and check, and a cheaper agent \
+        drives the browser and reports back with screenshots. Test what it claims, then the \
+        edges it is likely to have missed. If it cannot be run in a browser, say why and test it \
         the way it can be.\n\
      3. Run the project's tests and checks.\n\
      4. Read the code: correctness, edge cases, error handling, security, performance, \
@@ -708,7 +709,9 @@ const REVIEW: &str = "You are in Review mode. You are reviewing someone else's p
 /// the handoff.
 const FULL: &str = "You are in Work mode: you have full tool access and are working in the \
      directory above. Use the tools -- read before you change, and check your work by running \
-     it rather than by assuming. When the work is complete, let the user know what you did and \
+     it rather than by assuming. To check a page, start it and hand the clicking to \
+     `browser_test` -- say what to test and where, and a cheaper agent does it and reports \
+     back. When the work is complete, let the user know what you did and \
      what it means for them, concisely and without repeating output they can already see.";
 
 const CARRYING_OUT: &str = "You are carrying out a plan the user approved. It is above, in \

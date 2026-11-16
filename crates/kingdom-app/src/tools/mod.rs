@@ -29,6 +29,7 @@
 pub mod ask_user_question;
 pub mod bash;
 pub mod browser;
+pub mod browser_test;
 // Running a path-taking tool inside a sealed plan's own filesystem, so the
 // kernel confines it rather than a string comparison. See the module docs.
 pub mod inside;
@@ -155,10 +156,12 @@ pub fn all(permissions: Permissions) -> Vec<Box<dyn Tool>> {
     //
     // A review above all: trying the pull request in a browser before reading
     // its code is the first thing it is asked to do.
-    if matches!(
-        permissions,
-        Permissions::Browse | Permissions::Propose | Permissions::Review | Permissions::Full
-    ) {
+    //
+    // Only a subagent drives a browser directly. A plan the King opened holds
+    // `browser_test` instead, which hands the clicking to a cheaper model: a
+    // browser pass is many small rounds, and paying the planning model's price
+    // for each was the waste this removes. See `browser_test`.
+    if matches!(permissions, Permissions::Browse) {
         tools.extend::<Vec<Box<dyn Tool>>>(vec![
             Box::new(browser::BrowserNavigate),
             Box::new(browser::BrowserClick),
@@ -190,6 +193,15 @@ pub fn all(permissions: Permissions) -> Vec<Box<dyn Tool>> {
             Box::new(tmux::Tmux),
             Box::new(ask_user_question::AskUserQuestion),
         ]);
+    }
+
+    // Testing a page, through a cheaper subagent. Everywhere the browser tools
+    // used to be, except in the subagent itself, which has them directly.
+    if matches!(
+        permissions,
+        Permissions::Propose | Permissions::Review | Permissions::Full
+    ) {
+        tools.push(Box::new(browser_test::BrowserTest));
     }
 
     // Putting a plan to the user: only while proposing. A plan with full
@@ -1482,14 +1494,7 @@ mod tests {
         let reviewing = sandbox().under(Permissions::Review);
         let names: Vec<&str> = all(Permissions::Review).iter().map(|t| t.name()).collect();
 
-        for needed in [
-            "bash",
-            "tmux_run",
-            "browser_navigate",
-            "browser_take_screenshot",
-            "submit_review",
-            "patch",
-        ] {
+        for needed in ["bash", "tmux_run", "browser_test", "submit_review", "patch"] {
             assert!(
                 names.contains(&needed),
                 "{needed} is how a review does its job"
@@ -1685,7 +1690,7 @@ mod tests {
             "read_file",
             "search",
             "bash",
-            "browser_navigate",
+            "browser_test",
             "propose_plan",
         ] {
             assert!(
@@ -1719,6 +1724,8 @@ mod tests {
     #[test]
     fn a_shell_asks_for_patience_and_a_browser_sets_a_deadline() {
         let shop = sandbox();
+        // Browser tools are a subagent's alone; `bash` is checked under Full.
+        let browsing = sandbox().under(Permissions::Browse);
 
         assert_eq!(
             waits_for("bash", &serde_json::json!({ "cmd": "cargo build" }), &shop),
@@ -1729,7 +1736,7 @@ mod tests {
             waits_for(
                 "browser_click",
                 &serde_json::json!({ "selector": ".btn" }),
-                &shop
+                &browsing
             ),
             Some(WaitBudget::Deadline { seconds: 30 }),
             "a browser call that runs out of time has failed, and nothing is left running"
@@ -1746,6 +1753,8 @@ mod tests {
     #[test]
     fn a_wait_is_the_models_own_where_it_gave_one_and_the_tools_default_otherwise() {
         let shop = sandbox();
+        // Browser tools are a subagent's alone; `bash` is checked under Full.
+        let browsing = sandbox().under(Permissions::Browse);
 
         assert_eq!(
             waits_for(
@@ -1760,7 +1769,7 @@ mod tests {
             waits_for(
                 "browser_navigate",
                 &serde_json::json!({ "url": "http://localhost", "timeout": "2m" }),
-                &shop
+                &browsing
             ),
             Some(WaitBudget::Deadline { seconds: 120 }),
             "a timeout is read in the tool's own vocabulary, so `2m` is two minutes"
@@ -1769,7 +1778,7 @@ mod tests {
             waits_for(
                 "browser_navigate",
                 &serde_json::json!({ "url": "http://localhost" }),
-                &shop
+                &browsing
             ),
             Some(WaitBudget::Deadline { seconds: 15 }),
             "acting on a page that is already there gets the shorter default"
@@ -1778,7 +1787,7 @@ mod tests {
             waits_for(
                 "browser_wait_for_selector",
                 &serde_json::json!({ "selector": "#app" }),
-                &shop
+                &browsing
             ),
             Some(WaitBudget::Deadline { seconds: 30 }),
             "waiting for a page to become something gets the longer one"

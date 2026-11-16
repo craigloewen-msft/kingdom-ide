@@ -496,3 +496,14 @@
   white-space: pre;
   overflow-x: auto;
 }
+
+.tester-select {
+  flex: 1;
+  padding: 3px 6px;
+  background: t.$deep;
+  border: 1px solid t.$edge;
+  border-radius: t.$radius;
+  color: t.$ink-dim;
+  font-size: 11px;
+  font-family: t.$font-mono;
+}
