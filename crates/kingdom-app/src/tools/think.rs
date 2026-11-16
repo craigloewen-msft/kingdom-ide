@@ -9,6 +9,10 @@
 //! (schema out, call in, tool call recorded, result back) without touching the
 //! filesystem, so a failure here is a failure in the machinery rather than in
 //! anything it drives.
+//!
+//! **Withheld from a model that reasons natively.** Such a model already has
+//! somewhere to think, and Claude 5.5 refuses a request that offers this tool
+//! as an attempt to extract its reasoning. See `ToolSpec::for_model`.
 
 use super::{Sandbox, Tool};
 use kingdom_core::ToolOutcome;

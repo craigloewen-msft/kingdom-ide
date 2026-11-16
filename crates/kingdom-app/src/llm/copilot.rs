@@ -165,16 +165,22 @@ impl Provider for CopilotProvider {
         // model, read from the model, rather than a constant that is wrong for
         // everything except whatever it was tuned against.
         let max_output_tokens = entry.as_ref().and_then(|o| o.max_output_tokens);
+        // A model that declares reasoning levels thinks before it answers. See
+        // `ToolSpec::for_model` for why that decides whether it sees `think`.
+        let reasons = entry.as_ref().is_some_and(|o| !o.efforts.is_empty());
 
-        Ok(Box::new(CopilotModel::new(
-            cred.token,
-            &choice.model,
-            choice.effort,
-            can_act,
-            can_see,
-            context_window,
-            max_output_tokens,
-        )))
+        Ok(Box::new(
+            CopilotModel::new(
+                cred.token,
+                &choice.model,
+                choice.effort,
+                can_act,
+                can_see,
+                context_window,
+                max_output_tokens,
+            )
+            .reasoning(reasons),
+        ))
     }
 }
 
@@ -339,6 +345,8 @@ pub struct CopilotModel {
     can_act: bool,
     /// Whether this model can be shown an image, as its catalogue declared.
     can_see: bool,
+    /// Whether this model reasons natively, as its catalogue declared.
+    reasons: bool,
     /// How much this model will hold, as its catalogue declared. `0` when it
     /// declared nothing, which yields no reading rather than a guess.
     context_window: usize,
@@ -373,10 +381,17 @@ impl CopilotModel {
             effort,
             can_act,
             can_see,
+            reasons: false,
             context_window,
             max_output_tokens,
             http: reqwest::Client::new(),
         }
+    }
+
+    /// Records whether this model reasons natively. See [`Model::reasons`].
+    pub fn reasoning(mut self, reasons: bool) -> Self {
+        self.reasons = reasons;
+        self
     }
 
     /// The name Copilot knows this model by, with the namespace stripped.
@@ -1176,6 +1191,10 @@ impl Model for CopilotModel {
 
     fn can_see(&self) -> bool {
         self.can_see
+    }
+
+    fn reasons(&self) -> bool {
+        self.reasons
     }
 
     fn context_window(&self) -> usize {
@@ -3037,5 +3056,31 @@ mod tests {
         );
         assert_eq!(model.id(), "copilot/claude-opus-5");
         assert_eq!(model.api_name(), "claude-opus-5");
+    }
+
+    /// A model that reasons natively is not offered `think`: Claude 5.5 stops
+    /// with a `reasoning_extraction` refusal when it is. One that does not
+    /// still gets it.
+    #[test]
+    fn think_is_offered_only_to_a_model_that_does_not_reason_natively() {
+        let offered = |reasons: bool| {
+            let model = CopilotModel::new("t".into(), "copilot/m", None, true, true, 0, None)
+                .reasoning(reasons);
+            crate::llm::ToolSpec::for_model(&model, crate::tools::Permissions::Full)
+                .into_iter()
+                .map(|t| t.name)
+                .collect::<Vec<_>>()
+        };
+
+        let reasoning = offered(true);
+        assert!(
+            !reasoning.iter().any(|t| t == "think"),
+            "a model that reasons natively must not be offered think: {reasoning:?}"
+        );
+        assert!(
+            reasoning.iter().any(|t| t == "bash"),
+            "only think is withheld"
+        );
+        assert!(offered(false).iter().any(|t| t == "think"));
     }
 }

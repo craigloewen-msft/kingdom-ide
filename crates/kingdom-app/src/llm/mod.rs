@@ -121,6 +121,15 @@ impl ToolSpec {
     /// one with no vision would call `read_image`, be handed something it
     /// cannot look at, and have spent one of the user's turns discovering that.
     ///
+    /// A model that reasons natively is not offered `think` either. It has no
+    /// use for a scratchpad, and offering one costs the turn: Anthropic's
+    /// Claude 5.5 models read a tool whose argument is "the reasoning" as an
+    /// attempt to extract their thinking, and stop with
+    /// `stop_reason: "refusal"` (`stop_details.category:
+    /// "reasoning_extraction"`) -- which Copilot reports as a bare
+    /// `content_filter`. Measured on a real opening request: blocked on 4 of 8
+    /// tries with the tool offered, 0 of 8 without.
+    ///
     /// Both live here so neither is a check a caller has to remember.
     pub fn for_model(model: &dyn Model, permissions: crate::tools::Permissions) -> Vec<Self> {
         if !model.can_act() {
@@ -129,9 +138,11 @@ impl ToolSpec {
             return Vec::new();
         }
         let sighted = model.can_see();
+        let reasons = model.reasons();
         Self::all(permissions)
             .into_iter()
             .filter(|t| sighted || t.name != "read_image")
+            .filter(|t| !reasons || t.name != "think")
             .collect()
     }
 }
@@ -504,6 +515,16 @@ pub trait Model: Send + Sync {
     /// tool it was given wastes nothing; a provider handed an image it cannot
     /// parse rejects the whole request. A backend that can see says so.
     fn can_see(&self) -> bool {
+        false
+    }
+
+    /// Whether this model reasons natively, before it answers.
+    ///
+    /// Such a model is not offered the `think` tool -- see
+    /// [`ToolSpec::for_model`]. Defaults to *false* so a backend that says
+    /// nothing keeps the tool, which is the harmless direction for a model
+    /// that cannot think on its own.
+    fn reasons(&self) -> bool {
         false
     }
 
