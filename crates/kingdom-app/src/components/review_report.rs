@@ -10,9 +10,14 @@
 //! Like the proposal card, **nothing here talks to the server**. Asking a
 //! follow-up is the chamber's composer, closing the review is its Done picker,
 //! and asking for a fix is `on_fix` -- all owned by `ConversationBody`.
+//!
+//! "File comments" swaps the actions for an editor: one row per comment the
+//! court suggested, each with a checkbox and its text open to edit. Its two
+//! exits both close the review -- `on_post` files the checked ones on GitHub
+//! first, `on_archive` files nothing.
 
 use crate::components::Prose;
-use kingdom_core::{PullRequestRef, PullRequestReview};
+use kingdom_core::{comments_to_file, PullRequestRef, PullRequestReview, ReviewComment};
 use leptos::prelude::*;
 
 #[component]
@@ -26,13 +31,52 @@ pub fn ReviewReport(
     /// twice into two fixes.
     #[prop(into)]
     fixing: Signal<bool>,
+    /// Files the checked, edited comments on GitHub, then closes the review.
+    on_post: Callback<Vec<ReviewComment>>,
+    /// Closes the review without filing anything.
+    on_archive: Callback<()>,
+    /// True while comments are being filed or the review closed.
+    #[prop(into)]
+    posting: Signal<bool>,
 ) -> impl IntoView {
+    // The comment editor. Seeded once per card: a revised review is a new
+    // card, so edits never outlive the findings they were made against.
+    let (filing, set_filing) = signal(false);
+    let rows: Vec<(RwSignal<bool>, RwSignal<String>, String)> = comments_to_file(&review)
+        .into_iter()
+        .map(|c| {
+            (
+                RwSignal::new(true),
+                RwSignal::new(c.body.clone()),
+                c.location(),
+            )
+        })
+        .collect();
+    let originals = StoredValue::new(comments_to_file(&review));
+    let rows = StoredValue::new(rows);
+    let chosen = move || {
+        rows.with_value(|rows| {
+            originals.with_value(|orig| {
+                rows.iter()
+                    .zip(orig)
+                    .filter(|((on, text, _), _)| on.get() && !text.get().trim().is_empty())
+                    .map(|((_, text, _), c)| ReviewComment {
+                        body: text.get().trim().to_string(),
+                        ..c.clone()
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+    };
+    let count = move || chosen().len();
     // Opens full, for the proposal's reason: reading this is the King's one
     // job at this moment. Collapsible, because the deeds behind it -- the
     // screenshots especially -- are often what he wants to check.
     let (full, set_full) = signal(true);
     let revised = review.revision > 1;
     let recommendation = review.recommendation;
+    let url = pull.url.clone();
+    let number = pull.number;
 
     view! {
         <div class="chat-proposal chat-report" class:full=move || full.get()>
@@ -65,31 +109,105 @@ pub fn ReviewReport(
 
             <Prose text=without_headline(&review.body) class="proposal-body"/>
 
-            <div class="proposal-actions">
-                <button
-                    class="proposal-accept report-fix"
-                    title="Open a new plan that proposes how to fix these findings. Once you \
-                           approve it and the work is done, finishing it pushes the fix to \
-                           the pull request's branch."
-                    disabled=move || fixing.get()
-                    on:click=move |_| on_fix.run(())
-                >
-                    {move || if fixing.get() { "Opening\u{2026}" } else { "Fix these findings" }}
-                </button>
-                <a
-                    class="report-open"
-                    href=pull.url.clone()
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    title="Open the pull request on GitHub, to act on these findings yourself"
-                >
-                    {format!("Open #{} on GitHub \u{2197}", pull.number)}
-                </a>
-                <span class="proposal-hint">
-                    "Nothing has been posted to GitHub. Ask about any of it below, have \
-                     the court fix it on the pull request, or close the review with Done."
-                </span>
-            </div>
+            <Show
+                when=move || filing.get()
+                fallback=move || view! {
+                    <div class="proposal-actions">
+                        <button
+                            class="proposal-accept report-fix"
+                            title="Open a new plan that proposes how to fix these findings. Once you \
+                                   approve it and the work is done, finishing it pushes the fix to \
+                                   the pull request's branch."
+                            disabled=move || fixing.get()
+                            on:click=move |_| on_fix.run(())
+                        >
+                            {move || if fixing.get() { "Opening\u{2026}" } else { "Fix these findings" }}
+                        </button>
+                        <button
+                            class="report-file"
+                            title="Choose and edit the comments to post on the pull request"
+                            on:click=move |_| set_filing.set(true)
+                        >
+                            "File comments"
+                        </button>
+                        <a
+                            class="report-open"
+                            href=url.clone()
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title="Open the pull request on GitHub, to act on these findings yourself"
+                        >
+                            {format!("Open #{number} on GitHub \u{2197}")}
+                        </a>
+                        <span class="proposal-hint">
+                            "Nothing has been posted to GitHub. Ask about any of it below, have \
+                             the court fix it, file its comments, or close the review with Done."
+                        </span>
+                    </div>
+                }
+            >
+                <div class="report-comments">
+                    <p class="report-comments-lead">
+                        "Comments to file on the pull request. Untick any you do not want \
+                         posted, and edit the rest as you like."
+                    </p>
+                    {rows.get_value().into_iter().map(|(on, text, location)| view! {
+                        <div class="report-comment" class:off=move || !on.get()>
+                            <label class="report-comment-head">
+                                <input
+                                    type="checkbox"
+                                    prop:checked=move || on.get()
+                                    on:change=move |ev| on.set(event_target_checked(&ev))
+                                />
+                                <code class="report-comment-at">{location}</code>
+                            </label>
+                            <textarea
+                                class="report-comment-text"
+                                rows="4"
+                                prop:value=move || text.get()
+                                disabled=move || !on.get()
+                                on:input=move |ev| text.set(event_target_value(&ev))
+                            ></textarea>
+                        </div>
+                    }).collect_view()}
+                    <div class="proposal-actions">
+                        <button
+                            class="proposal-accept report-post"
+                            title="Post the ticked comments as one review on GitHub, then archive this review"
+                            disabled=move || posting.get() || count() == 0
+                            on:click=move |_| on_post.run(chosen())
+                        >
+                            {move || if posting.get() {
+                                "Posting\u{2026}".to_string()
+                            } else {
+                                match count() {
+                                    1 => "Post 1 comment".to_string(),
+                                    n => format!("Post {n} comments"),
+                                }
+                            }}
+                        </button>
+                        <button
+                            class="report-archive"
+                            title="Post nothing and archive this review"
+                            disabled=move || posting.get()
+                            on:click=move |_| on_archive.run(())
+                        >
+                            "Archive"
+                        </button>
+                        <button
+                            class="report-back"
+                            disabled=move || posting.get()
+                            on:click=move |_| set_filing.set(false)
+                        >
+                            "Back"
+                        </button>
+                        <span class="proposal-hint">
+                            "Posted as a comment-only review in your name. Either way the \
+                             review is archived."
+                        </span>
+                    </div>
+                </div>
+            </Show>
         </div>
     }
 }

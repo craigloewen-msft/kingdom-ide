@@ -36,7 +36,8 @@ pub use model::*;
 pub use palette::{assign_banners, AgentPalette, BANNERS};
 pub use permissions::*;
 pub use pull_request::{
-    PullRequest, PullRequestList, PullRequestRef, PullRequestReview, Recommendation, ReviewDecision,
+    comments_to_file, PullRequest, PullRequestList, PullRequestRef, PullRequestReview,
+    Recommendation, ReviewComment, ReviewDecision,
 };
 pub use review::*;
 pub use services::{

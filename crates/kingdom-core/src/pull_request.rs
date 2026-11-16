@@ -29,8 +29,14 @@
 //! [`fix_prompt`]. It earns `Full` the way every plan does, by a proposal the
 //! King approves, and the review it came from stays read-only. Finishing it is
 //! the one time Kingdom writes to GitHub: it pushes the fix to the pull
-//! request's branch, never forced. Nothing is ever posted as a comment or a
-//! review.
+//! request's branch, never forced.
+//!
+//! # Filing comments
+//!
+//! The court may break its findings into [`ReviewComment`]s. Nothing is posted
+//! on its say-so: the King picks and edits them from the findings card, and
+//! only his "Post comments" files them -- as one GitHub review with event
+//! `COMMENT`, through his own `gh`. Never an approval or a change request.
 
 use crate::model::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -286,6 +292,70 @@ pub struct PullRequestReview {
     /// says "revised" tells the King his follow-up was actually answered.
     #[serde(default = "first")]
     pub revision: u32,
+    /// The findings broken into comments the King may file on GitHub, one per
+    /// point, anchored to a line where the court could. Empty for a review
+    /// written before comments existed; see [`comments_to_file`].
+    #[serde(default)]
+    pub comments: Vec<ReviewComment>,
+}
+
+/// One comment the court suggests filing on the pull request.
+///
+/// `path` and `line` together anchor it to a line of the diff (the new side);
+/// without both it is a general comment, filed in the review's body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewComment {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub line: Option<u32>,
+    pub body: String,
+}
+
+impl ReviewComment {
+    /// A comment on the pull request as a whole.
+    pub fn general(body: impl Into<String>) -> Self {
+        Self {
+            path: None,
+            line: None,
+            body: body.into(),
+        }
+    }
+
+    /// `path:line` when anchored, else `None`.
+    pub fn anchor(&self) -> Option<(&str, u32)> {
+        match (&self.path, self.line) {
+            (Some(p), Some(l)) if !p.trim().is_empty() && l > 0 => Some((p.as_str(), l)),
+            _ => None,
+        }
+    }
+
+    /// Where it points, as the King reads it.
+    pub fn location(&self) -> String {
+        match (self.anchor(), &self.path) {
+            (Some((p, l)), _) => format!("{p}:{l}"),
+            (None, Some(p)) if !p.trim().is_empty() => p.clone(),
+            _ => "General".to_string(),
+        }
+    }
+}
+
+/// The comments the King is offered to file for a review.
+///
+/// The court's own list when it gave one; otherwise the whole report as a
+/// single general comment, so a review from before comments existed -- or one
+/// where the court gave none -- still has something to file.
+pub fn comments_to_file(review: &PullRequestReview) -> Vec<ReviewComment> {
+    let given: Vec<ReviewComment> = review
+        .comments
+        .iter()
+        .filter(|c| !c.body.trim().is_empty())
+        .cloned()
+        .collect();
+    if !given.is_empty() {
+        return given;
+    }
+    vec![ReviewComment::general(review.body.trim())]
 }
 
 fn first() -> u32 {
@@ -472,7 +542,30 @@ mod tests {
             recommendation: Recommendation::Changes,
             at: None,
             revision: 1,
+            comments: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_review_without_comments_offers_its_report_as_one() {
+        let r = findings();
+        let c = comments_to_file(&r);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].location(), "General");
+        assert!(c[0].body.contains("double-submits"));
+
+        let mut r = findings();
+        r.comments = vec![
+            ReviewComment {
+                path: Some("src/a.rs".into()),
+                line: Some(3),
+                body: "bug".into(),
+            },
+            ReviewComment::general("  "),
+        ];
+        let c = comments_to_file(&r);
+        assert_eq!(c.len(), 1, "blank comments are dropped");
+        assert_eq!(c[0].location(), "src/a.rs:3");
     }
 
     /// The fix plan carries the review's conversation, but the final findings

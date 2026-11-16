@@ -693,7 +693,10 @@ const REVIEW: &str = "You are in Review mode. You are reviewing someone else's p
      - **Recommendations** -- what should change before this merges, in order.\n\
      - **Suggested review comments** -- comments the user could post on the pull request \
        themselves, each with its `path:line`.\n\n\
-     Then call `submit_review` with `report` set to that path and your recommendation. The \
+     Then call `submit_review` with `report` set to that path, your recommendation, and \
+     `comments` -- the suggested review comments again as a list, each anchored with `path` \
+     and `line` where it is about specific code. The user picks and edits them before \
+     anything is filed. The \
      user may ask follow-up questions; answer them, revise the report if your view changes, \
      and submit it again.";
 

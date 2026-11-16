@@ -22,7 +22,7 @@
 
 use super::propose_plan::{headline, text, DRAFT};
 use super::{Permissions, Refusal, Sandbox, Tool};
-use kingdom_core::{Recommendation, ToolOutcome};
+use kingdom_core::{Recommendation, ReviewComment, ToolOutcome};
 use serde_json::{json, Value};
 
 /// What a successful call returns, and what the turn loop matches to know the
@@ -51,7 +51,12 @@ impl Tool for SubmitReview {
              {}.\n\n\
              Your turn ends here. If the user asks a follow-up, you will be asked again \
              with their question in front of you; revise the report and submit it again. \
-             This must be the only tool call in the response.",
+             This must be the only tool call in the response.\n\n\
+             Also pass `comments`: your findings as the review comments you would leave on \
+             the pull request, one per point, each anchored with `path` and `line` (a line \
+             on the new side of the diff) where it is about specific code. The user picks, \
+             edits and may file them on GitHub; nothing is posted unless they do. Write \
+             each one to the author, self-contained and brief.",
             keys.join(", ")
         )
     }
@@ -79,6 +84,20 @@ impl Tool for SubmitReview {
                                     changes: should not merge as it stands. discuss: a \
                                     question the user must settle, or something you could \
                                     not test."
+                },
+                "comments": {
+                    "type": "array",
+                    "description": "Review comments the user may file on GitHub. Omit path \
+                                    and line for a comment on the pull request as a whole.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "File path relative to the repository root." },
+                            "line": { "type": "integer", "description": "Line number in the new version of the file." },
+                            "body": { "type": "string", "description": "The comment, as markdown." }
+                        },
+                        "required": ["body"]
+                    }
                 }
             },
             "required": ["report", "recommendation"]
@@ -102,11 +121,74 @@ impl Tool for SubmitReview {
     }
 }
 
+/// What a valid call hands back.
+#[derive(Debug, Clone)]
+pub struct Submitted {
+    pub title: String,
+    pub body: String,
+    pub recommendation: Recommendation,
+    pub comments: Vec<ReviewComment>,
+}
+
+/// The suggested comments, or why they cannot be read.
+fn comments(input: &Value) -> Result<Vec<ReviewComment>, Refusal> {
+    let bad = |detail: String| Refusal::BadArguments {
+        tool: "submit_review".to_string(),
+        detail,
+    };
+    let Some(value) = input.get("comments").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = value.as_array() else {
+        return Err(bad(
+            "`comments` must be an array of {path, line, body}".into()
+        ));
+    };
+    let mut out = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let body = item
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if body.is_empty() {
+            return Err(bad(format!("comment {} has no `body`", i + 1)));
+        }
+        let path = item
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(|p| p.trim_start_matches("./").to_string());
+        let line = match item.get("line") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_u64().filter(|n| *n > 0 && *n <= u32::MAX as u64) {
+                Some(n) => Some(n as u32),
+                None => {
+                    return Err(bad(format!(
+                        "comment {} has a `line` that is not a positive whole number",
+                        i + 1
+                    )))
+                }
+            },
+        };
+        if line.is_some() && path.is_none() {
+            return Err(bad(format!("comment {} has a `line` but no `path`", i + 1)));
+        }
+        out.push(ReviewComment {
+            path,
+            line,
+            body: body.to_string(),
+        });
+    }
+    Ok(out)
+}
+
 /// The headline, report and recommendation the call names, or why not.
 ///
 /// Shared by [`Tool::run`] and [`submitted`], so the tool refusing a call and
 /// the turn loop recording one cannot disagree about what counts.
-fn read(input: &Value, shop: &Sandbox) -> Result<(String, String, Recommendation), Refusal> {
+fn read(input: &Value, shop: &Sandbox) -> Result<Submitted, Refusal> {
     let path = text(input, "report");
     if path.is_empty() {
         return Err(Refusal::BadArguments {
@@ -126,6 +208,7 @@ fn read(input: &Value, shop: &Sandbox) -> Result<(String, String, Recommendation
         });
     };
 
+    let comments = comments(input)?;
     let resolved = shop.resolve(&path)?;
     let body = match std::fs::read_to_string(&resolved) {
         Ok(body) => body,
@@ -154,12 +237,17 @@ fn read(input: &Value, shop: &Sandbox) -> Result<(String, String, Recommendation
         )));
     };
 
-    Ok((title, body, recommendation))
+    Ok(Submitted {
+        title,
+        body,
+        recommendation,
+        comments,
+    })
 }
 
 /// What the turn loop records, read off the arguments of a call it is about to
 /// run. `None` when the call would be refused.
-pub fn submitted(input: &Value, shop: &Sandbox) -> Option<(String, String, Recommendation)> {
+pub fn submitted(input: &Value, shop: &Sandbox) -> Option<Submitted> {
     read(input, shop).ok()
 }
 
@@ -191,10 +279,33 @@ mod tests {
         let outcome = SubmitReview.run(call("changes"), &shop).await;
         assert!(matches!(&outcome, ToolOutcome::Done { output, .. } if output == SUBMITTED));
 
-        let (title, body, recommendation) = submitted(&call("changes"), &shop).unwrap();
-        assert_eq!(title, "Works, one bug");
-        assert!(body.contains("## Findings"));
-        assert_eq!(recommendation, Recommendation::Changes);
+        let got = submitted(&call("changes"), &shop).unwrap();
+        assert_eq!(got.title, "Works, one bug");
+        assert!(got.body.contains("## Findings"));
+        assert_eq!(got.recommendation, Recommendation::Changes);
+        assert!(got.comments.is_empty());
+    }
+
+    #[test]
+    fn comments_are_read_and_bad_ones_refused() {
+        let ok = json!({ "comments": [
+            { "path": "./src/a.rs", "line": 4, "body": " fix " },
+            { "body": "overall fine" }
+        ]});
+        let c = comments(&ok).unwrap();
+        assert_eq!(c[0].path.as_deref(), Some("src/a.rs"));
+        assert_eq!(c[0].line, Some(4));
+        assert_eq!(c[0].body, "fix");
+        assert_eq!(c[1].location(), "General");
+
+        for bad in [
+            json!({ "comments": "x" }),
+            json!({ "comments": [{ "path": "a" }] }),
+            json!({ "comments": [{ "line": 3, "body": "b" }] }),
+            json!({ "comments": [{ "path": "a", "line": -1, "body": "b" }] }),
+        ] {
+            assert!(comments(&bad).is_err(), "{bad}");
+        }
     }
 
     /// Each refusal names the fix, so the model recovers in one turn.

@@ -670,10 +670,8 @@ pub(crate) async fn converse(
                         // next move is the King's, and it is a reading.
                         let handed_back = matches!(&outcome, ToolOutcome::Done { output, .. }
                             if output == crate::tools::submit_review::SUBMITTED);
-                        if let (Some((title, body, recommendation)), true) =
-                            (found.clone(), handed_back)
-                        {
-                            p.submit_review(title, body, recommendation);
+                        if let (Some(f), true) = (found.clone(), handed_back) {
+                            p.submit_review(f.title, f.body, f.recommendation, f.comments);
                             p.working_on = None;
                             p.status = kingdom_core::PlanStatus::AwaitingReview;
                             proposed = Some(p.clone());

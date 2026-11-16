@@ -7,9 +7,9 @@
 
 use crate::api::{
     annotate_file, annotate_proposal, approve_plan, begin_fix, delete_entry, draft_plan,
-    end_terminal, finish_plan, get_kingdom, plan_briefing, plan_delete_file, plan_write_file, say,
-    send_file_notes, send_notes, set_aside_plan, stop_plan, unqueue, withdraw_file_note,
-    withdraw_note,
+    end_terminal, finish_plan, get_kingdom, plan_briefing, plan_delete_file, plan_write_file,
+    post_review_comments, say, send_file_notes, send_notes, set_aside_plan, stop_plan, unqueue,
+    withdraw_file_note, withdraw_note,
 };
 use crate::app::KingdomState;
 use crate::components::prompt_bar::autogrow;
@@ -719,6 +719,30 @@ fn ConversationBody(
     let fixing_pending = fix.pending();
     let on_fix = Callback::new(move |_: ()| {
         fix.dispatch(id.get_value());
+    });
+
+    // Filing the King's chosen comments, then closing the review: posting is
+    // a completion action, so it ends with the same archive Done offers. A
+    // refusal from GitHub leaves the review open, editor and edits intact.
+    let post = Action::new(move |comments: &Vec<kingdom_core::ReviewComment>| {
+        let comments = comments.clone();
+        let review = id.get_value();
+        async move {
+            match post_review_comments(review.to_string(), comments).await {
+                Ok(_) => {
+                    state.error.set(None);
+                    finish.dispatch((review, Disposition::Archive));
+                }
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+        }
+    });
+    let posting = Signal::derive(move || post.pending().get() || finish.pending().get());
+    let on_post = Callback::new(move |comments: Vec<kingdom_core::ReviewComment>| {
+        post.dispatch(comments);
+    });
+    let on_archive = Callback::new(move |_: ()| {
+        finish.dispatch((id.get_value(), Disposition::Archive));
     });
 
     // Accepting a plan makes no model call of its own -- it grants, and then
@@ -1567,6 +1591,9 @@ fn ConversationBody(
                                 pull=pull
                                 on_fix=on_fix
                                 fixing=fixing_pending
+                                on_post=on_post
+                                on_archive=on_archive
+                                posting=posting
                             />
                         })}
                     </Show>

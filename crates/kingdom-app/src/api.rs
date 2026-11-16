@@ -1002,6 +1002,76 @@ pub async fn begin_fix(review: String) -> Result<Plan, ServerFnError> {
     Ok(plan)
 }
 
+/// Files the comments the King picked and edited from a review's findings, as
+/// one GitHub review with event `COMMENT`. Returns its address.
+///
+/// The second of Kingdom's two writes to GitHub (the other is pushing a fix),
+/// and like that one it happens only on the King's own press. It runs here,
+/// with the server's -- the King's -- `gh`; the review plan itself is cut off
+/// from GitHub and stays so. The browser archives the review after.
+#[server(PostReviewComments, "/api")]
+pub async fn post_review_comments(
+    review: String,
+    comments: Vec<kingdom_core::ReviewComment>,
+) -> Result<String, ServerFnError> {
+    let review_id = PlanId::new(review);
+    let comments: Vec<_> = comments
+        .into_iter()
+        .filter(|c| !c.body.trim().is_empty())
+        .collect();
+    if comments.is_empty() {
+        return Err(ServerFnError::new(
+            "There is nothing to file: every comment is unchecked or empty.",
+        ));
+    }
+    let (city_root, pr) = {
+        let kingdom = lock()?;
+        let Some(reviewing) = kingdom.plan(&review_id) else {
+            return Err(ServerFnError::new(
+                "That review is no longer in the records.",
+            ));
+        };
+        let Some(pr) = reviewing.workspace.mode.pull_request() else {
+            return Err(ServerFnError::new(
+                "Only a review of a pull request has comments to file.",
+            ));
+        };
+        if reviewing.pr_review.is_none() {
+            return Err(ServerFnError::new("This review has no findings yet."));
+        }
+        if reviewing.mid_turn() {
+            return Err(ServerFnError::new(
+                "The review is still working. Wait for it to finish before filing comments.",
+            ));
+        }
+        let Some(city) = kingdom.city(&reviewing.city) else {
+            return Err(ServerFnError::new("That review's city is gone."));
+        };
+        (
+            std::path::Path::new(&kingdom.root).join(&city.path),
+            pr.clone(),
+        )
+    };
+
+    let url = crate::github::post_review(&city_root, pr.number, &pr.head_sha, &comments)
+        .await
+        .map_err(ServerFnError::new)?;
+
+    let mut kingdom = lock()?;
+    let filed = comments.len();
+    update(&mut kingdom, &review_id, |p| {
+        p.note(
+            NoteKind::Workspace,
+            format!(
+                "Filed {filed} comment{} on #{} as a GitHub review: {url}",
+                if filed == 1 { "" } else { "s" },
+                pr.number
+            ),
+        );
+    });
+    Ok(url)
+}
+
 /// Whether this machine can give a plan a network of its own.
 ///
 /// `None` when it can; the string is what to tell the King when it cannot, and

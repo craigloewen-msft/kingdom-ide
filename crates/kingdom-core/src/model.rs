@@ -1454,6 +1454,7 @@ impl Plan {
         title: impl Into<String>,
         body: impl Into<String>,
         recommendation: crate::Recommendation,
+        comments: Vec<crate::ReviewComment>,
     ) {
         let revision = self.pr_review.as_ref().map_or(1, |r| r.revision + 1);
         self.pr_review = Some(crate::PullRequestReview {
@@ -1462,6 +1463,7 @@ impl Plan {
             recommendation,
             at: Timestamp::now(),
             revision,
+            comments,
         });
     }
 
@@ -5328,7 +5330,12 @@ mod pull_request_review_tests {
     #[test]
     fn findings_ask_for_the_king_until_the_court_is_working_again() {
         let mut plan = review();
-        plan.submit_review("# Works", "# Works\n\nbody", Recommendation::Merge);
+        plan.submit_review(
+            "# Works",
+            "# Works\n\nbody",
+            Recommendation::Merge,
+            Vec::new(),
+        );
         assert_eq!(plan.wants_attention(), None, "still drafting");
 
         plan.status = PlanStatus::AwaitingReview;
@@ -5337,7 +5344,7 @@ mod pull_request_review_tests {
         assert!(plan.standing_proposal().is_none());
 
         plan.status = PlanStatus::Drafting;
-        plan.submit_review("Revised", "# Revised", Recommendation::Changes);
+        plan.submit_review("Revised", "# Revised", Recommendation::Changes, Vec::new());
         plan.status = PlanStatus::AwaitingReview;
         let latest = plan.standing_review().unwrap();
         assert_eq!(latest.revision, 2);
@@ -5362,7 +5369,7 @@ mod pull_request_review_tests {
     #[test]
     fn a_review_survives_being_written_and_read_back() {
         let mut plan = review();
-        plan.submit_review("Works", "# Works", Recommendation::Discuss);
+        plan.submit_review("Works", "# Works", Recommendation::Discuss, Vec::new());
         let back: Plan = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
         assert_eq!(back, plan);
         assert_eq!(back.workspace.mode.label(), "pull request #42");
@@ -5415,6 +5422,7 @@ mod pull_request_review_tests {
             "# Bug",
             "# Bug\n\nIt double-submits.",
             Recommendation::Changes,
+            Vec::new(),
         );
         plan.status = PlanStatus::AwaitingReview;
         plan

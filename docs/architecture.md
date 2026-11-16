@@ -57,10 +57,10 @@ crates/
                     Stopping is shared with api::stop_plan through turns.rs
                     rather than by either side reaching into the other   (ssr)
     scan.rs         Filesystem scanning                      (ssr)
-    github.rs       Reading open pull requests through `gh`. Read-only on
-                    purpose: nothing in Kingdom posts to GitHub. The one
-                    write -- pushing a finished fix to its pull request's
-                    branch -- is plain git, in worktree::push_fix  (ssr)
+    github.rs       Reading open pull requests through `gh`, and filing
+                    the review comments the King picked (post_review,
+                    event COMMENT, only on his press). Pushing a finished
+                    fix is plain git, in worktree::push_fix      (ssr)
     events.rs       Publishing a plan's changes to its watchers, and a digest
                     of every plan to the rail                 (ssr)
     watch.rs        The chamber's push socket, and the rail's

@@ -637,7 +637,11 @@ impl MockModel {
                                 tool: "submit_review".to_string(),
                                 input: serde_json::json!({
                                     "report": draft,
-                                    "recommendation": "changes"
+                                    "recommendation": "changes",
+                                    "comments": [
+                                        { "body": "Thanks for this. A couple of small points below. (Drafted by the mock model.)" },
+                                        { "path": "README.md", "line": 1, "body": "Could this handle the empty case?" }
+                                    ]
                                 }),
                             },
                         ])

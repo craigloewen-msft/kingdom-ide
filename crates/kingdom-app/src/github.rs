@@ -19,7 +19,7 @@
 //! Every ordinary absence -- no `gh`, not logged in, no GitHub remote -- is an
 //! [`PullRequestList::Unavailable`] with what to do about it, never an `Err`.
 
-use kingdom_core::{PullRequest, PullRequestList, ReviewDecision};
+use kingdom_core::{PullRequest, PullRequestList, ReviewComment, ReviewDecision};
 use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
@@ -118,6 +118,77 @@ pub async fn view(city_root: &Path, number: u64) -> Result<(PullRequest, String)
     Ok((pull, remote))
 }
 
+/// Files comments on a pull request as one GitHub review, event `COMMENT`.
+///
+/// The King's own `gh`, run by the server -- never the review plan's, which is
+/// logged out on purpose. Line comments GitHub refuses (a line outside the
+/// diff answers 422) are not lost: the review is sent once more with them
+/// folded into its body. Returns the review's address on GitHub.
+pub async fn post_review(
+    city_root: &Path,
+    number: u64,
+    head_sha: &str,
+    comments: &[ReviewComment],
+) -> Result<String, String> {
+    let repository = repository(city_root).await?;
+    let endpoint = format!("repos/{repository}/pulls/{number}/reviews");
+    let args = ["api", endpoint.as_str(), "--method", "POST", "--input", "-"];
+
+    let anchored = review_request(head_sha, comments, true);
+    let answer = match gh_with(city_root, &args, Some(anchored.to_string().as_bytes())).await {
+        Ok(answer) => answer,
+        Err(e) if comments.iter().any(|c| c.anchor().is_some()) && is_unprocessable(&e) => {
+            let flat = review_request(head_sha, comments, false);
+            gh_with(city_root, &args, Some(flat.to_string().as_bytes())).await?
+        }
+        Err(e) => return Err(e),
+    };
+    let url = serde_json::from_str::<Value>(&answer)
+        .ok()
+        .and_then(|v| v.get("html_url")?.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("https://github.com/{repository}/pull/{number}"));
+    Ok(url)
+}
+
+/// Whether `gh api` failed because GitHub would not process the request --
+/// for a review, almost always a comment on a line outside the diff.
+fn is_unprocessable(error: &str) -> bool {
+    let e = error.to_lowercase();
+    e.contains("422") || e.contains("unprocessable") || e.contains("pull_request_review_thread")
+}
+
+/// The body of `POST /repos/{o}/{r}/pulls/{n}/reviews`.
+///
+/// General comments go in the review's body. Anchored ones go on their lines
+/// when `inline`, else into the body as `` `path:line` `` with their text -- the
+/// fallback when GitHub refuses a line.
+pub(crate) fn review_request(head_sha: &str, comments: &[ReviewComment], inline: bool) -> Value {
+    let mut body: Vec<String> = Vec::new();
+    let mut lines: Vec<Value> = Vec::new();
+    for c in comments {
+        let text = c.body.trim();
+        if text.is_empty() {
+            continue;
+        }
+        match c.anchor() {
+            Some((path, line)) if inline => lines.push(serde_json::json!({
+                "path": path, "line": line, "side": "RIGHT", "body": text,
+            })),
+            Some(_) => body.push(format!("**`{}`**\n\n{text}", c.location())),
+            None => body.push(text.to_string()),
+        }
+    }
+    let mut request = serde_json::json!({
+        "event": "COMMENT",
+        "body": body.join("\n\n---\n\n"),
+        "comments": lines,
+    });
+    if !head_sha.is_empty() {
+        request["commit_id"] = Value::String(head_sha.to_string());
+    }
+    request
+}
+
 /// `owner/name` of the repository `gh` resolves this project to.
 async fn repository(city_root: &Path) -> Result<String, String> {
     if !city_root.join(".git").exists() {
@@ -133,6 +204,13 @@ async fn repository(city_root: &Path) -> Result<String, String> {
 
 /// Runs `gh` in the project, returning its stdout or a sentence for the King.
 async fn gh(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    gh_with(cwd, args, None).await
+}
+
+/// [`gh`], with `input` fed to its stdin (for `--input -`).
+async fn gh_with(cwd: &Path, args: &[&str], input: Option<&[u8]>) -> Result<String, String> {
+    use tokio::io::AsyncWriteExt as _;
+
     let program = std::env::var(GH_VAR)
         .ok()
         .filter(|p| !p.trim().is_empty())
@@ -146,10 +224,24 @@ async fn gh(cwd: &Path, args: &[&str]) -> Result<String, String> {
         // waiting on one would hold this request until the timeout.
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .stdin(std::process::Stdio::null())
+        .stdin(if input.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
 
-    let output = match tokio::time::timeout(PATIENCE, command.output()).await {
+    let run = async {
+        let mut child = command.spawn()?;
+        if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
+            stdin.write_all(bytes).await?;
+            // Dropped, so `gh` sees the end of its input.
+        }
+        child.wait_with_output().await
+    };
+    let output = match tokio::time::timeout(PATIENCE, run).await {
         Err(_) => {
             return Err(format!(
                 "GitHub did not answer within {} seconds. Check the network and try again.",
@@ -345,6 +437,37 @@ mod tests {
       {"title": "no number, so not a pull request"},
       {"number": 9, "title": "Older", "author": null, "reviewDecision": ""}
     ]"#;
+
+    #[test]
+    fn a_review_request_puts_each_comment_in_its_place() {
+        let comments = [
+            ReviewComment::general("Overall fine."),
+            ReviewComment {
+                path: Some("src/a.rs".into()),
+                line: Some(7),
+                body: "Off by one.".into(),
+            },
+            ReviewComment::general("   "),
+        ];
+        let r = review_request("abc", &comments, true);
+        assert_eq!(r["event"], "COMMENT");
+        assert_eq!(r["commit_id"], "abc");
+        assert_eq!(r["body"], "Overall fine.");
+        assert_eq!(r["comments"][0]["path"], "src/a.rs");
+        assert_eq!(r["comments"][0]["line"], 7);
+        assert_eq!(r["comments"][0]["side"], "RIGHT");
+
+        let flat = review_request("abc", &comments, false);
+        assert_eq!(flat["comments"].as_array().unwrap().len(), 0);
+        let body = flat["body"].as_str().unwrap();
+        assert!(body.contains("Overall fine.") && body.contains("`src/a.rs:7`"));
+        assert!(body.contains("Off by one."));
+
+        assert!(is_unprocessable(
+            "gh refused: HTTP 422: Unprocessable Entity"
+        ));
+        assert!(!is_unprocessable("gh refused: HTTP 404"));
+    }
 
     #[test]
     fn a_listing_is_read_field_by_field() {
