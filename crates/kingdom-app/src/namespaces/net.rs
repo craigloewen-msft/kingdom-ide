@@ -249,7 +249,7 @@ pub fn forwards_of(plan: &PlanId) -> Vec<(u16, u16)> {
 /// Returns true when anything changed, so the caller can avoid publishing an
 /// event for a poll that found nothing.
 pub async fn reconcile(plan: &PlanId) -> bool {
-    let (listening, known, api_socket, holder) = {
+    let (listening, known, api_socket, holder, cdp) = {
         let registry = lock();
         let Some(namespace) = registry.get(plan) else {
             return false;
@@ -259,14 +259,19 @@ pub async fn reconcile(plan: &PlanId) -> bool {
             namespace.forwards.clone(),
             namespace.api_socket.clone(),
             namespace.holder,
+            namespace.cdp_ports.values().copied().collect::<Vec<u16>>(),
         )
     };
 
+    let (gone, new) = forward_changes(&listening, &known, &cdp);
     let mut changed = false;
 
     // Gone: the agent stopped its server, so the host port must stop answering.
-    for (guest, forward) in &known {
-        if !listening.contains(guest) && remove_hostfwd(&api_socket, forward.id).await.is_ok() {
+    for guest in &gone {
+        let Some(forward) = known.get(guest) else {
+            continue;
+        };
+        if remove_hostfwd(&api_socket, forward.id).await.is_ok() {
             if let Some(pid) = forward.relay {
                 kill(pid);
             }
@@ -278,10 +283,7 @@ pub async fn reconcile(plan: &PlanId) -> bool {
     }
 
     // New: something started listening, so give it a door on the host.
-    for guest in listening {
-        if known.contains_key(&guest) {
-            continue;
-        }
+    for guest in new {
         if let Some(forward) = add_forward(&api_socket, holder, guest).await {
             if let Some(ns) = lock().get_mut(plan) {
                 ns.forwards.insert(guest, forward);
@@ -291,6 +293,35 @@ pub async fn reconcile(plan: &PlanId) -> bool {
     }
 
     changed
+}
+
+/// Which forwards [`reconcile`] should remove and which it should add.
+///
+/// Chrome's CDP ports are left out of **both** answers. `reserve_cdp_port`
+/// adds that forward *before* Chrome is listening -- it has to, since the port
+/// is handed to Chrome at launch -- so for the seconds a launch takes the
+/// forward exists with no listener behind it. Treating it as "gone" then tore
+/// it down mid-launch, and the host's connection to Chrome was refused; plan
+/// 114's errand reported that as "the app is not running". Re-adding it as
+/// "new" would be just as wrong: it would draw a random host port that matches
+/// nothing Chrome printed. Those forwards belong to `reserve_cdp_port` alone.
+fn forward_changes(
+    listening: &[u16],
+    known: &HashMap<u16, Forward>,
+    cdp: &[u16],
+) -> (Vec<u16>, Vec<u16>) {
+    let mut gone: Vec<u16> = known
+        .keys()
+        .filter(|guest| !cdp.contains(guest) && !listening.contains(guest))
+        .copied()
+        .collect();
+    gone.sort_unstable();
+    let new = listening
+        .iter()
+        .filter(|guest| !cdp.contains(guest) && !known.contains_key(guest))
+        .copied()
+        .collect();
+    (gone, new)
 }
 
 /// How often a plan's namespace is asked what it is listening on.
@@ -1233,6 +1264,12 @@ pub async fn reserve_cdp_port(plan: &PlanId) -> Option<u16> {
     let api_socket = api_socket_path(&owner);
     for _ in 0..PORT_ATTEMPTS {
         let port = random_port();
+        // Free on the host first, as `add_forward` checks: slirp would refuse
+        // a port another program holds, but this costs nothing and keeps the
+        // number Chrome is handed one that is really ours.
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+            continue;
+        }
         // Bound directly rather than through the relay's own retry: the port
         // has to be free on *both* the namespace's tap0 test the relay will
         // make and the loopback address Chrome will actually bind, and
@@ -1586,6 +1623,30 @@ mod tests {
         *namespaces().lock().unwrap() = registry;
 
         assert_eq!(forwards_of(&plan), vec![(3000, 40001)]);
+    }
+
+    /// A browser's DevTools forward survives the seconds before Chrome
+    /// listens on it, and is never re-added under a random host port.
+    #[test]
+    fn a_cdp_forward_is_left_alone_while_chrome_starts() {
+        let mut known = HashMap::new();
+        for (guest, id) in [(3000, 1), (9222, 2), (4000, 3)] {
+            known.insert(
+                guest,
+                Forward {
+                    host_port: 40000 + guest,
+                    id,
+                    relay: None,
+                },
+            );
+        }
+        // 9222 is Chrome mid-launch: forwarded, not yet listening. 9333 is a
+        // second errand's Chrome, listening but deliberately not in `known`'s
+        // ordinary sense. 4000 stopped; 5000 just started.
+        let listening = [3000, 5000, 9333];
+        let (gone, new) = forward_changes(&listening, &known, &[9222, 9333]);
+        assert_eq!(gone, vec![4000]);
+        assert_eq!(new, vec![5000]);
     }
 
     /// A well relay listens inside the namespace, and must not be mistaken for
