@@ -13,7 +13,7 @@
 //! [`crate::llm::catalogue::browser_tester_id`], and a brief written for
 //! testing.
 
-use super::spawn_agents::{Errand, DEFAULT_SUBAGENT_ROUNDS};
+use super::spawn_agents::Errand;
 use super::{Refusal, Sandbox, Tool};
 use kingdom_core::{ModelChoice, ToolOutcome};
 use serde_json::{json, Value};
@@ -22,8 +22,14 @@ use serde_json::{json, Value};
 /// `spawn_agents` allows.
 const MOST_TESTS: usize = 4;
 
-/// Longer than `spawn_agents`'s ten minutes: a browser pass is slow by nature.
-const PATIENCE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// Rounds every tester gets. Fixed, not chosen by the caller: a browser pass is
+/// many small steps (logging in alone is half a dozen), and callers that picked
+/// their own figure picked 10 or 12 and got testers stopped before reporting.
+pub const BROWSER_TEST_ROUNDS: usize = 500;
+
+/// How long the caller waits for its testers: long enough for
+/// [`BROWSER_TEST_ROUNDS`] to be reachable rather than a number on paper.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// What every tester is told on top of its task, so the caller need not repeat
 /// it and the report comes back in a shape it can act on.
@@ -48,7 +54,8 @@ impl Tool for BrowserTest {
              clicks, types, takes screenshots, reads the console, and reports PASS or FAIL \
              for each check with screenshot paths you can open with read_image. The app must \
              already be running: start it yourself first. Up to {MOST_TESTS} tests run in \
-             parallel, each in its own browser."
+             parallel, each in its own browser, and each is listed in the conversation so the \
+             user can open it."
         )
     }
 
@@ -70,14 +77,6 @@ impl Tool for BrowserTest {
                                 "description": "What to test, in full: the URL, the steps, and \
                                                 what should happen. The tester sees only this, \
                                                 not your conversation."
-                            },
-                            "max_turns": {
-                                "type": "integer",
-                                "minimum": 1,
-                                "description": format!(
-                                    "Most rounds the tester may take. Defaults to \
-                                     {DEFAULT_SUBAGENT_ROUNDS}."
-                                )
                             }
                         }
                     }
@@ -137,10 +136,8 @@ fn tests(input: &Value, tester: Option<&str>) -> Result<Vec<Errand>, String> {
             let task = t.get("task").and_then(Value::as_str)?.trim();
             (!task.is_empty()).then(|| Errand {
                 task: format!("{BRIEF}\n\nTask: {task}"),
-                max_turns: t
-                    .get("max_turns")
-                    .and_then(Value::as_u64)
-                    .map_or(DEFAULT_SUBAGENT_ROUNDS, |n| (n as usize).max(1)),
+                // Any `max_turns` the caller sends is ignored; see the const.
+                max_turns: BROWSER_TEST_ROUNDS,
                 choice: tester.map(|id| ModelChoice::new(id, None)),
             })
         })
@@ -171,7 +168,10 @@ mod tests {
         assert_eq!(sent.len(), 2, "a blank task is dropped");
         assert!(sent[0].task.starts_with(BRIEF));
         assert!(sent[0].task.ends_with("click Save"));
-        assert_eq!(sent[1].max_turns, 5);
+        assert_eq!(
+            sent[1].max_turns, BROWSER_TEST_ROUNDS,
+            "a caller cannot starve it"
+        );
         for e in &sent {
             assert_eq!(
                 e.choice.as_ref().map(|c| c.model.as_str()),

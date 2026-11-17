@@ -2186,7 +2186,7 @@ fn Transcript(live: Memo<Option<Plan>>, follow: Follow) -> impl IntoView {
                         let removable = !d.in_flight();
                         let deed = if is_open_question(&d) {
                             view! { <Question tool_call=d plan=plan_id/> }.into_any()
-                        } else if d.tool == "spawn_agents" {
+                        } else if d.tool == "spawn_agents" || d.tool == "browser_test" {
                             // Subagents are not a line of output either: the
                             // call's own text result is a summary, and the thing
                             // the user wants is the list of agents it sent and a

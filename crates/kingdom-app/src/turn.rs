@@ -912,12 +912,60 @@ fn report(
         });
         match messages {
             Some(body) => out.push_str(&body),
-            None => out.push_str(
-                "This errand did not report back. It may have run out of rope or \
-                 taken too long; carry on without it, or ask something narrower.",
-            ),
+            None => out.push_str(&unfinished(plan.as_ref())),
         }
         out.push('\n');
+    }
+    out
+}
+
+/// What to hand back for a subagent that stopped without a final answer.
+///
+/// A subagent cut off by its round cap or the deadline has still usually done
+/// something worth knowing -- said what it saw as it went, taken screenshots.
+/// Throwing that away and saying only "did not report back" left the parent
+/// with nothing, so its last remarks and its files are passed on instead.
+fn unfinished(plan: Option<&Plan>) -> String {
+    const LAST_REMARKS: usize = 5;
+    let mut out = String::from(
+        "This errand stopped before giving a final report (it ran out of rounds or time). \
+         What it had done so far:",
+    );
+    let calls: Vec<&kingdom_core::ToolCall> = plan
+        .map(|p| {
+            p.transcript
+                .iter()
+                .filter_map(|e| match e {
+                    kingdom_core::Entry::Tool(t) => Some(t),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if calls.is_empty() {
+        out.push_str("\nNothing; carry on without it, or ask something narrower.");
+        return out;
+    }
+    out.push_str(&format!("\n{} tool calls.", calls.len()));
+    let remarks: Vec<&str> = calls
+        .iter()
+        .filter_map(|t| t.narration.as_deref())
+        .collect();
+    if !remarks.is_empty() {
+        out.push_str("\nIts last remarks:");
+        for r in &remarks[remarks.len().saturating_sub(LAST_REMARKS)..] {
+            out.push_str(&format!("\n- {}", r.trim()));
+        }
+    }
+    let files: Vec<&str> = calls
+        .iter()
+        .flat_map(|t| t.artifacts().iter().map(|a| a.path.as_str()))
+        .collect();
+    if !files.is_empty() {
+        out.push_str("\nFiles it left (relative to the workspace):");
+        for f in files {
+            out.push_str(&format!("\n- {f}"));
+        }
     }
     out
 }
@@ -1103,6 +1151,29 @@ mod tests {
     // about what an opened plan looks like.
     use crate::api::receive;
     use crate::api::tests::{a_plan, said};
+
+    /// A subagent cut off before answering still hands back what it saw and
+    /// the screenshots it took, rather than "did not report back".
+    #[test]
+    fn a_subagent_stopped_early_reports_what_it_had() {
+        use kingdom_core::{Entry, ToolArtifact, ToolCall, ToolOutcome};
+        let mut plan = a_plan();
+        let mut call = ToolCall::started("t1", "browser_take_screenshot", serde_json::json!({}))
+            .in_reply("b1", None, Some("Logged in; the Cases page shows".into()));
+        call.outcome = Some(ToolOutcome::produced(
+            "saved",
+            vec![ToolArtifact {
+                path: ".kingdom/artifacts/shot.png".into(),
+                media_type: "image/png".into(),
+            }],
+        ));
+        plan.transcript.push(Entry::Tool(call));
+
+        let said = unfinished(Some(&plan));
+        assert!(said.contains("Logged in; the Cases page shows"));
+        assert!(said.contains(".kingdom/artifacts/shot.png"));
+        assert!(unfinished(None).contains("Nothing"));
+    }
 
     /// Two turns must not be able to claim the same batch id.
     ///
