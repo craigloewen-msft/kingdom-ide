@@ -724,23 +724,27 @@ fn ConversationBody(
     // Filing the King's chosen comments, then closing the review: posting is
     // a completion action, so it ends with the same archive Done offers. A
     // refusal from GitHub leaves the review open, editor and edits intact.
-    let post = Action::new(move |comments: &Vec<kingdom_core::ReviewComment>| {
-        let comments = comments.clone();
-        let review = id.get_value();
-        async move {
-            match post_review_comments(review.to_string(), comments).await {
-                Ok(_) => {
-                    state.error.set(None);
-                    finish.dispatch((review, Disposition::Archive));
+    let post = Action::new(
+        move |(comments, event): &(Vec<kingdom_core::ReviewComment>, kingdom_core::ReviewEvent)| {
+            let (comments, event) = (comments.clone(), *event);
+            let review = id.get_value();
+            async move {
+                match post_review_comments(review.to_string(), comments, event).await {
+                    Ok(_) => {
+                        state.error.set(None);
+                        finish.dispatch((review, Disposition::Archive));
+                    }
+                    Err(e) => state.error.set(Some(e.to_string())),
                 }
-                Err(e) => state.error.set(Some(e.to_string())),
             }
-        }
-    });
+        },
+    );
     let posting = Signal::derive(move || post.pending().get() || finish.pending().get());
-    let on_post = Callback::new(move |comments: Vec<kingdom_core::ReviewComment>| {
-        post.dispatch(comments);
-    });
+    let on_post = Callback::new(
+        move |filing: (Vec<kingdom_core::ReviewComment>, kingdom_core::ReviewEvent)| {
+            post.dispatch(filing);
+        },
+    );
     let on_archive = Callback::new(move |_: ()| {
         finish.dispatch((id.get_value(), Disposition::Archive));
     });

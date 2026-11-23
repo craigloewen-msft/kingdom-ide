@@ -252,7 +252,7 @@ is invisible until a plan is halfway through a job:
   plan that *fixes* a review's findings pushes one commit to the pull request's
   branch with plain `git push`, never forced (`worktree::push_fix`); and
   "File comments" → "Post" files the comments he ticked and edited as one
-  comment-only review through his `gh` (`github::post_review`).
+  review -- a comment, an approval or a request for changes, as he picks -- through his `gh` (`github::post_review`).
 - **Whatever the city itself needs to run.** That is the *project's*
   prerequisite, not Kingdom's, and Kingdom cannot install it.
 

@@ -1003,7 +1003,7 @@ pub async fn begin_fix(review: String) -> Result<Plan, ServerFnError> {
 }
 
 /// Files the comments the King picked and edited from a review's findings, as
-/// one GitHub review with event `COMMENT`. Returns its address.
+/// one GitHub review with the outcome he chose. Returns its address.
 ///
 /// The second of Kingdom's two writes to GitHub (the other is pushing a fix),
 /// and like that one it happens only on the King's own press. It runs here,
@@ -1013,15 +1013,16 @@ pub async fn begin_fix(review: String) -> Result<Plan, ServerFnError> {
 pub async fn post_review_comments(
     review: String,
     comments: Vec<kingdom_core::ReviewComment>,
+    #[server(default)] event: kingdom_core::ReviewEvent,
 ) -> Result<String, ServerFnError> {
     let review_id = PlanId::new(review);
     let comments: Vec<_> = comments
         .into_iter()
         .filter(|c| !c.body.trim().is_empty())
         .collect();
-    if comments.is_empty() {
+    if comments.is_empty() && !event.may_be_empty() {
         return Err(ServerFnError::new(
-            "There is nothing to file: every comment is unchecked or empty.",
+            "There is nothing to file: every comment is unchecked or empty. Only an approval may be filed without one.",
         ));
     }
     let (city_root, pr) = {
@@ -1053,7 +1054,7 @@ pub async fn post_review_comments(
         )
     };
 
-    let url = crate::github::post_review(&city_root, pr.number, &pr.head_sha, &comments)
+    let url = crate::github::post_review(&city_root, pr.number, &pr.head_sha, &comments, event)
         .await
         .map_err(ServerFnError::new)?;
 
@@ -1063,9 +1064,14 @@ pub async fn post_review_comments(
         p.note(
             NoteKind::Workspace,
             format!(
-                "Filed {filed} comment{} on #{} as a GitHub review: {url}",
+                "{} #{} with {filed} comment{} as a GitHub review: {url}",
+                match event {
+                    kingdom_core::ReviewEvent::Comment => "Commented on",
+                    kingdom_core::ReviewEvent::Approve => "Approved",
+                    kingdom_core::ReviewEvent::RequestChanges => "Requested changes on",
+                },
+                pr.number,
                 if filed == 1 { "" } else { "s" },
-                pr.number
             ),
         );
     });

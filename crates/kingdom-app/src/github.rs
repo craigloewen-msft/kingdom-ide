@@ -19,7 +19,7 @@
 //! Every ordinary absence -- no `gh`, not logged in, no GitHub remote -- is an
 //! [`PullRequestList::Unavailable`] with what to do about it, never an `Err`.
 
-use kingdom_core::{PullRequest, PullRequestList, ReviewComment, ReviewDecision};
+use kingdom_core::{PullRequest, PullRequestList, ReviewComment, ReviewDecision, ReviewEvent};
 use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
@@ -118,27 +118,37 @@ pub async fn view(city_root: &Path, number: u64) -> Result<(PullRequest, String)
     Ok((pull, remote))
 }
 
-/// Files comments on a pull request as one GitHub review, event `COMMENT`.
+/// Files comments on a pull request as one GitHub review whose outcome is
+/// `event`: a plain comment, an approval or a request for changes.
 ///
 /// The King's own `gh`, run by the server -- never the review plan's, which is
 /// logged out on purpose. Line comments GitHub refuses (a line outside the
 /// diff answers 422) are not lost: the review is sent once more with them
-/// folded into its body. Returns the review's address on GitHub.
+/// folded into its body -- unless GitHub's refusal is about the outcome itself
+/// (one cannot approve or block one's own pull request), which is reported as
+/// it is. Returns the review's address on GitHub.
 pub async fn post_review(
     city_root: &Path,
     number: u64,
     head_sha: &str,
     comments: &[ReviewComment],
+    event: ReviewEvent,
 ) -> Result<String, String> {
     let repository = repository(city_root).await?;
     let endpoint = format!("repos/{repository}/pulls/{number}/reviews");
     let args = ["api", endpoint.as_str(), "--method", "POST", "--input", "-"];
 
-    let anchored = review_request(head_sha, comments, true);
+    let anchored = review_request(head_sha, comments, true, event);
     let answer = match gh_with(city_root, &args, Some(anchored.to_string().as_bytes())).await {
         Ok(answer) => answer,
+        Err(e) if is_own_pull_request(&e) => {
+            return Err(format!(
+                "GitHub will not let you {} your own pull request. File it as a comment instead.",
+                event.label().to_lowercase()
+            ))
+        }
         Err(e) if comments.iter().any(|c| c.anchor().is_some()) && is_unprocessable(&e) => {
-            let flat = review_request(head_sha, comments, false);
+            let flat = review_request(head_sha, comments, false, event);
             gh_with(city_root, &args, Some(flat.to_string().as_bytes())).await?
         }
         Err(e) => return Err(e),
@@ -157,12 +167,23 @@ fn is_unprocessable(error: &str) -> bool {
     e.contains("422") || e.contains("unprocessable") || e.contains("pull_request_review_thread")
 }
 
+/// Whether GitHub refused the outcome because the pull request is the
+/// reviewer's own.
+fn is_own_pull_request(error: &str) -> bool {
+    error.to_lowercase().contains("your own pull request")
+}
+
 /// The body of `POST /repos/{o}/{r}/pulls/{n}/reviews`.
 ///
 /// General comments go in the review's body. Anchored ones go on their lines
 /// when `inline`, else into the body as `` `path:line` `` with their text -- the
 /// fallback when GitHub refuses a line.
-pub(crate) fn review_request(head_sha: &str, comments: &[ReviewComment], inline: bool) -> Value {
+pub(crate) fn review_request(
+    head_sha: &str,
+    comments: &[ReviewComment],
+    inline: bool,
+    event: ReviewEvent,
+) -> Value {
     let mut body: Vec<String> = Vec::new();
     let mut lines: Vec<Value> = Vec::new();
     for c in comments {
@@ -179,7 +200,7 @@ pub(crate) fn review_request(head_sha: &str, comments: &[ReviewComment], inline:
         }
     }
     let mut request = serde_json::json!({
-        "event": "COMMENT",
+        "event": event.api_name(),
         "body": body.join("\n\n---\n\n"),
         "comments": lines,
     });
@@ -449,7 +470,7 @@ mod tests {
             },
             ReviewComment::general("   "),
         ];
-        let r = review_request("abc", &comments, true);
+        let r = review_request("abc", &comments, true, ReviewEvent::Comment);
         assert_eq!(r["event"], "COMMENT");
         assert_eq!(r["commit_id"], "abc");
         assert_eq!(r["body"], "Overall fine.");
@@ -457,7 +478,7 @@ mod tests {
         assert_eq!(r["comments"][0]["line"], 7);
         assert_eq!(r["comments"][0]["side"], "RIGHT");
 
-        let flat = review_request("abc", &comments, false);
+        let flat = review_request("abc", &comments, false, ReviewEvent::Comment);
         assert_eq!(flat["comments"].as_array().unwrap().len(), 0);
         let body = flat["body"].as_str().unwrap();
         assert!(body.contains("Overall fine.") && body.contains("`src/a.rs:7`"));
@@ -467,6 +488,28 @@ mod tests {
             "gh refused: HTTP 422: Unprocessable Entity"
         ));
         assert!(!is_unprocessable("gh refused: HTTP 404"));
+    }
+
+    #[test]
+    fn a_review_request_carries_the_chosen_outcome() {
+        let one = [ReviewComment::general("Looks good.")];
+        for (event, name) in [
+            (ReviewEvent::Comment, "COMMENT"),
+            (ReviewEvent::Approve, "APPROVE"),
+            (ReviewEvent::RequestChanges, "REQUEST_CHANGES"),
+        ] {
+            assert_eq!(review_request("abc", &one, true, event)["event"], name);
+        }
+
+        let bare = review_request("abc", &[], true, ReviewEvent::Approve);
+        assert_eq!(bare["event"], "APPROVE");
+        assert_eq!(bare["body"], "");
+        assert_eq!(bare["comments"].as_array().unwrap().len(), 0);
+
+        assert!(is_own_pull_request(
+            "gh refused: Unprocessable Entity: Can not approve your own pull request"
+        ));
+        assert!(!is_own_pull_request("gh refused: HTTP 422"));
     }
 
     #[test]

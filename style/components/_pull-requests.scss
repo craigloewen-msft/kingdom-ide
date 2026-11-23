@@ -325,3 +325,26 @@
 
   &:focus { outline: none; border-color: t.$gold-dim; }
 }
+
+.report-outcome {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  margin: 0.5rem 0;
+}
+
+.report-outcome-lead {
+  opacity: 0.7;
+}
+
+.report-outcome-choice {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  cursor: pointer;
+
+  &.chosen {
+    font-weight: 600;
+  }
+}

@@ -17,7 +17,9 @@
 //! first, `on_archive` files nothing.
 
 use crate::components::Prose;
-use kingdom_core::{comments_to_file, PullRequestRef, PullRequestReview, ReviewComment};
+use kingdom_core::{
+    comments_to_file, PullRequestRef, PullRequestReview, ReviewComment, ReviewEvent,
+};
 use leptos::prelude::*;
 
 #[component]
@@ -31,8 +33,9 @@ pub fn ReviewReport(
     /// twice into two fixes.
     #[prop(into)]
     fixing: Signal<bool>,
-    /// Files the checked, edited comments on GitHub, then closes the review.
-    on_post: Callback<Vec<ReviewComment>>,
+    /// Files the checked, edited comments on GitHub with the chosen outcome,
+    /// then closes the review.
+    on_post: Callback<(Vec<ReviewComment>, ReviewEvent)>,
     /// Closes the review without filing anything.
     on_archive: Callback<()>,
     /// True while comments are being filed or the review closed.
@@ -69,6 +72,7 @@ pub fn ReviewReport(
         })
     };
     let count = move || chosen().len();
+    let (outcome, set_outcome) = signal(ReviewEvent::Comment);
     // Opens full, for the proposal's reason: reading this is the King's one
     // job at this moment. Collapsible, because the deeds behind it -- the
     // screenshots especially -- are often what he wants to check.
@@ -170,20 +174,34 @@ pub fn ReviewReport(
                             ></textarea>
                         </div>
                     }).collect_view()}
+                    <div class="report-outcome" role="radiogroup" aria-label="Outcome">
+                        <span class="report-outcome-lead">"File as"</span>
+                        {ReviewEvent::ALL.into_iter().map(|event| view! {
+                            <label class="report-outcome-choice" class:chosen=move || outcome.get() == event>
+                                <input
+                                    type="radio"
+                                    name="report-outcome"
+                                    prop:checked=move || outcome.get() == event
+                                    disabled=move || posting.get()
+                                    on:change=move |_| set_outcome.set(event)
+                                />
+                                {event.label()}
+                            </label>
+                        }).collect_view()}
+                    </div>
                     <div class="proposal-actions">
                         <button
                             class="proposal-accept report-post"
                             title="Post the ticked comments as one review on GitHub, then archive this review"
-                            disabled=move || posting.get() || count() == 0
-                            on:click=move |_| on_post.run(chosen())
+                            disabled=move || {
+                                posting.get() || (count() == 0 && !outcome.get().may_be_empty())
+                            }
+                            on:click=move |_| on_post.run((chosen(), outcome.get()))
                         >
                             {move || if posting.get() {
                                 "Posting\u{2026}".to_string()
                             } else {
-                                match count() {
-                                    1 => "Post 1 comment".to_string(),
-                                    n => format!("Post {n} comments"),
-                                }
+                                post_label(outcome.get(), count())
                             }}
                         </button>
                         <button
@@ -202,13 +220,27 @@ pub fn ReviewReport(
                             "Back"
                         </button>
                         <span class="proposal-hint">
-                            "Posted as a comment-only review in your name. Either way the \
-                             review is archived."
+                            "Posted as one review in your name, with the outcome chosen above. \
+                             Either way the review is archived."
                         </span>
                     </div>
                 </div>
             </Show>
         </div>
+    }
+}
+
+/// The post button's words for an outcome and a number of comments.
+fn post_label(event: ReviewEvent, count: usize) -> String {
+    let comments = match count {
+        1 => "1 comment".to_string(),
+        n => format!("{n} comments"),
+    };
+    match (event, count) {
+        (ReviewEvent::Comment, _) => format!("Post {comments}"),
+        (ReviewEvent::Approve, 0) => "Approve".to_string(),
+        (ReviewEvent::Approve, _) => format!("Approve with {comments}"),
+        (ReviewEvent::RequestChanges, _) => format!("Request changes ({comments})"),
     }
 }
 
@@ -233,7 +265,22 @@ fn without_headline(body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::without_headline;
+    use super::{post_label, without_headline};
+    use kingdom_core::ReviewEvent;
+
+    #[test]
+    fn the_post_button_names_the_outcome() {
+        assert_eq!(post_label(ReviewEvent::Comment, 1), "Post 1 comment");
+        assert_eq!(post_label(ReviewEvent::Approve, 0), "Approve");
+        assert_eq!(
+            post_label(ReviewEvent::Approve, 3),
+            "Approve with 3 comments"
+        );
+        assert_eq!(
+            post_label(ReviewEvent::RequestChanges, 2),
+            "Request changes (2 comments)"
+        );
+    }
 
     #[test]
     fn the_headline_is_shown_once() {

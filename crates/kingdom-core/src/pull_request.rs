@@ -299,6 +299,43 @@ pub struct PullRequestReview {
     pub comments: Vec<ReviewComment>,
 }
 
+/// The outcome a filed review carries on GitHub.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReviewEvent {
+    /// Comments only; neither approves nor blocks.
+    #[default]
+    Comment,
+    Approve,
+    RequestChanges,
+}
+
+impl ReviewEvent {
+    pub const ALL: [ReviewEvent; 3] = [Self::Comment, Self::Approve, Self::RequestChanges];
+
+    /// The `event` field of GitHub's create-review request.
+    pub fn api_name(self) -> &'static str {
+        match self {
+            Self::Comment => "COMMENT",
+            Self::Approve => "APPROVE",
+            Self::RequestChanges => "REQUEST_CHANGES",
+        }
+    }
+
+    /// How the outcome reads to the user.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Comment => "Comment",
+            Self::Approve => "Approve",
+            Self::RequestChanges => "Request changes",
+        }
+    }
+
+    /// Whether GitHub accepts this outcome with no body and no comments.
+    pub fn may_be_empty(self) -> bool {
+        self == Self::Approve
+    }
+}
+
 /// One comment the court suggests filing on the pull request.
 ///
 /// `path` and `line` together anchor it to a line of the diff (the new side);
