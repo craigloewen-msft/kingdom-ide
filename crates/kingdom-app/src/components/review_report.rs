@@ -155,6 +155,7 @@ pub fn ReviewReport(
                         "Comments to file on the pull request. Untick any you do not want \
                          posted, and edit the rest as you like."
                     </p>
+                    <div class="report-comment-list">
                     {rows.get_value().into_iter().map(|(on, text, location)| view! {
                         <div class="report-comment" class:off=move || !on.get()>
                             <label class="report-comment-head">
@@ -174,6 +175,7 @@ pub fn ReviewReport(
                             ></textarea>
                         </div>
                     }).collect_view()}
+                    </div>
                     <div class="report-outcome" role="radiogroup" aria-label="Outcome">
                         <span class="report-outcome-lead">"File as"</span>
                         {ReviewEvent::ALL.into_iter().map(|event| view! {

@@ -280,6 +280,22 @@
   margin-top: 6px;
 }
 
+// The rows alone scroll, capped like `.proposal-body`, so the outcome and the
+// Post button below them stay reachable however many comments there are.
+.report-comment-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.chat-proposal.full {
+  .report-comments { flex: 1; min-height: 0; }
+  .report-comment-list { flex: 1; max-height: none; }
+}
+
 .report-comments-lead {
   margin: 0;
   color: t.$ink-dim;
