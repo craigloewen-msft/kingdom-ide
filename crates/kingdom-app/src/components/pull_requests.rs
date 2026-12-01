@@ -24,6 +24,16 @@
 //! first. A choice made here is what the next decree opens with too, exactly as
 //! a choice made in the decree bar is.
 //!
+//! # Several at once
+//!
+//! Each row carries a checkbox. Ticking any brings up a batch bar that opens
+//! one review per ticked pull request with the same notes, model and fence.
+//! They are opened one after another, not together: each fetches into a
+//! worktree of the same repository, and git's locks make simultaneous fetches
+//! fail for no reason the King could act on. Each call returns once its plan
+//! is open, so this costs N checkouts, not N reviews. The screen stays put and
+//! lists what opened and what did not.
+//!
 //! There is no workspace picker: a review always works in the pull request's
 //! own checkout, so there is nothing to choose.
 
@@ -33,6 +43,7 @@ use crate::app::KingdomState;
 use kingdom_core::{City, CityId, ModelCatalogue, PullRequest, PullRequestList};
 use leptos::prelude::*;
 use leptos_router::hooks::use_navigate;
+use std::collections::BTreeSet;
 
 #[component]
 pub fn PullRequestsView() -> impl IntoView {
@@ -66,6 +77,15 @@ pub fn PullRequestsView() -> impl IntoView {
     // Bumped by the refresh button; part of the source so it re-runs.
     let revision = RwSignal::new(0_u32);
 
+    // The pull requests ticked for a batch review. Emptied whenever the list
+    // is asked for again, so a tick never outlives the row it was on.
+    let selected = RwSignal::new(BTreeSet::<u64>::new());
+    Effect::new(move |_| {
+        city.track();
+        revision.track();
+        selected.set(BTreeSet::new());
+    });
+
     // Asked once for the whole screen rather than once per row: every review
     // composer offers the same models.
     let catalogue = Resource::new(|| (), |_| list_models());
@@ -89,7 +109,7 @@ pub fn PullRequestsView() -> impl IntoView {
                 <div class="wells-heading">
                     <h1>"Pull requests"</h1>
                     <p class="wells-sub">
-                        "Choose one to have the court check it out, try it in a browser, \
+                        "Choose one, or tick several, to have the court check it out, try it in a browser, \
                          read the code, and report back to you. Nothing is posted to \
                          GitHub \u{2014} the findings are yours to act on."
                     </p>
@@ -154,17 +174,36 @@ pub fn PullRequestsView() -> impl IntoView {
                         PullRequestList::Listed { repository, pulls } => {
                             let count = pulls.len();
                             let city = city.get_untracked();
+                            let numbers: Vec<u64> = pulls.iter().map(|p| p.number).collect();
+                            let all = numbers.clone();
+                            let every = move || {
+                                selected.with(|s| all.iter().all(|n| s.contains(n)))
+                            };
                             view! {
                                 <p class="pulls-count">
+                                    <label class="pull-pick-all" title="Tick every pull request">
+                                        <input
+                                            type="checkbox"
+                                            prop:checked=every.clone()
+                                            on:change=move |_| {
+                                                if every() {
+                                                    selected.set(BTreeSet::new());
+                                                } else {
+                                                    selected.set(numbers.iter().copied().collect());
+                                                }
+                                            }
+                                        />
+                                    </label>
                                     {format!(
                                         "{count} open on {repository}",
                                     )}
                                 </p>
+                                <BatchReview selected=selected city=city.clone() catalogue=catalogue/>
                                 <ul class="pulls-list">
                                     {pulls
                                         .into_iter()
                                         .map(|pull| view! {
-                                            <PullRow pull=pull city=city.clone() catalogue=catalogue/>
+                                            <PullRow pull=pull city=city.clone() catalogue=catalogue selected=selected/>
                                         })
                                         .collect_view()}
                                 </ul>
@@ -183,6 +222,7 @@ fn PullRow(
     pull: PullRequest,
     city: Option<CityId>,
     catalogue: Resource<Result<ModelCatalogue, ServerFnError>>,
+    selected: RwSignal<BTreeSet<u64>>,
 ) -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let navigate = use_navigate();
@@ -251,6 +291,18 @@ fn PullRow(
     view! {
         <li class="pull-row" class:open=move || composing.get()>
             <div class="pull-main">
+                <input
+                    type="checkbox"
+                    class="pull-pick"
+                    title="Tick to review several at once"
+                    prop:checked=move || selected.with(|s| s.contains(&number))
+                    on:change=move |ev| {
+                        let on = event_target_checked(&ev);
+                        selected.update(|s| {
+                            if on { s.insert(number); } else { s.remove(&number); }
+                        });
+                    }
+                />
                 <span class="pull-number">{format!("#{}", pull.number)}</span>
                 <a
                     class="pull-title"
@@ -369,5 +421,169 @@ fn PullRow(
                 </div>
             </Show>
         </li>
+    }
+}
+
+/// How one pull request in a batch fared.
+#[derive(Clone)]
+struct BatchOutcome {
+    number: u64,
+    opened: Result<(String, String), String>,
+}
+
+/// The bar that opens a review for every ticked pull request.
+#[component]
+fn BatchReview(
+    selected: RwSignal<BTreeSet<u64>>,
+    city: Option<CityId>,
+    catalogue: Resource<Result<ModelCatalogue, ServerFnError>>,
+) -> impl IntoView {
+    let state = expect_context::<KingdomState>();
+    let notes = RwSignal::new(String::new());
+    let outcomes = RwSignal::new(Vec::<BatchOutcome>::new());
+    let (showing_models, set_showing_models) = signal(false);
+    let (showing_isolation, set_showing_isolation) = signal(false);
+    let choice = resolved_choice(state, catalogue);
+    let reviewed = Signal::stored(city.clone());
+
+    let start = Action::new(move |numbers: &Vec<u64>| {
+        let numbers = numbers.clone();
+        let notes = notes.get_untracked();
+        let city = city.clone();
+        let choice = choice.get_untracked();
+        let isolation = state.isolation.get_untracked();
+        let mounts = state.mounts.get_untracked();
+        async move {
+            let Some(city) = city else {
+                state.error.set(Some("Choose a project first.".to_string()));
+                return;
+            };
+            outcomes.set(Vec::new());
+            // One after another; see the module doc for why not together.
+            for number in numbers {
+                let opened = match begin_review(
+                    city.to_string(),
+                    number,
+                    notes.clone(),
+                    choice.clone(),
+                    Some(isolation),
+                    mounts.clone(),
+                )
+                .await
+                {
+                    Ok(plan) => {
+                        let found = (format!("/plan/{}", plan.id), plan.title.clone());
+                        state.kingdom.update(|k| k.plans.push(plan));
+                        selected.update(|s| {
+                            s.remove(&number);
+                        });
+                        Ok(found)
+                    }
+                    Err(e) => Err(e.to_string()),
+                };
+                outcomes.update(|o| o.push(BatchOutcome { number, opened }));
+            }
+            state.error.set(None);
+        }
+    });
+
+    let count = move || selected.with(|s| s.len());
+
+    view! {
+        <Show when=move || { count() > 0 || start.pending().get() }>
+        <div class="pulls-batch pull-compose">
+            <textarea
+                class="pull-notes"
+                rows="2"
+                placeholder="What should the court look at in each? (optional)"
+                prop:value=move || notes.get()
+                on:input=move |ev| notes.set(event_target_value(&ev))
+            />
+            <div class="pull-compose-foot">
+                <button
+                    class="model-chip"
+                    class:open=move || showing_models.get()
+                    title="Choose the model that reviews these, and how hard it thinks"
+                    on:click=move |_| {
+                        set_showing_isolation.set(false);
+                        set_showing_models.update(|s| *s = !*s);
+                    }
+                >
+                    {move || match choice.get() {
+                        Some(c) => c.label(),
+                        None => "\u{2026}".to_string(),
+                    }}
+                    <span class="chip-chevron">"\u{2304}"</span>
+                </button>
+                <button
+                    class="isolation-chip"
+                    class:isolated=move || state.isolation.get().is_isolated()
+                    title="Choose how far these reviews are walled off"
+                    on:click=move |_| {
+                        set_showing_models.set(false);
+                        set_showing_isolation.update(|s| *s = !*s);
+                    }
+                >
+                    "Isolation"
+                    <Show when=move || state.isolation.get().is_isolated()>
+                        <span class="chip-mark">"\u{2022}"</span>
+                    </Show>
+                    <span class="chip-chevron">"\u{2304}"</span>
+                </button>
+                <button
+                    class="pulls-batch-clear"
+                    on:click=move |_| selected.set(BTreeSet::new())
+                >
+                    "Clear"
+                </button>
+                <button
+                    class="start-btn"
+                    disabled=move || start.pending().get() || count() == 0
+                    on:click=move |_| {
+                        start.dispatch(selected.get_untracked().into_iter().collect());
+                    }
+                >
+                    {move || if start.pending().get() {
+                        "Checking out\u{2026}".to_string()
+                    } else if count() == 1 {
+                        "Review 1".to_string()
+                    } else {
+                        format!("Review {}", count())
+                    }}
+                </button>
+            </div>
+            <Show when=move || showing_models.get()>
+                <ModelPicker
+                    catalogue=catalogue
+                    chosen=Signal::derive(move || choice.get())
+                    on_close=move || set_showing_models.set(false)
+                />
+            </Show>
+            <Show when=move || showing_isolation.get()>
+                <IsolationPicker
+                    city=reviewed
+                    on_close=move || set_showing_isolation.set(false)
+                />
+            </Show>
+            <Show when=move || state.error.get().is_some()>
+                <p class="decree-error">{move || state.error.get().unwrap_or_default()}</p>
+            </Show>
+        </div>
+        </Show>
+        <Show when=move || outcomes.with(|o| !o.is_empty())>
+            <ul class="pulls-batch-result">
+                {move || outcomes.get().into_iter().map(|o| match o.opened {
+                    Ok((href, title)) => view! {
+                        <li class="opened">
+                            {format!("#{} ", o.number)}
+                            <a href=href>{title}</a>
+                        </li>
+                    }.into_any(),
+                    Err(why) => view! {
+                        <li class="failed">{format!("#{}: {why}", o.number)}</li>
+                    }.into_any(),
+                }).collect_view()}
+            </ul>
+        </Show>
     }
 }
