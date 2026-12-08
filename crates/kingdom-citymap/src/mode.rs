@@ -131,9 +131,10 @@ pub fn decide(automated: bool, forced: Option<&str>) -> MapMode {
         // invitation to look at the map. It gets a real engine, a real world
         // and real picking -- at a frame rate nobody is watching for.
         Some("on") => MapMode::Draw { capped: automated },
-        Some("off") => MapMode::StandDown,
-        _ if automated => MapMode::StandDown,
-        _ => MapMode::Draw { capped: false },
+        // Off unless asked for, in every browser. With many plans working at
+        // once the King asked for the map out of the way while the rest of
+        // the app's responsiveness is fixed; `?map=on` brings it back.
+        _ => MapMode::StandDown,
     }
 }
 
@@ -142,8 +143,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_ordinary_browser_draws_the_map() {
-        assert_eq!(decide(false, None), MapMode::Draw { capped: false });
+    fn the_map_is_off_unless_asked_for() {
+        assert_eq!(decide(false, None), MapMode::StandDown);
     }
 
     #[test]
@@ -161,8 +162,8 @@ mod tests {
     fn the_kings_own_map_is_never_paced() {
         // The other half, and the one that must not regress: a person at a
         // real browser flies through this map, and capping it would be felt.
-        assert!(!decide(false, None).capped());
         assert!(!decide(false, Some("on")).capped());
+        assert_eq!(decide(false, Some("on")), MapMode::Draw { capped: false });
     }
 
     #[test]
@@ -183,7 +184,7 @@ mod tests {
     fn a_value_that_is_neither_is_ignored() {
         // Ignored, not guessed at -- and ignoring it leaves each browser with
         // the default it would have had.
-        assert_eq!(decide(false, Some("yes")), MapMode::Draw { capped: false });
+        assert_eq!(decide(false, Some("yes")), MapMode::StandDown);
         assert_eq!(decide(true, Some("yes")), MapMode::StandDown);
         assert_eq!(decide(true, Some("")), MapMode::StandDown);
     }

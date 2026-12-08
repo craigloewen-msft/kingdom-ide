@@ -2248,9 +2248,10 @@ pub async fn stop_plan(plan: String) -> Result<Plan, ServerFnError> {
 ///
 /// A turn is no longer one call. The model may act -- read a file, run a
 /// command -- and each act is recorded, run, and answered before the model is
-/// asked again. The request stays open for the whole conversation, but nothing
-/// waits on it: every step is published to the conversation as it happens,
-/// which is what makes a five-minute turn watchable instead of a spinner.
+/// asked again. This request returns as soon as the turn has started: every
+/// step is published to the conversation over its watch socket as it happens,
+/// which is what makes a five-minute turn watchable instead of a spinner -- and
+/// what lets the request not hold one of the browser's six connections for it.
 #[server(DraftPlan, "/api")]
 pub async fn draft_plan(plan: String) -> Result<Plan, ServerFnError> {
     use kingdom_core::PlanStatus;
@@ -2340,25 +2341,46 @@ pub async fn draft_plan(plan: String) -> Result<Plan, ServerFnError> {
     // wedged one described on `say`. Clearing it here means the failure is
     // visible and the plan is restartable, rather than needing a server restart
     // to reach `store::reconcile`.
-    match handle.await {
-        Ok(result) => result.map(to_browser),
-        Err(e) => {
-            let mut kingdom = lock()?;
-            let repaired = update(&mut kingdom, &plan_id, |p| {
-                p.working_on = None;
-                p.status = kingdom_core::PlanStatus::Failed;
-                p.summary = "The turn stopped unexpectedly.".to_string();
-                p.note(
-                    NoteKind::Failed,
-                    "This plan's turn stopped unexpectedly. Anything it had already done is \
-                     still in its workspace. Say something to set it going again.",
-                );
-            });
-            repaired
-                .map(|p| to_browser_in(&kingdom, p))
-                .ok_or_else(|| ServerFnError::new(format!("drafting task failed: {e}")))
+    //
+    // Watched from a task of its own rather than awaited by this request, and
+    // that is the point of this function returning early. Awaiting the turn
+    // held this HTTP request open for the whole of it -- minutes -- and a
+    // browser allows only six HTTP/1.1 connections to one origin. Six working
+    // plans therefore took every slot, and every other click in the app (open,
+    // close, a new plan) queued silently behind them with the CPU idle. The
+    // browser loses nothing by not waiting: every step of the turn, its end
+    // and its failure included, reaches it over the plan's watch socket.
+    tokio::spawn({
+        let plan_id = plan_id.clone();
+        async move {
+            if handle.await.is_err() {
+                repair_after_panic(&plan_id);
+            }
         }
-    }
+    });
+
+    let kingdom = lock()?;
+    kingdom
+        .plan(&plan_id)
+        .cloned()
+        .map(|p| to_browser_in(&kingdom, p))
+        .ok_or_else(|| ServerFnError::new("That plan is no longer in the records."))
+}
+
+/// Clears the busy mark a panicked turn left behind and says so on the plan.
+#[cfg(feature = "ssr")]
+fn repair_after_panic(plan_id: &PlanId) {
+    let Ok(mut kingdom) = lock() else { return };
+    update(&mut kingdom, plan_id, |p| {
+        p.working_on = None;
+        p.status = kingdom_core::PlanStatus::Failed;
+        p.summary = "The turn stopped unexpectedly.".to_string();
+        p.note(
+            NoteKind::Failed,
+            "This plan's turn stopped unexpectedly. Anything it had already done is \
+             still in its workspace. Say something to set it going again.",
+        );
+    });
 }
 
 /// Carries the user's answer to a question the model is waiting on.
@@ -3872,8 +3894,90 @@ pub(crate) mod tests {
     /// One test rather than three because they share the process-global
     /// kingdom, which the server function reaches through `lock()`: separate
     /// tests would race each other for it.
+    /// Serialises the tests that reach the process-global kingdom through
+    /// `lock()`: each replaces its plans wholesale, so two at once would race.
+    static GLOBAL_KINGDOM: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// `draft_plan` must answer once the turn has *started*, not once it ends.
+    ///
+    /// Awaiting the whole turn held the request open for minutes, and a
+    /// browser allows only six HTTP/1.1 connections to one origin: six working
+    /// plans took every slot and froze every other click in the app with the
+    /// CPU idle. The turn's progress reaches the browser over the watch socket,
+    /// so nothing needs the request to stay open.
+    #[tokio::test]
+    async fn drafting_answers_while_the_turn_is_still_running() {
+        use kingdom_core::{City, CityId, CityKind, ModelChoice, PlanId, Workspace};
+
+        let _gate = GLOBAL_KINGDOM.lock().await;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("kingdom-draft-{unique}"));
+        let city_path = root.join("slowburg");
+        std::fs::create_dir_all(&city_path).unwrap();
+
+        let city = City {
+            id: CityId::new("c1"),
+            name: "slowburg".into(),
+            path: "slowburg".into(),
+            kind: CityKind::Rust,
+            file_count: 1,
+            has_git: false,
+            dirty_files: 0,
+            structure: None,
+        };
+        // The mock's slow scenario sleeps three seconds before it answers.
+        let mut plan = Plan::opened(
+            PlanId::new("plan-slow"),
+            CityId::new("c1"),
+            "Take your time [[scenario:slow]]",
+            &ModelChoice::new("mock", None),
+            Workspace::in_place(city_path.to_string_lossy()),
+            Isolation::Shared,
+        );
+        plan.permissions = kingdom_core::Permissions::Propose;
+        {
+            let mut kingdom = lock().unwrap();
+            kingdom.name = "proving".into();
+            kingdom.root = root.to_string_lossy().to_string();
+            kingdom.cities = vec![city];
+            kingdom.plans = vec![plan];
+        }
+
+        let started = std::time::Instant::now();
+        let answered = draft_plan("plan-slow".into()).await.unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "draft_plan waited {:?} -- it is holding the request open for the turn",
+            started.elapsed()
+        );
+        assert!(
+            answered.is_busy(),
+            "the plan comes back marked busy, mid-turn"
+        );
+
+        // The turn still finishes on its own, unwatched by any request.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let busy = snapshot(&PlanId::new("plan-slow")).is_some_and(|p| p.is_busy());
+            if !busy {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the turn never finished"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn the_prompt_shown_is_the_prompt_sent() {
+        let _gate = GLOBAL_KINGDOM.lock().await;
         use kingdom_core::{City, CityId, CityKind, ModelChoice, PlanId, Workspace};
 
         let unique = std::time::SystemTime::now()

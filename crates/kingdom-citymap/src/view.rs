@@ -764,7 +764,7 @@ fn StoodDown() -> impl IntoView {
         <div class="city-map">
             <div class="city-map-stood-down" role="status">
                 <p class="stood-down-notice">
-                    "Not running full rendering engine in headless test mode"
+                    "The map is turned off"
                 </p>
                 <p class="stood-down-way-out">"add ?map=on to draw it"</p>
             </div>
