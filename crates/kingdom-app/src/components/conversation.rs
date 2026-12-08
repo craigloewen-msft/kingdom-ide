@@ -8,8 +8,8 @@
 use crate::api::{
     annotate_file, annotate_proposal, approve_plan, begin_fix, delete_entry, draft_plan,
     end_terminal, finish_plan, get_kingdom, plan_briefing, plan_delete_file, plan_write_file,
-    post_review_comments, say, send_file_notes, send_notes, set_aside_plan, stop_plan, unqueue,
-    withdraw_file_note, withdraw_note,
+    post_review_comments, refresh_discussion, say, send_file_notes, send_notes, set_aside_plan,
+    stop_plan, unqueue, withdraw_file_note, withdraw_note,
 };
 use crate::app::KingdomState;
 use crate::components::prompt_bar::autogrow;
@@ -747,6 +747,35 @@ fn ConversationBody(
     );
     let on_archive = Callback::new(move |_: ()| {
         finish.dispatch((id.get_value(), Disposition::Archive));
+    });
+
+    // Reading the pull request's thread again. Something new is put to the
+    // court as the King's next message and drafted at once, as after `say`.
+    let refresh = Action::new(move |review: &PlanId| {
+        let review = review.clone();
+        async move {
+            match refresh_discussion(review.to_string()).await {
+                Ok((plan, wants_draft)) => {
+                    state.error.set(None);
+                    state.kingdom.update(|k| k.insert(plan));
+                    if wants_draft {
+                        follow.to_the_newest();
+                        on_draft.run(review);
+                    }
+                }
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+        }
+    });
+    let refreshing = refresh.pending();
+    let on_refresh = Callback::new(move |_: ()| {
+        refresh.dispatch(id.get_value());
+    });
+    let discussion = Memo::new(move |_| {
+        live.with(|p| {
+            p.as_ref()
+                .map(|p| (p.pr_discussion.clone(), p.pr_discussion_new.clone()))
+        })
     });
 
     // Accepting a plan makes no model call of its own -- it grants, and then
@@ -1598,6 +1627,10 @@ fn ConversationBody(
                                 on_post=on_post
                                 on_archive=on_archive
                                 posting=posting
+                                discussion=Signal::derive(move || discussion.get().and_then(|d| d.0))
+                                new_ids=Signal::derive(move || discussion.get().map(|d| d.1).unwrap_or_default())
+                                on_refresh=on_refresh
+                                refreshing=refreshing
                             />
                         })}
                     </Show>

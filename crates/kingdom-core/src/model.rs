@@ -940,6 +940,13 @@ pub struct Plan {
     /// [`Proposal`].
     #[serde(default)]
     pub pr_review: Option<crate::PullRequestReview>,
+    /// What had been said on the pull request when this review last read it.
+    /// The baseline the next "fetch latest comments" is measured against.
+    #[serde(default)]
+    pub pr_discussion: Option<crate::Discussion>,
+    /// Ids of the comments the last refresh brought, so the view can mark them.
+    #[serde(default)]
+    pub pr_discussion_new: Vec<String>,
 }
 
 /// Something the user wrote against one line of one file.
@@ -1285,6 +1292,8 @@ impl Plan {
             context: None,
             review_notes: Vec::new(),
             pr_review: None,
+            pr_discussion: None,
+            pr_discussion_new: Vec::new(),
         }
     }
 
@@ -1556,6 +1565,8 @@ impl Plan {
             // nothing for him to write against.
             review_notes: Vec::new(),
             pr_review: None,
+            pr_discussion: None,
+            pr_discussion_new: Vec::new(),
         }
     }
 

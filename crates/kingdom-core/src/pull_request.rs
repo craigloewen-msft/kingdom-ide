@@ -411,7 +411,11 @@ fn first() -> u32 {
 /// The how-to -- run it, open it in a browser, read the diff, write the report
 /// -- is not here. That belongs to the remit, which the model is told in the
 /// system prompt on every turn; this is only *what* to review.
-pub fn review_prompt(pull: &PullRequest, notes: &str) -> String {
+pub fn review_prompt(
+    pull: &PullRequest,
+    notes: &str,
+    discussion: Option<&crate::Discussion>,
+) -> String {
     let mut out = format!(
         "Review pull request #{} \u{2014} \"{}\" by @{}.\n\n\
          It asks to merge `{}` into `{}`: {} file(s), +{} \u{2212}{}. It is checked out \
@@ -454,6 +458,9 @@ pub fn review_prompt(pull: &PullRequest, notes: &str) -> String {
             out.push_str(line);
             out.push('\n');
         }
+    }
+    if let Some(d) = discussion {
+        out.push_str(&crate::discussion_brief(d));
     }
     out
 }
@@ -667,7 +674,7 @@ mod tests {
     /// branches, the King's own notes and the author's description.
     #[test]
     fn the_opening_message_carries_the_notes_and_the_description() {
-        let text = review_prompt(&pull(), "  Check it on a phone-sized window.  ");
+        let text = review_prompt(&pull(), "  Check it on a phone-sized window.  ", None);
         assert!(text.contains("#42"));
         assert!(text.contains("`fix-login` into `main`"));
         assert!(text.contains("Check it on a phone-sized window."));
@@ -682,10 +689,27 @@ mod tests {
         let mut bare = pull();
         bare.body = String::new();
         bare.draft = true;
-        let text = review_prompt(&bare, "");
+        let text = review_prompt(&bare, "", None);
         assert!(text.contains("nothing particular to add"));
         assert!(text.contains("no description"));
         assert!(text.contains("draft"));
+    }
+
+    #[test]
+    fn the_brief_carries_what_was_already_said() {
+        let d = crate::Discussion {
+            comments: vec![crate::ThreadComment {
+                id: "c".into(),
+                author: "bob".into(),
+                body: "Did you test Safari?".into(),
+                created_at: String::new(),
+            }],
+            ..Default::default()
+        };
+        let text = review_prompt(&pull(), "", Some(&d));
+        assert!(text.contains("already been said"));
+        assert!(text.contains("> Did you test Safari?"));
+        assert!(!review_prompt(&pull(), "", None).contains("already been said"));
     }
 
     #[test]

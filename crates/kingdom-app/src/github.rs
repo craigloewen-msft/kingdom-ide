@@ -118,6 +118,114 @@ pub async fn view(city_root: &Path, number: u64) -> Result<(PullRequest, String)
     Ok((pull, remote))
 }
 
+/// The GraphQL query for everything said on one pull request. `gh pr view
+/// --json comments` returns only the conversation, not inline threads or
+/// their replies, so this asks GitHub directly.
+const DISCUSSION_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){\
+repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid \
+comments(first:100){nodes{id author{login} body createdAt}} \
+reviews(first:100){nodes{id author{login} state body createdAt}} \
+reviewThreads(first:100){nodes{id isResolved isOutdated path line originalLine \
+comments(first:100){nodes{id author{login} body createdAt}}}}}}}";
+
+/// Everything said on one pull request: conversation comments, submitted
+/// reviews, and every inline thread with all its replies.
+///
+/// Read-only, through the King's own `gh`, server-side.
+pub async fn discussion(city_root: &Path, number: u64) -> Result<kingdom_core::Discussion, String> {
+    let repository = repository(city_root).await?;
+    let (owner, name) = repository
+        .split_once('/')
+        .ok_or_else(|| format!("`{repository}` is not an owner/name."))?;
+    let json = gh(
+        city_root,
+        &[
+            "api",
+            "graphql",
+            "-f",
+            &format!("query={DISCUSSION_QUERY}"),
+            "-F",
+            &format!("owner={owner}"),
+            "-F",
+            &format!("name={name}"),
+            "-F",
+            &format!("number={number}"),
+        ],
+    )
+    .await?;
+    let mut d = parse_discussion(&json)?;
+    d.fetched_at = kingdom_core::Timestamp::now();
+    Ok(d)
+}
+
+/// Reads `gh api graphql`'s answer for [`DISCUSSION_QUERY`].
+pub(crate) fn parse_discussion(json: &str) -> Result<kingdom_core::Discussion, String> {
+    use kingdom_core::{Discussion, ReviewThread, SubmittedReview, ThreadComment};
+
+    let v: Value = serde_json::from_str(json)
+        .map_err(|e| format!("gh answered with something unreadable: {e}"))?;
+    let pr = v
+        .pointer("/data/repository/pullRequest")
+        .filter(|p| !p.is_null())
+        .ok_or_else(|| "GitHub did not return that pull request's discussion.".to_string())?;
+    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+    let author = |v: &Value| {
+        v.pointer("/author/login")
+            .and_then(Value::as_str)
+            .unwrap_or("ghost")
+            .to_string()
+    };
+    let nodes = |v: &Value, key: &str| -> Vec<Value> {
+        v.get(key)
+            .and_then(|c| c.get("nodes"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let comment = |c: &Value| ThreadComment {
+        id: text(c, "id"),
+        author: author(c),
+        body: text(c, "body"),
+        created_at: text(c, "createdAt"),
+    };
+    Ok(Discussion {
+        fetched_at: None,
+        head_sha: text(pr, "headRefOid"),
+        comments: nodes(pr, "comments").iter().map(comment).collect(),
+        reviews: nodes(pr, "reviews")
+            .iter()
+            .map(|r| SubmittedReview {
+                id: text(r, "id"),
+                author: author(r),
+                state: text(r, "state"),
+                body: text(r, "body"),
+                created_at: text(r, "createdAt"),
+            })
+            .collect(),
+        threads: nodes(pr, "reviewThreads")
+            .iter()
+            .map(|t| ReviewThread {
+                id: text(t, "id"),
+                path: t.get("path").and_then(Value::as_str).map(str::to_string),
+                line: t
+                    .get("line")
+                    .and_then(Value::as_u64)
+                    .or_else(|| t.get("originalLine").and_then(Value::as_u64))
+                    .map(|l| l as u32),
+                resolved: t
+                    .get("isResolved")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                outdated: t
+                    .get("isOutdated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                comments: nodes(t, "comments").iter().map(comment).collect(),
+            })
+            .collect(),
+    })
+}
+
 /// Files comments on a pull request as one GitHub review whose outcome is
 /// `event`: a plain comment, an approval or a request for changes.
 ///
@@ -458,6 +566,26 @@ mod tests {
       {"title": "no number, so not a pull request"},
       {"number": 9, "title": "Older", "author": null, "reviewDecision": ""}
     ]"#;
+
+    #[test]
+    fn a_discussion_is_read_with_every_reply() {
+        let json = r#"{"data":{"repository":{"pullRequest":{"headRefOid":"abc",
+          "comments":{"nodes":[{"id":"C1","author":{"login":"bob"},"body":"Hi","createdAt":"t"}]},
+          "reviews":{"nodes":[{"id":"R1","author":null,"state":"APPROVED","body":"","createdAt":"t"}]},
+          "reviewThreads":{"nodes":[{"id":"T1","isResolved":false,"isOutdated":true,
+            "path":"a.rs","line":null,"originalLine":7,
+            "comments":{"nodes":[
+              {"id":"X1","author":{"login":"eve"},"body":"Why?","createdAt":"t"},
+              {"id":"X2","author":{"login":"ada"},"body":"Because.","createdAt":"t"}]}}]}}}}}"#;
+        let d = parse_discussion(json).unwrap();
+        assert_eq!(d.head_sha, "abc");
+        assert_eq!(d.comments[0].author, "bob");
+        assert_eq!(d.reviews[0].author, "ghost");
+        let t = &d.threads[0];
+        assert_eq!((t.line, t.outdated), (Some(7), true));
+        assert_eq!(t.comments[1].body, "Because.");
+        assert!(parse_discussion(r#"{"data":{"repository":{"pullRequest":null}}}"#).is_err());
+    }
 
     #[test]
     fn a_review_request_puts_each_comment_in_its_place() {

@@ -18,7 +18,8 @@
 
 use crate::components::Prose;
 use kingdom_core::{
-    comments_to_file, PullRequestRef, PullRequestReview, ReviewComment, ReviewEvent,
+    comments_to_file, Discussion, PullRequestRef, PullRequestReview, ReviewComment, ReviewEvent,
+    ReviewThread, ThreadComment,
 };
 use leptos::prelude::*;
 
@@ -41,6 +42,15 @@ pub fn ReviewReport(
     /// True while comments are being filed or the review closed.
     #[prop(into)]
     posting: Signal<bool>,
+    /// What had been said on the pull request when the review last read it.
+    #[prop(into)]
+    discussion: Signal<Option<Discussion>>,
+    /// Ids of the comments the last read brought.
+    #[prop(into)]
+    new_ids: Signal<Vec<String>>,
+    /// Reads the thread again and, if anything moved, has the court re-review.
+    on_refresh: Callback<()>,
+    #[prop(into)] refreshing: Signal<bool>,
 ) -> impl IntoView {
     // The comment editor. Seeded once per card: a revised review is a new
     // card, so edits never outlive the findings they were made against.
@@ -113,6 +123,8 @@ pub fn ReviewReport(
 
             <Prose text=without_headline(&review.body) class="proposal-body"/>
 
+            <ThreadView discussion=discussion new_ids=new_ids/>
+
             <Show
                 when=move || filing.get()
                 fallback=move || view! {
@@ -133,6 +145,15 @@ pub fn ReviewReport(
                             on:click=move |_| set_filing.set(true)
                         >
                             "File comments"
+                        </button>
+                        <button
+                            class="report-refresh"
+                            title="Read the pull request's comments, threads and commits again. If \
+                                   anything is new, the court re-evaluates and revises its review."
+                            disabled=move || refreshing.get()
+                            on:click=move |_| on_refresh.run(())
+                        >
+                            {move || if refreshing.get() { "Reading\u{2026}" } else { "Fetch latest comments" }}
                         </button>
                         <a
                             class="report-open"
@@ -229,6 +250,90 @@ pub fn ReviewReport(
                 </div>
             </Show>
         </div>
+    }
+}
+
+/// What has been said on the pull request: reviews, conversation, and inline
+/// threads with their replies. Collapsed by default; newly fetched comments
+/// are marked.
+#[component]
+fn ThreadView(
+    discussion: Signal<Option<Discussion>>,
+    new_ids: Signal<Vec<String>>,
+) -> impl IntoView {
+    let (open, set_open) = signal(false);
+    let is_new = move |id: &str| new_ids.with(|n| n.iter().any(|i| i == id));
+    let comment = move |c: ThreadComment, reply: bool| {
+        let fresh = is_new(&c.id);
+        view! {
+            <div class="thread-comment" class:thread-reply=reply class:thread-new=fresh>
+                <span class="thread-who">{format!("@{}", c.author)}</span>
+                {fresh.then(|| view! { <span class="thread-new-mark">"new"</span> })}
+                <Prose text=c.body class="thread-body"/>
+            </div>
+        }
+    };
+    let thread = move |t: ReviewThread| {
+        let location = t.location();
+        view! {
+            <div class="thread-inline" class:thread-resolved=t.resolved class:thread-outdated=t.outdated>
+                <p class="thread-where">
+                    <code>{location}</code>
+                    {t.resolved.then_some(" \u{00b7} resolved")}
+                    {t.outdated.then_some(" \u{00b7} outdated")}
+                </p>
+                {t.comments.into_iter().enumerate().map(|(i, c)| comment(c, i > 0)).collect_view()}
+            </div>
+        }
+    };
+    view! {
+        {move || discussion.get().map(|d| {
+            let count = d.count();
+            let fresh = new_ids.with(Vec::len);
+            let read_at = crate::components::conversation::clock(d.fetched_at);
+            let summary = match (count, fresh) {
+                (0, _) => "Nobody has commented on the pull request yet".to_string(),
+                (n, 0) => format!("The thread \u{00b7} {n} comment(s)"),
+                (n, f) => format!("The thread \u{00b7} {n} comment(s), {f} new"),
+            };
+            let has_any = count != 0;
+            let d2 = d.clone();
+            view! {
+                <div class="report-thread">
+                    <button class="thread-toggle" on:click=move |_| set_open.update(|o| *o = !*o)>
+                        {move || if open.get() { "\u{25be} " } else { "\u{25b8} " }}
+                        {summary}
+                    </button>
+                    <span class="thread-read-at">{format!("last read {read_at}")}</span>
+                    <Show when=move || open.get() && has_any>
+                        {
+                            let d = d2.clone();
+                            view! {
+                                <div class="thread-list">
+                                    {d.reviews.into_iter().map(|r| {
+                                        let fresh = is_new(&r.id);
+                                        view! {
+                                            <div class="thread-comment thread-review" class:thread-new=fresh>
+                                                <span class="thread-who">{format!("@{}", r.author)}</span>
+                                                <span class=format!("thread-verdict verdict-{}", r.state.to_lowercase())>
+                                                    {r.verdict()}
+                                                </span>
+                                                {fresh.then(|| view! { <span class="thread-new-mark">"new"</span> })}
+                                                {(!r.body.trim().is_empty()).then(|| view! {
+                                                    <Prose text=r.body.clone() class="thread-body"/>
+                                                })}
+                                            </div>
+                                        }
+                                    }).collect_view()}
+                                    {d.comments.into_iter().map(|c| comment(c, false)).collect_view()}
+                                    {d.threads.into_iter().map(thread).collect_view()}
+                                </div>
+                            }
+                        }
+                    </Show>
+                </div>
+            }
+        })}
     }
 }
 

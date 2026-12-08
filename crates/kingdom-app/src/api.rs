@@ -840,6 +840,9 @@ pub async fn begin_review(
     let (pull, remote) = crate::github::view(&city_root, number)
         .await
         .map_err(ServerFnError::new)?;
+    // What has already been said on it. A failure is noted, not fatal: the
+    // diff is still worth reviewing without the thread.
+    let discussion = crate::github::discussion(&city_root, number).await;
 
     let mode = WorkspaceMode::PullRequest(PullRequestRef::of(&pull, remote));
     let workspace = crate::worktree::prepare(&city_root, &mode, "")
@@ -859,11 +862,21 @@ pub async fn begin_review(
         plan_id,
         city_id,
         kingdom_core::pull_request::review_title(&pull),
-        kingdom_core::pull_request::review_prompt(&pull, &notes),
+        kingdom_core::pull_request::review_prompt(&pull, &notes, discussion.as_ref().ok()),
         &choice,
         workspace.clone(),
         isolation,
     );
+    match discussion {
+        Ok(d) => plan.pr_discussion = Some(d),
+        Err(e) => plan.note(
+            kingdom_core::NoteKind::Failed,
+            format!(
+                "The pull request's comments could not be read ({e}). The review goes ahead \
+                 without them; \"Fetch latest comments\" will try again."
+            ),
+        ),
+    }
 
     if let Err(e) = crate::tools::write_review_hooks(std::path::Path::new(&workspace.path)) {
         plan.note(
@@ -1888,6 +1901,126 @@ fn within_workspace(
     shop.relative(&resolved)
         .filter(|inside| !inside.is_empty())
         .ok_or_else(|| format!("{requested} is outside this plan's workspace."))
+}
+
+/// Reads a review's pull request again -- its comments, its threads and its
+/// tip -- and, if anything moved, asks the model to re-review.
+///
+/// Nothing new costs no model turn: a note says so and the plan is returned.
+/// Otherwise the new tip (if any) is checked out into the review's own
+/// worktree, the fresh discussion becomes the baseline, and what changed is
+/// recorded as the user's next message. The caller then drafts, exactly as
+/// after [`say`].
+///
+/// Returns the plan and whether a draft is wanted.
+#[server(RefreshDiscussion, "/api")]
+pub async fn refresh_discussion(plan: String) -> Result<(Plan, bool), ServerFnError> {
+    use kingdom_core::NoteKind;
+
+    let plan_id = PlanId::new(plan);
+    let (city_root, workspace_path, pr, before) = {
+        let kingdom = lock()?;
+        let Some(p) = kingdom.plan(&plan_id) else {
+            return Err(ServerFnError::new(
+                "That review is no longer in the records.",
+            ));
+        };
+        let Some(pr) = p.workspace.mode.pull_request() else {
+            return Err(ServerFnError::new(
+                "Only a review of a pull request has comments to fetch.",
+            ));
+        };
+        if p.status.is_settled() {
+            return Err(ServerFnError::new(
+                "That review is closed. Open a new one to read the thread again.",
+            ));
+        }
+        if p.mid_turn() || crate::turns::is_running(&plan_id) {
+            return Err(ServerFnError::new(
+                "The review is still working. Wait for it to finish, then fetch again.",
+            ));
+        }
+        let Some(city) = kingdom.city(&p.city) else {
+            return Err(ServerFnError::new("That review's city is gone."));
+        };
+        (
+            std::path::Path::new(&kingdom.root).join(&city.path),
+            p.workspace.path.clone(),
+            pr.clone(),
+            p.pr_discussion.clone(),
+        )
+    };
+
+    let mut fresh = crate::github::discussion(&city_root, pr.number)
+        .await
+        .map_err(ServerFnError::new)?;
+    // The baseline for a review opened before comments were read is its
+    // checked-out commit and nothing said, so the whole thread reads as new.
+    let before = before.unwrap_or_else(|| kingdom_core::Discussion {
+        head_sha: pr.head_sha.clone(),
+        ..Default::default()
+    });
+
+    // A push since: move the review's checkout to it. A review checkout holds
+    // no work of its own, so nothing is lost.
+    let mut new_head = None;
+    let mut checkout_trouble = None;
+    if !fresh.head_sha.is_empty() && fresh.head_sha != pr.head_sha {
+        match crate::worktree::advance_review(
+            std::path::Path::new(&workspace_path),
+            &pr,
+            &fresh.head_sha,
+        )
+        .await
+        {
+            Ok(()) => new_head = Some(fresh.head_sha.clone()),
+            Err(e) => checkout_trouble = Some(e.to_string()),
+        }
+    }
+    if checkout_trouble.is_some() {
+        // Not claimed as moved: the model is still looking at the old commit.
+        fresh.head_sha = pr.head_sha.clone();
+    }
+
+    let delta = fresh.new_since(&before);
+    let new_ids: Vec<String> = {
+        let old: std::collections::HashSet<String> = before.ids().into_iter().collect();
+        fresh
+            .ids()
+            .into_iter()
+            .filter(|i| !old.contains(i))
+            .collect()
+    };
+    let wants_draft = !delta.is_empty();
+
+    let mut kingdom = lock()?;
+    update(&mut kingdom, &plan_id, |p| {
+        if let Some(sha) = &new_head {
+            if let kingdom_core::WorkspaceMode::PullRequest(r) = &mut p.workspace.mode {
+                r.head_sha = sha.clone();
+            }
+        }
+        if let Some(e) = &checkout_trouble {
+            p.note(
+                NoteKind::Failed,
+                format!(
+                    "New commits were pushed, but the checkout could not be moved to them ({e})."
+                ),
+            );
+        }
+        p.pr_discussion = Some(fresh);
+        p.pr_discussion_new = new_ids;
+        if wants_draft {
+            receive(p, delta.brief(), false);
+        } else {
+            p.note(
+                NoteKind::Workspace,
+                "Read the pull request again: nothing new since the last read.",
+            );
+        }
+    })
+    .map(|p| (to_browser_in(&kingdom, p), wants_draft))
+    .ok_or_else(|| ServerFnError::new("That review is no longer in the records."))
 }
 
 /// Records another prompt on an existing plan, without drafting a reply.

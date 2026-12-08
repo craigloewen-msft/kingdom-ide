@@ -262,6 +262,29 @@ async fn pull_request_branch(
     result
 }
 
+/// Moves a review's checkout to the pull request's new tip, `sha`.
+///
+/// Only for a review: its checkout holds no work, so a detached checkout of
+/// the new commit loses nothing. Refused if the fetched tip is not `sha`, so
+/// the record and the checkout cannot disagree.
+pub async fn advance_review(
+    dir: &Path,
+    pr: &kingdom_core::PullRequestRef,
+    sha: &str,
+) -> Result<(), WorktreeError> {
+    let spec = format!("pull/{}/head", pr.number);
+    git(dir, &["fetch", "--no-tags", &pr.remote, &spec]).await?;
+    let tip = git(dir, &["rev-parse", "FETCH_HEAD"]).await?;
+    if tip.trim() != sha {
+        return Err(WorktreeError::Git(format!(
+            "GitHub said the tip is {sha}, but fetching gave {}",
+            tip.trim()
+        )));
+    }
+    git(dir, &["reset", "--hard", sha]).await?;
+    Ok(())
+}
+
 /// What became of an attempt to finish a plan.
 ///
 /// A refusal is **not** an `Err`. git declining to merge -- a conflict, a dirty

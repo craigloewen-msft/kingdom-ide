@@ -19,6 +19,7 @@
 //!
 //! See `AGENTS.md` at the repository root for the philosophy behind this.
 
+pub mod discussion;
 pub mod ids;
 pub mod mockdata;
 pub mod model;
@@ -31,6 +32,9 @@ pub mod review;
 pub mod sample;
 pub mod services;
 
+pub use discussion::{
+    discussion_brief, Discussion, DiscussionDelta, ReviewThread, SubmittedReview, ThreadComment,
+};
 pub use ids::*;
 pub use model::*;
 pub use palette::{assign_banners, AgentPalette, BANNERS};

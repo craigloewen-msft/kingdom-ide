@@ -37,3 +37,25 @@
 
 @use "status";
 @use "base/scrollbars";
+
+// The pull request's own thread, under the court's findings.
+.report-thread {
+  margin: 0.6rem 0;
+  border-top: 1px solid rgba(127, 127, 127, 0.25);
+  padding-top: 0.4rem;
+  .thread-toggle { background: none; border: 0; color: inherit; cursor: pointer; font-weight: 600; padding: 0; }
+  .thread-read-at { margin-left: 0.6rem; opacity: 0.6; font-size: 0.85em; }
+  .thread-list { margin-top: 0.4rem; display: flex; flex-direction: column; gap: 0.4rem; }
+  .thread-inline { border-left: 2px solid rgba(127, 127, 127, 0.35); padding-left: 0.6rem; }
+  .thread-resolved, .thread-outdated { opacity: 0.6; }
+  .thread-where { margin: 0.2rem 0; font-size: 0.85em; }
+  .thread-comment { padding: 0.2rem 0.4rem; border-radius: 4px; }
+  .thread-reply { margin-left: 1.2rem; }
+  .thread-new { background: rgba(212, 175, 55, 0.14); }
+  .thread-who { font-weight: 600; margin-right: 0.4rem; }
+  .thread-verdict { font-size: 0.85em; opacity: 0.8; margin-right: 0.4rem; }
+  .verdict-approved { color: #4caf50; }
+  .verdict-changes_requested { color: #e57373; }
+  .thread-new-mark { font-size: 0.75em; text-transform: uppercase; color: #d4af37; }
+  .thread-body { margin: 0.1rem 0 0; }
+}
