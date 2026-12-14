@@ -868,6 +868,18 @@ pub const FLOOR_STATIONS: [StageKind; 7] = [
     StageKind::Ship,
 ];
 
+/// Where work on `line` comes from, as the floor's flow map says it: the
+/// intake sources that can start it.
+pub fn intake_of(line: &crate::pipeline::Pipeline) -> &'static str {
+    if line.accepts.iter().any(|a| a == "pr-findings") {
+        "A PR review's findings"
+    } else if line.needs_pull_request() {
+        "Pull requests"
+    } else {
+        "Issues and manual requests"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -876,6 +888,16 @@ mod tests {
     use crate::{CityId, Isolation};
 
     const AT: Option<Timestamp> = Some(Timestamp(1));
+
+    #[test]
+    fn each_built_in_line_names_where_its_work_comes_from() {
+        assert_eq!(intake_of(&Pipeline::pr_review()), "Pull requests");
+        assert_eq!(intake_of(&Pipeline::fix_pr()), "A PR review's findings");
+        assert_eq!(
+            intake_of(&Pipeline::bug_fix()),
+            "Issues and manual requests"
+        );
+    }
 
     #[test]
     fn review_sits_beside_triage_as_an_intake() {
