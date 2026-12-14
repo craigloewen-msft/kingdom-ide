@@ -633,6 +633,15 @@ pub fn accept_report(
                 .into(),
         );
     };
+    let draft = k.plan(run).map(|p| {
+        let path = std::path::Path::new(&p.workspace.path);
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            root.join(path)
+        };
+        path.join(crate::tools::propose_plan::DRAFT)
+    });
     let item = k
         .items
         .iter_mut()
@@ -659,6 +668,12 @@ pub fn accept_report(
         // The first report stands; saying it again is harmless, and refusing
         // would only keep the turn going.
         return Ok(());
+    }
+    if item.line.stages.get(stage).map(|s| s.kind) == Some(StageKind::Spec) {
+        let written = draft
+            .and_then(|d| std::fs::read_to_string(d).ok())
+            .filter(|t| !t.trim().is_empty());
+        item.spec = written.or_else(|| Some(report.summary.clone()));
     }
     item.report = Some(StageReport {
         stage,

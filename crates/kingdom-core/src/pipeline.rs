@@ -420,7 +420,8 @@ impl Pipeline {
         )
     }
 
-    /// A small feature or chore: build, verify, review, ship.
+    /// A small feature or chore: spec, build, verify, review, ship. The spec
+    /// is not stopped for on its own; QC shows it beside the result.
     pub fn change() -> Self {
         Self::built_in(
             "change",
@@ -428,6 +429,7 @@ impl Pipeline {
             &["chore"],
             vec![
                 Stage::of(StageKind::Triage),
+                Stage::of(StageKind::Spec),
                 Stage::of(StageKind::Build),
                 Stage::of(StageKind::Verify).checking(vec![Check::named("tests")]),
                 Stage::of(StageKind::Qc),
@@ -1142,6 +1144,15 @@ signals = ["issue_reopened"]
         assert!(feature.stages.len() > small.stages.len());
         assert!(feature.stages.iter().any(|s| s.kind == StageKind::Spec));
         assert!(feature.stages.iter().any(|s| s.kind == StageKind::Review));
+    }
+
+    #[test]
+    fn a_small_change_is_specified_before_it_builds() {
+        let line = Pipeline::change();
+        let spec = line.stages.iter().position(|s| s.kind == StageKind::Spec);
+        let build = line.stages.iter().position(|s| s.kind == StageKind::Build);
+        assert!(spec.is_some() && spec < build);
+        assert!(line.stages.iter().any(|s| s.kind == StageKind::Qc));
     }
 
     #[test]

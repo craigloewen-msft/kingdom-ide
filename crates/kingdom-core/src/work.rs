@@ -489,6 +489,10 @@ pub struct WorkItem {
     /// The latest report from an agent stage.
     #[serde(default)]
     pub report: Option<StageReport>,
+    /// What the Spec stage proposed, as markdown: kept so QC can judge the
+    /// delivered work against it.
+    #[serde(default)]
+    pub spec: Option<String>,
     /// The latest checks, from Verify or Ship.
     #[serde(default)]
     pub checks: Vec<CheckResult>,
@@ -583,6 +587,7 @@ impl WorkItem {
             pending_effect: None,
             rework: None,
             report: None,
+            spec: None,
             checks: Vec::new(),
             doubts: Vec::new(),
             landed: None,

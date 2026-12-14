@@ -1096,6 +1096,9 @@ mod tests {
         line.stages.push(watch);
         let i = item(line, 1);
         let i = go(&i, Event::Dispatched);
+        // Spec, then Build.
+        let i = go(&i, report(&i, ReportStatus::Done));
+        let i = go(&i, Event::Dispatched);
         let i = go(&i, report(&i, ReportStatus::Done));
         let i = go(&i, Event::Dispatched);
         let i = go(

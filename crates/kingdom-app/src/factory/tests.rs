@@ -109,6 +109,26 @@ async fn until(id: &WorkItemId, what: &str, done: impl Fn(&WorkItem) -> bool) ->
     }
 }
 
+/// A line with a Spec stage carries what it proposed through to QC, where
+/// the user judges the result against it.
+#[tokio::test]
+async fn a_spec_is_kept_for_qc() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+
+    let mut with_spec = line();
+    let mut spec = Stage::of(StageKind::Spec);
+    spec.model = Some(crate::llm::mock::MODEL_ID.into());
+    with_spec.stages.insert(0, spec);
+    let item = engine::create(&CityId::new("c1"), "Add a greeting", with_spec).unwrap();
+    let id = item.id.clone();
+
+    let waiting = until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    assert_eq!(waiting.stage_kind(), Some(StageKind::Qc));
+    let spec = waiting.spec.expect("the spec is kept for QC");
+    assert!(spec.contains("Spec done"), "{spec}");
+}
+
 /// The whole of M1 in one: an order goes in, the agent builds it, the check
 /// passes, it waits for the user, and accepting it lands one commit on main.
 #[tokio::test]

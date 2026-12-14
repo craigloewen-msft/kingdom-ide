@@ -10,7 +10,7 @@ use super::order::absorb;
 use super::order::VerdictBar;
 use super::project_href;
 use crate::app::KingdomState;
-use crate::components::ReviewReport;
+use crate::components::{Prose, ReviewReport};
 use kingdom_core::{
     work::qc_order, ItemState, PlanId, ReviewComment, ReviewEvent, Verdict, WorkItem, WorkItemId,
 };
@@ -222,6 +222,21 @@ fn QcDetail(item: WorkItem) -> impl IntoView {
                     .map(|s| {
                         let label = if spec { "Proposed plan" } else { "Delivered" };
                         view! { <dt>{label}</dt><dd class="request">{s}</dd> }
+                    })}
+                {item
+                    .spec
+                    .clone()
+                    .filter(|_| !spec)
+                    .map(|s| {
+                        view! {
+                            <dt>"Spec"</dt>
+                            <dd class="spec">
+                                <details open>
+                                    <summary class="small muted">"What the spec promised"</summary>
+                                    <Prose text=s class="small"/>
+                                </details>
+                            </dd>
+                        }
                     })}
                 {(!item.doubts.is_empty())
                     .then(|| {
