@@ -61,6 +61,8 @@ pub enum SourceKind {
     GithubIssues,
     /// Pull requests whose review was requested from the user, through `gh`.
     ReviewRequests,
+    /// Every open pull request, whoever's review it asks for, through `gh`.
+    PullRequests,
 }
 
 impl SourceKind {
@@ -69,6 +71,7 @@ impl SourceKind {
             SourceKind::Manual => "manual",
             SourceKind::GithubIssues => "github-issues",
             SourceKind::ReviewRequests => "review-requests",
+            SourceKind::PullRequests => "pull-requests",
         }
     }
 
@@ -77,6 +80,7 @@ impl SourceKind {
             SourceKind::Manual => "Work orders",
             SourceKind::GithubIssues => "GitHub issues",
             SourceKind::ReviewRequests => "Review requests",
+            SourceKind::PullRequests => "Pull requests",
         }
     }
 
@@ -85,7 +89,9 @@ impl SourceKind {
     pub fn default_trust(&self) -> Trust {
         match self {
             SourceKind::Manual => Trust::Trusted,
-            SourceKind::GithubIssues | SourceKind::ReviewRequests => Trust::Untrusted,
+            SourceKind::GithubIssues | SourceKind::ReviewRequests | SourceKind::PullRequests => {
+                Trust::Untrusted
+            }
         }
     }
 
@@ -93,7 +99,7 @@ impl SourceKind {
     /// and triage is not asked to choose.
     pub fn default_line(&self) -> Option<&'static str> {
         match self {
-            SourceKind::ReviewRequests => Some("pr-review"),
+            SourceKind::ReviewRequests | SourceKind::PullRequests => Some("pr-review"),
             _ => None,
         }
     }

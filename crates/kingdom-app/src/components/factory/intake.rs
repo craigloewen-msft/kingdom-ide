@@ -43,7 +43,7 @@ fn source_icon(kind: SourceKind) -> &'static str {
     match kind {
         SourceKind::Manual => "\u{270e}",
         SourceKind::GithubIssues => "\u{25c9}",
-        SourceKind::ReviewRequests => "\u{21c4}",
+        SourceKind::ReviewRequests | SourceKind::PullRequests => "\u{21c4}",
     }
 }
 
@@ -351,6 +351,7 @@ fn Sources(overview: IntakeOverview) -> impl IntoView {
                     format!(" \u{b7} label {}", s.labels.join(" + "))
                 }
                 SourceKind::ReviewRequests => " \u{b7} review requested from you".into(),
+                SourceKind::PullRequests => " \u{b7} every open pull request".into(),
                 _ => String::new(),
             };
             let polled = s.last_polled;

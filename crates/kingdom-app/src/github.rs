@@ -376,28 +376,29 @@ pub async fn issues(city_root: &Path, labels: &[String]) -> Result<(String, Vec<
     Ok((repository.clone(), parse_listed(&json)?))
 }
 
-/// Open pull requests on the project's repository whose review was requested
-/// from the signed-in user.
-pub async fn review_requests(city_root: &Path) -> Result<(String, Vec<Listed>), String> {
+/// Open pull requests on the project's repository -- only those whose review
+/// was requested from the signed-in user when `asked_of_me`.
+pub async fn review_requests(
+    city_root: &Path,
+    asked_of_me: bool,
+) -> Result<(String, Vec<Listed>), String> {
     let repository = repository(city_root).await?;
-    let json = gh(
-        city_root,
-        &[
-            "pr",
-            "list",
-            "--repo",
-            &repository,
-            "--state",
-            "open",
-            "--limit",
-            MOST_POLLED,
-            "--search",
-            "review-requested:@me",
-            "--json",
-            "number,title,body,author,labels,url",
-        ],
-    )
-    .await?;
+    let mut args = vec![
+        "pr",
+        "list",
+        "--repo",
+        &repository,
+        "--state",
+        "open",
+        "--limit",
+        MOST_POLLED,
+        "--json",
+        "number,title,body,author,labels,url",
+    ];
+    if asked_of_me {
+        args.extend(["--search", "review-requested:@me"]);
+    }
+    let json = gh(city_root, &args).await?;
     Ok((repository.clone(), parse_listed(&json)?))
 }
 

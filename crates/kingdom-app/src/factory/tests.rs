@@ -1032,3 +1032,26 @@ async fn kaizen_proposals_are_applied_only_when_approved() {
         kingdom_core::KaizenState::Dismissed { .. }
     ));
 }
+
+/// A user who never wrote a `sources.toml` still sees a project's open pull
+/// requests arrive on intake ("I am not seeing the Pull requests come in").
+#[tokio::test]
+async fn open_pull_requests_arrive_without_any_sources_configured() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let gh = floor._dir.path().join("gh");
+    std::fs::create_dir_all(&gh).unwrap();
+    let _fake = FakeGh::install(&gh);
+    let _ = std::fs::remove_file(crate::profile::home().join("sources.toml"));
+    let pull = serde_json::json!({
+        "number": 3, "title": "Add heart", "body": "Please look.",
+        "author": { "login": "someone" }, "labels": [],
+        "url": "https://github.com/acme/testburg/pull/3",
+    });
+    std::fs::write(gh.join("pulls.json"), serde_json::json!([pull]).to_string()).unwrap();
+    assert_eq!(
+        intake::poll().await,
+        Ok(1),
+        "the open pull request is taken in"
+    );
+}

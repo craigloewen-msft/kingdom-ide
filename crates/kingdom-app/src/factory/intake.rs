@@ -134,11 +134,23 @@ pub fn sources_path() -> PathBuf {
     crate::profile::home().join("sources.toml")
 }
 
-/// The user's `sources.toml`; no file is no sources.
+/// The user's `sources.toml`. No file still takes in every open pull request for
+/// review, so they arrive without any setup.
 pub fn sources() -> Result<SourcesFile, String> {
     match std::fs::read_to_string(sources_path()) {
         Ok(text) => SourcesFile::parse(&text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SourcesFile::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SourcesFile {
+            sources: vec![kingdom_core::SourceSpec {
+                name: "Pull requests".into(),
+                kind: SourceKind::PullRequests,
+                projects: vec![],
+                labels: vec![],
+                line: None,
+                trust: None,
+                enabled: true,
+            }],
+            ..SourcesFile::default()
+        }),
         Err(e) => Err(format!("Could not read {}: {e}", sources_path().display())),
     }
 }
@@ -428,7 +440,8 @@ async fn poll_all() -> Result<usize, String> {
 async fn poll_source(source: &SourceSpec, project: &CityId, path: &Path) -> Result<usize, String> {
     let (listed, key) = match source.kind {
         SourceKind::GithubIssues => (github::issues(path, &source.labels).await?, "issue"),
-        SourceKind::ReviewRequests => (github::review_requests(path).await?, "pr"),
+        SourceKind::ReviewRequests => (github::review_requests(path, true).await?, "pr"),
+        SourceKind::PullRequests => (github::review_requests(path, false).await?, "pr"),
         SourceKind::Manual => return Ok(0),
     };
     let (repository, listed) = listed;
@@ -517,7 +530,10 @@ async fn assess_request(id: &RequestId) -> Result<(TriageReport, Decision), Stri
     let take = |id: &str| lines.iter().find(|l| l.id == id);
 
     // A review request is exactly what it says; there is nothing to guess.
-    let mut report = if request.kind == SourceKind::ReviewRequests {
+    let mut report = if matches!(
+        request.kind,
+        SourceKind::ReviewRequests | SourceKind::PullRequests
+    ) {
         TriageReport {
             kind: "pr".into(),
             size: Size::S,

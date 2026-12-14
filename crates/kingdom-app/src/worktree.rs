@@ -426,10 +426,16 @@ pub async fn land(city_root: &Path, workspace: &Workspace) -> Result<Finish, Wor
     };
 
     // Only ever a fast-forward: the plan's branch is now one commit on top of
-    // `base`. git still refuses if the King's own uncommitted edits are in the
-    // way, and that is his to clear rather than the court's, so it is a plain
-    // refusal in git's words.
-    if let Err(e) = git(city_root, &["merge", "--ff-only", "--quiet", branch]).await {
+    // `base`. `--autostash` sets the user's own uncommitted edits aside and
+    // puts them back, so an edit elsewhere in a file the plan touched does not
+    // stop the landing. If they truly collide, git refuses (or keeps them in
+    // the stash) and that is a plain refusal in git's words.
+    if let Err(e) = git(
+        city_root,
+        &["merge", "--ff-only", "--autostash", "--quiet", branch],
+    )
+    .await
+    {
         return Ok(Finish::Refused(format!(
             "The work is ready to land on {base}, but git would not move {base} \
              forward in your checkout: {e}"
@@ -1376,6 +1382,43 @@ mod tests {
         assert!(
             !branches(root).await.contains(&branch),
             "the plan's branch goes with its worktree once merged"
+        );
+    }
+
+    /// The user's own uncommitted edit to a file the plan also changed, in a
+    /// different place, must not stop the work landing -- and must survive it.
+    #[tokio::test]
+    async fn the_users_own_edit_elsewhere_in_a_file_does_not_stop_landing() {
+        let dir = repo().await;
+        let root = dir.path();
+        let lines: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
+        std::fs::write(root.join("a.rs"), lines.join("\n") + "\n").unwrap();
+        git(root, &["add", "."]).await.unwrap();
+        git(root, &["commit", "-m", "a"]).await.unwrap();
+
+        let workspace = prepare(root, &WorkspaceMode::Fresh, "edit-top")
+            .await
+            .unwrap();
+        let worktree = PathBuf::from(&workspace.path);
+        let mut theirs = lines.clone();
+        theirs[0] = "plan's line".into();
+        std::fs::write(worktree.join("a.rs"), theirs.join("\n") + "\n").unwrap();
+
+        let mut mine = lines.clone();
+        mine[29] = "user's line".into();
+        std::fs::write(root.join("a.rs"), mine.join("\n") + "\n").unwrap();
+
+        let finish = merge(root, &workspace, "Edit top").await.unwrap();
+        match finish {
+            Finish::Settled(Outcome::Merged { .. }) => {}
+            Finish::Refused(why) => panic!("refused: {why}"),
+            _ => panic!("the work must land"),
+        }
+        let text = std::fs::read_to_string(root.join("a.rs")).unwrap();
+        assert!(text.contains("plan's line"), "{text}");
+        assert!(
+            text.contains("user's line"),
+            "the user's edit is kept: {text}"
         );
     }
 
