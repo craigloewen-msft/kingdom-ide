@@ -171,7 +171,14 @@ fn QcDetail(item: WorkItem) -> impl IntoView {
         _ => (Vec::new(), false),
     };
     let spec = is_spec(&item);
-    let summary = item.delivered().map(str::to_string);
+    let spec_gate = item.line.spec_before_gate(item.stage).is_some();
+    // At the proposal's own stop the proposal is shown whole, above.
+    let summary = item.delivered().map(str::to_string).filter(|_| !spec_gate);
+    let proposal = spec_gate.then(|| {
+        item.spec
+            .clone()
+            .unwrap_or_else(|| item.delivered().unwrap_or_default().to_string())
+    });
     let reasons = item.risk_reasons.clone();
     let external = item.external.clone();
     let id_signal = Signal::derive(move || id.clone());
@@ -193,6 +200,20 @@ fn QcDetail(item: WorkItem) -> impl IntoView {
                     {reasons_needed.into_iter().map(|r| view! { <li>{r}</li> }).collect_view()}
                 </ul>
             </div>
+            {proposal
+                .map(|text| {
+                    view! {
+                        <section class="proposal">
+                            <h3>"The agent's proposal"</h3>
+                            <p class="muted small">
+                                "Nothing has been built yet. Approve it and the line runs to shipping, \
+                                 stopping again only if something goes wrong; or ask for changes and \
+                                 the agent revises it."
+                            </p>
+                            <crate::components::Prose text=text class="proposal-body"/>
+                        </section>
+                    }
+                })}
             {reviewed.map(|run| view! { <ReviewPacket item=id_signal run=run/> })}
             <dl class="kv">
                 <dt>"Risk"</dt>
@@ -254,8 +275,8 @@ fn QcDetail(item: WorkItem) -> impl IntoView {
                         }
                     })}
                 {check_tally(&item).map(|t| view! { <dt>"Checks"</dt><dd>{t}</dd> })}
-                <dt>"Changes"</dt>
-                <dd>
+                <dt style:display=spec_gate.then_some("none")>"Changes"</dt>
+                <dd style:display=spec_gate.then_some("none")>
                     <Suspense fallback=|| view! { <span class="muted small">"Reading\u{2026}"</span> }>
                         {move || {
                             changes
@@ -298,7 +319,7 @@ fn QcDetail(item: WorkItem) -> impl IntoView {
                     </Suspense>
                 </dd>
             </dl>
-            <VerdictBar id=id_signal before=before/>
+            <VerdictBar id=id_signal before=before spec=spec_gate/>
         </div>
     }
 }
@@ -419,6 +440,7 @@ fn ReviewPacket(item: Signal<String>, run: PlanId) -> impl IntoView {
 /// not finished work.
 fn is_spec(item: &WorkItem) -> bool {
     item.stage_kind() == Some(kingdom_core::StageKind::Spec)
+        || item.line.spec_before_gate(item.stage).is_some()
 }
 
 /// The heading over the reasons a packet needs the user. A spec says it is a

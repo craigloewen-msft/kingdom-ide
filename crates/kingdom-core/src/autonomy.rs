@@ -112,7 +112,10 @@ pub fn review_need(item: &WorkItem, gate: GatePolicy, sampled: bool) -> ReviewCa
         reasons.push(ReviewReason::LineAlways);
     }
     let level = item.line.autonomy;
-    if level.0 <= 2 {
+    // Once the user has approved the proposal, the line runs to the end and
+    // stops again only for something that went wrong, not for its level.
+    let approved = item.spec_approved.is_some_and(|s| s < item.stage);
+    if level.0 <= 2 && !approved {
         reasons.push(ReviewReason::Level(level));
     }
     if level.0 == 3 && item.risk == Risk::Medium {
@@ -403,16 +406,16 @@ mod tests {
             note: note.into(),
             stop: None,
         };
-        // Build is stage 2 on the bug-fix line, Verify stage 3.
-        item.trail.push(guarded(2, TrailKind::Reported, "built"));
+        // Build is stage 4 on the bug-fix line, Verify stage 5.
+        item.trail.push(guarded(4, TrailKind::Reported, "built"));
         item.trail
-            .push(guarded(3, TrailKind::Guarded, "adds serde_yaml"));
+            .push(guarded(5, TrailKind::Guarded, "adds serde_yaml"));
         let call = review_need(&item, GatePolicy::Policy, false);
         assert_eq!(
             call.reasons,
             vec![ReviewReason::GuardWarning("adds serde_yaml".into())]
         );
-        item.trail.push(guarded(2, TrailKind::Reported, "rebuilt"));
+        item.trail.push(guarded(4, TrailKind::Reported, "rebuilt"));
         assert!(!review_need(&item, GatePolicy::Policy, false).needed());
     }
 

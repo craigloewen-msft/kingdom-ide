@@ -426,10 +426,28 @@ pub fn advance(
                     at,
                     verdict: verdict.clone(),
                 });
-                next.log(at, TrailKind::Verdict, "Accepted.");
+                if let Some(spec) = item.line.spec_before_gate(item.stage) {
+                    next.spec_approved = Some(spec);
+                    next.log(at, TrailKind::Verdict, "Proposal approved.");
+                } else {
+                    next.log(at, TrailKind::Verdict, "Accepted.");
+                }
                 // A person has looked: the doubts that sent it here are settled.
                 next.doubts.clear();
                 enter(&mut next, item.stage + 1, policy, at);
+            }
+            Verdict::Rework { note } if item.line.spec_before_gate(item.stage).is_some() => {
+                // Changes asked of a proposal: the Spec revises it. That is the
+                // user steering, not a failure, so no repair loop is spent.
+                let spec = item.line.spec_before_gate(item.stage).unwrap_or_default();
+                next.verdicts.push(QcVerdict {
+                    at,
+                    verdict: verdict.clone(),
+                });
+                next.log(at, TrailKind::Verdict, format!("Changes requested: {note}"));
+                next.rework = Some(note.clone());
+                next.doubts.clear();
+                enter(&mut next, spec, policy, at);
             }
             Verdict::Rework { note } => {
                 let Some(build) = item.line.build_stage_before(item.stage) else {
@@ -1008,6 +1026,11 @@ mod tests {
         );
         let policy = Policy::for_item(&item);
         enter(&mut item, 0, &policy, AT);
+        // Past the proposal and its gate, unapproved: these tests are about
+        // the stages after it. The spec tests below walk through it.
+        if let Some(spec) = item.line.spec_before_gate(item.stage + 1) {
+            enter(&mut item, spec + 2, &policy, AT);
+        }
         item
     }
 
@@ -1094,6 +1117,72 @@ mod tests {
                 results: check(CheckOutcome::Passed),
             },
         )
+    }
+
+    /// A fresh order at its proposal gate: Spec has reported.
+    fn at_spec_gate(line: Pipeline) -> WorkItem {
+        let mut i = WorkItem::new(WorkItemId::numbered(70), CityId::new("web"), "t", line, AT);
+        let policy = Policy::for_item(&i);
+        enter(&mut i, 0, &policy, AT);
+        assert_eq!(i.stage_kind(), Some(StageKind::Spec));
+        let i = go(&i, Event::Dispatched);
+        let i = go(&i, report(&i, ReportStatus::Done));
+        assert_eq!(i.stage_kind(), Some(StageKind::Qc));
+        assert!(matches!(i.state, ItemState::Waiting(_)));
+        i
+    }
+
+    #[test]
+    fn every_line_stops_for_its_proposal_and_takes_changes_back_to_spec() {
+        for line in Pipeline::built_ins() {
+            let i = at_spec_gate(line);
+            let i = go(
+                &i,
+                Event::Verdict(Verdict::Rework {
+                    note: "cover the empty case".into(),
+                }),
+            );
+            assert_eq!(i.stage_kind(), Some(StageKind::Spec));
+            assert_eq!(i.rework.as_deref(), Some("cover the empty case"));
+            assert_eq!(i.repairs, 0, "a revision spends no repair loop");
+            assert!(i.spec_approved.is_none());
+        }
+    }
+
+    #[test]
+    fn an_approved_proposal_runs_to_ship_without_stopping_again() {
+        let i = at_spec_gate(Pipeline::change());
+        let i = go(&i, Event::Verdict(Verdict::Accept));
+        assert_eq!(i.spec_approved, Some(1));
+        assert_eq!(i.stage_kind(), Some(StageKind::Build));
+        let i = go(&i, Event::Dispatched);
+        let i = go(&i, report(&i, ReportStatus::Done));
+        let i = go(&i, Event::Dispatched);
+        let i = go(
+            &i,
+            Event::ChecksPassed {
+                results: check(CheckOutcome::Passed),
+            },
+        );
+        assert_eq!(i.stage_kind(), Some(StageKind::Ship), "{:?}", i.state);
+    }
+
+    #[test]
+    fn an_approved_proposal_still_stops_at_qc_on_a_doubt() {
+        let i = at_spec_gate(Pipeline::change());
+        let i = go(&i, Event::Verdict(Verdict::Accept));
+        let i = go(&i, Event::Dispatched);
+        let mut i = go(&i, report(&i, ReportStatus::Done));
+        i.doubts.push("the tests are thin".into());
+        let i = go(&i, Event::Dispatched);
+        let i = go(
+            &i,
+            Event::ChecksPassed {
+                results: check(CheckOutcome::Passed),
+            },
+        );
+        assert_eq!(i.stage_kind(), Some(StageKind::Qc));
+        assert!(matches!(i.state, ItemState::Waiting(_)));
     }
 
     #[test]
@@ -1187,9 +1276,6 @@ mod tests {
         watch.window = Some("90m".into());
         line.stages.push(watch);
         let i = item(line, 1);
-        let i = go(&i, Event::Dispatched);
-        // Spec, then Build.
-        let i = go(&i, report(&i, ReportStatus::Done));
         let i = go(&i, Event::Dispatched);
         let i = go(&i, report(&i, ReportStatus::Done));
         let i = go(&i, Event::Dispatched);

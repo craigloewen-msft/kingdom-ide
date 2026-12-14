@@ -150,6 +150,7 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
     let callout = move || {
         item.get().map(|i| {
             let before = matches!(&i.state, ItemState::Waiting(g) if g.before);
+            let spec = i.line.spec_before_gate(i.stage).is_some();
             let (class, head) = match &i.state {
                 ItemState::Waiting(g) if g.before => ("callout blue", "Waiting for your go-ahead"),
                 ItemState::Waiting(_) => ("callout blue", "Waiting for your judgement"),
@@ -192,7 +193,7 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
                         <RemedyBar item=for_remedy.get_value()/>
                     </Show>
                     <Show when=move || waiting>
-                        <VerdictBar id=Signal::derive(id) before=before/>
+                        <VerdictBar id=Signal::derive(id) before=before spec=spec/>
                     </Show>
                 </div>
             }
@@ -214,6 +215,9 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
 pub(crate) fn VerdictBar(
     id: Signal<String>,
     #[prop(optional, into)] before: Signal<bool>,
+    /// The gate reviews a proposal, not finished work.
+    #[prop(optional, into)]
+    spec: Signal<bool>,
 ) -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let (note, set_note) = signal(String::new());
@@ -238,7 +242,9 @@ pub(crate) fn VerdictBar(
                 class="verdict-note"
                 rows="2"
                 placeholder=move || {
-                    if before.get() {
+                    if spec.get() {
+                        "What should the proposal change? (needed to request changes or scrap it)"
+                    } else if before.get() {
                         "Anything the builder should know? (needed to start with a note or scrap it)"
                     } else {
                         "What should change? (needed to send it back or scrap it)"
@@ -255,7 +261,15 @@ pub(crate) fn VerdictBar(
                         judge.dispatch(Verdict::Accept);
                     }
                 >
-                    {move || if before.get() { "Start the build" } else { "Accept" }}
+                    {move || {
+                        if spec.get() {
+                            "Approve proposal"
+                        } else if before.get() {
+                            "Start the build"
+                        } else {
+                            "Accept"
+                        }
+                    }}
                 </button>
                 <button
                     class="btn"
@@ -264,7 +278,15 @@ pub(crate) fn VerdictBar(
                         judge.dispatch(Verdict::Rework { note: note.get_untracked() });
                     }
                 >
-                    {move || if before.get() { "Start with a note" } else { "Send back" }}
+                    {move || {
+                        if spec.get() {
+                            "Request changes"
+                        } else if before.get() {
+                            "Start with a note"
+                        } else {
+                            "Send back"
+                        }
+                    }}
                 </button>
                 <button
                     class="btn danger"

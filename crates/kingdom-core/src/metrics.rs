@@ -673,12 +673,12 @@ mod tests {
         let mut i = shipped(1, 0, 10, Some(Verdict::Accept));
         i.trail = vec![
             entry(0, 0, TrailKind::Created),
-            entry(H, 2, TrailKind::Dispatched),
-            entry(3 * H, 2, TrailKind::Reported),
-            entry(3 * H, 4, TrailKind::Gated),
-            entry(7 * H, 4, TrailKind::Verdict),
-            entry(8 * H, 5, TrailKind::Shipped),
-            entry(9 * H, 5, TrailKind::Note),
+            entry(H, 4, TrailKind::Dispatched),
+            entry(3 * H, 4, TrailKind::Reported),
+            entry(3 * H, 6, TrailKind::Gated),
+            entry(7 * H, 6, TrailKind::Verdict),
+            entry(8 * H, 7, TrailKind::Shipped),
+            entry(9 * H, 7, TrailKind::Note),
         ];
         let m = compute(&[i], Timestamp(DAY_MS), 7);
         let got: Vec<(&str, i64)> = m.stream.iter().map(|s| (s.key.as_str(), s.ms)).collect();
@@ -705,7 +705,7 @@ mod tests {
         // ... then a day at 20% on a new model.
         for k in 0..10 {
             let mut line = Pipeline::bug_fix();
-            line.stages[2].model = Some("cheap-1".into());
+            line.stages[4].model = Some("cheap-1".into());
             let mut i = shipped(1000 + k, 60 * DAY_MS, 1, None);
             i.line = line;
             i.verdicts.push(QcVerdict {

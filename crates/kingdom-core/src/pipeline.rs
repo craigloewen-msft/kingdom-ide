@@ -139,9 +139,10 @@ impl StageKind {
                  and make sure the tests pass."
             }
             StageKind::Spec => {
-                "Write a proposal for this feature: what it adds, how it will be built, what \
-                 it touches and how it will be tested. Do not change any code yet; the user \
-                 reviews the proposal before anything is built."
+                "Before doing anything, propose what you will do: what it changes or checks, \
+                 how, what it touches and how it will be tested. Write the full proposal as \
+                 markdown at `.kingdom/draft.md` and put a short version in your report. Do \
+                 not change any code yet; the user reviews the proposal before any work starts."
             }
             StageKind::Review => {
                 "Review the change. Build it, run it, read it, and hand back your findings. If it \
@@ -411,6 +412,8 @@ impl Pipeline {
             &["bug"],
             vec![
                 Stage::of(StageKind::Triage),
+                Stage::of(StageKind::Spec),
+                Stage::of(StageKind::Qc).gated(GatePolicy::Always),
                 Stage::of(StageKind::Reproduce),
                 Stage::of(StageKind::Build),
                 Stage::of(StageKind::Verify).checking(vec![Check::named("tests")]),
@@ -430,6 +433,7 @@ impl Pipeline {
             vec![
                 Stage::of(StageKind::Triage),
                 Stage::of(StageKind::Spec),
+                Stage::of(StageKind::Qc).gated(GatePolicy::Always),
                 Stage::of(StageKind::Build),
                 Stage::of(StageKind::Verify).checking(vec![Check::named("tests")]),
                 Stage::of(StageKind::Qc),
@@ -453,7 +457,7 @@ impl Pipeline {
                 Stage::of(StageKind::Build),
                 Stage::of(StageKind::Verify).checking(vec![Check::named("tests")]),
                 Stage::of(StageKind::Review),
-                Stage::of(StageKind::Qc).gated(GatePolicy::Always),
+                Stage::of(StageKind::Qc),
                 Stage::of(StageKind::Ship),
             ],
         )
@@ -475,6 +479,8 @@ impl Pipeline {
             &["pr"],
             vec![
                 Stage::of(StageKind::Triage),
+                Stage::of(StageKind::Spec),
+                Stage::of(StageKind::Qc).gated(GatePolicy::Always),
                 Stage::of(StageKind::Review),
                 Stage::of(StageKind::Qc).gated(GatePolicy::Always),
             ],
@@ -509,6 +515,15 @@ impl Pipeline {
     pub fn build_stage_before(&self, from: usize) -> Option<usize> {
         let end = from.min(self.stages.len().saturating_sub(1));
         (0..=end).rev().find(|&i| self.stages[i].kind.builds())
+    }
+
+    /// The Spec stage a QC gate at `gate` reviews: the stage just before it,
+    /// if that stage is a Spec. Rework there goes back to the Spec.
+    pub fn spec_before_gate(&self, gate: usize) -> Option<usize> {
+        let prev = gate.checked_sub(1)?;
+        (self.stages.get(gate)?.kind == StageKind::Qc
+            && self.stages.get(prev)?.kind == StageKind::Spec)
+            .then_some(prev)
     }
 
     /// How long shipped work on this line is watched for escapes, in
@@ -972,6 +987,28 @@ mod tests {
         );
     }
 
+    /// Every built-in line proposes first: Triage, Spec, then a QC gate that
+    /// always stops, so the user approves the plan before any work. A line that
+    /// ships then needs QC again only when policy says so.
+    #[test]
+    fn every_built_in_line_is_specified_and_approved_before_work() {
+        for line in Pipeline::built_ins() {
+            let kinds: Vec<StageKind> = line.stages.iter().map(|s| s.kind).collect();
+            assert_eq!(
+                &kinds[..3],
+                &[StageKind::Triage, StageKind::Spec, StageKind::Qc],
+                "{}",
+                line.id
+            );
+            assert_eq!(line.stages[2].gate, GatePolicy::Always, "{}", line.id);
+            assert_eq!(line.spec_before_gate(2), Some(1));
+            if line.stages.iter().any(|s| s.kind == StageKind::Ship) {
+                let last_qc = line.stages.iter().rposition(|s| s.kind == StageKind::Qc);
+                assert_eq!(line.stages[last_qc.unwrap()].gate, GatePolicy::Policy);
+            }
+        }
+    }
+
     const SPEC_EXAMPLE: &str = r#"
 name = "Bug fix"
 accepts = ["bug"]
@@ -1074,8 +1111,8 @@ signals = ["issue_reopened"]
     #[test]
     fn build_stage_is_found_behind_verify() {
         let line = Pipeline::bug_fix();
-        assert_eq!(line.build_stage_before(3), Some(2));
-        assert_eq!(line.build_stage_before(1), None);
+        assert_eq!(line.build_stage_before(5), Some(4));
+        assert_eq!(line.build_stage_before(3), None);
     }
 
     #[test]

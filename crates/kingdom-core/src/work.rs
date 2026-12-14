@@ -554,6 +554,10 @@ pub struct WorkItem {
     /// delivered work against it.
     #[serde(default)]
     pub spec: Option<String>,
+    /// The Spec stage whose proposal the user approved. Once he has, the
+    /// line's autonomy level is no longer a reason to stop him again.
+    #[serde(default)]
+    pub spec_approved: Option<usize>,
     /// The latest checks, from Verify or Ship.
     #[serde(default)]
     pub checks: Vec<CheckResult>,
@@ -649,6 +653,7 @@ impl WorkItem {
             rework: None,
             report: None,
             spec: None,
+            spec_approved: None,
             checks: Vec::new(),
             doubts: Vec::new(),
             landed: None,
