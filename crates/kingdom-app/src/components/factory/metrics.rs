@@ -5,7 +5,7 @@
 
 use super::items::date_of;
 use crate::app::KingdomState;
-use kingdom_core::metrics::{ChartDay, ModelRow};
+use kingdom_core::metrics::{ChartDay, ModelRow, SpendArea, SpendDay};
 use kingdom_core::Metrics;
 use leptos::prelude::*;
 
@@ -176,6 +176,18 @@ fn Board(m: Metrics) -> impl IntoView {
                 </div>
             </div>
         </div>
+        <div class="grid g-main-side">
+            <div class="card">
+                <h2>"Spend, day by day"</h2>
+                <p class="sub small">"What the items that finished each day cost, in dollars where the model has a price."</p>
+                {spend_days(&m.cost.per_day)}
+            </div>
+            <div class="card">
+                <h2>"Where the money goes"</h2>
+                <p class="sub small">"Spend by project and by line, costliest first."</p>
+                <div class="stream">{spend_areas(&m.cost.by_area)}</div>
+            </div>
+        </div>
         <div class="grid g2">
             <div class="card">
                 <h2>"By line"</h2>
@@ -229,6 +241,74 @@ fn Board(m: Metrics) -> impl IntoView {
             </div>
         </div>
     }
+}
+
+fn spend_days(days: &[SpendDay]) -> impl IntoView {
+    let priced = days.iter().any(|d| d.usd.is_some());
+    let value = |d: &SpendDay| {
+        if priced {
+            d.usd.unwrap_or(0.0)
+        } else {
+            d.tokens as f64
+        }
+    };
+    let top = days
+        .iter()
+        .map(value)
+        .fold(0.0_f64, f64::max)
+        .max(f64::MIN_POSITIVE);
+    let label = move |d: &SpendDay| {
+        if priced {
+            usd(Some(d.usd.unwrap_or(0.0)))
+        } else {
+            format!("{} tokens", d.tokens)
+        }
+    };
+    view! {
+        <div class="spend-days">
+            {days
+                .iter()
+                .map(|d| {
+                    let title = format!("{}: {}", date_of(Some(d.day)), label(d));
+                    view! {
+                        <div class="spend-day" title=title>
+                            <i style=format!("height:{:.1}%", value(d) / top * 100.0)></i>
+                        </div>
+                    }
+                })
+                .collect_view()}
+        </div>
+    }
+}
+
+fn spend_areas(areas: &[SpendArea]) -> impl IntoView {
+    let priced = areas.iter().any(|a| a.usd.is_some());
+    let value = |a: &SpendArea| {
+        if priced {
+            a.usd.unwrap_or(0.0)
+        } else {
+            a.tokens as f64
+        }
+    };
+    let top = areas
+        .iter()
+        .map(value)
+        .fold(0.0_f64, f64::max)
+        .max(f64::MIN_POSITIVE);
+    areas
+        .iter()
+        .map(|a| {
+            let kind = if a.kind == "line" { "line" } else { "project" };
+            let amount = if priced { usd(a.usd) } else { format!("{} tokens", a.tokens) };
+            view! {
+                <div class="stream-row">
+                    <span class="small">{format!("{} \u{b7} {}", a.name, kind)}</span>
+                    <span class="tiny faint right">{format!("{amount} \u{b7} {} items", a.items)}</span>
+                    <div class="bar"><i style=format!("width:{:.1}%", value(a) / top * 100.0)></i></div>
+                </div>
+            }
+        })
+        .collect_view()
 }
 
 fn model_row(r: &ModelRow) -> impl IntoView {

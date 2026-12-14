@@ -75,6 +75,30 @@ pub struct Spend {
     /// over the outcomes that held.
     pub tokens_per_verified: Option<u64>,
     pub usd_per_verified: Option<f64>,
+    /// What finished items cost, one entry per day of the window.
+    #[serde(default)]
+    pub per_day: Vec<SpendDay>,
+    /// Where it went: each project and each line, costliest first.
+    #[serde(default)]
+    pub by_area: Vec<SpendArea>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpendDay {
+    /// The day's start.
+    pub day: Timestamp,
+    pub tokens: u64,
+    pub usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpendArea {
+    /// "project" or "line".
+    pub kind: String,
+    pub name: String,
+    pub items: usize,
+    pub tokens: u64,
+    pub usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -166,6 +190,8 @@ pub fn compute(items: &[WorkItem], now: Timestamp, days: i64) -> Metrics {
         usd,
         tokens_per_verified: (verified > 0).then(|| tokens / verified as u64),
         usd_per_verified: usd.filter(|_| verified > 0).map(|u| u / verified as f64),
+        per_day: spend_per_day(&finished, now, days),
+        by_area: spend_by_area(&finished),
     };
 
     Metrics {
@@ -245,6 +271,57 @@ fn quality(finished: &[&WorkItem], all: &[WorkItem], from: i64, now: Timestamp) 
 fn sum_usd(items: &[&WorkItem]) -> Option<f64> {
     let priced: Vec<f64> = items.iter().filter_map(|i| i.cost.usd).collect();
     (!priced.is_empty()).then(|| priced.iter().sum())
+}
+
+/// Each day's spend, by the day the items finished.
+fn spend_per_day(finished: &[&WorkItem], now: Timestamp, days: i64) -> Vec<SpendDay> {
+    let today = now.0.div_euclid(DAY_MS);
+    (today - days + 1..=today)
+        .map(|day| {
+            let on: Vec<&WorkItem> = finished
+                .iter()
+                .copied()
+                .filter(|i| i.finished().is_some_and(|t| t.0.div_euclid(DAY_MS) == day))
+                .collect();
+            SpendDay {
+                day: Timestamp(day * DAY_MS),
+                tokens: on.iter().map(|i| i.cost.tokens()).sum(),
+                usd: sum_usd(&on),
+            }
+        })
+        .collect()
+}
+
+/// Spend grouped by project and by line, costliest first.
+fn spend_by_area(finished: &[&WorkItem]) -> Vec<SpendArea> {
+    let mut groups: BTreeMap<(&str, String), Vec<&WorkItem>> = BTreeMap::new();
+    for i in finished {
+        groups
+            .entry(("project", i.project.as_str().to_string()))
+            .or_default()
+            .push(i);
+        groups
+            .entry(("line", i.line.name.clone()))
+            .or_default()
+            .push(i);
+    }
+    let mut rows: Vec<SpendArea> = groups
+        .into_iter()
+        .map(|((kind, name), mine)| SpendArea {
+            kind: kind.to_string(),
+            name,
+            items: mine.len(),
+            tokens: mine.iter().map(|i| i.cost.tokens()).sum(),
+            usd: sum_usd(&mine),
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.usd
+            .unwrap_or(0.0)
+            .total_cmp(&a.usd.unwrap_or(0.0))
+            .then(b.tokens.cmp(&a.tokens))
+    });
+    rows
 }
 
 /// What an item was doing between one trail entry and the next.
@@ -531,6 +608,33 @@ mod tests {
         }
         i.cost.tokens_in = 1000;
         i
+    }
+
+    #[test]
+    fn spend_is_split_by_day_and_by_area() {
+        let now = Timestamp(10 * DAY_MS);
+        let mut items = vec![
+            shipped(1, 8 * DAY_MS, 1, None),
+            shipped(2, 9 * DAY_MS, 1, None),
+            shipped(3, 9 * DAY_MS, 2, None),
+        ];
+        items[0].cost.usd = Some(1.0);
+        items[1].cost.usd = Some(2.0);
+        items[2].project = CityId::new("api");
+        items[2].cost.usd = Some(4.0);
+        let m = compute(&items, now, 3);
+        let days: Vec<Option<f64>> = m.cost.per_day.iter().map(|d| d.usd).collect();
+        assert_eq!(days, vec![Some(1.0), Some(6.0), None]);
+        assert_eq!(m.cost.per_day[1].tokens, 2000);
+        let first = &m.cost.by_area[0];
+        assert_eq!(
+            (first.kind.as_str(), first.usd, first.items),
+            ("line", Some(7.0), 3)
+        );
+        let api = m.cost.by_area.iter().find(|a| a.name == "api").unwrap();
+        assert_eq!((api.kind.as_str(), api.usd), ("project", Some(4.0)));
+        let web = m.cost.by_area.iter().find(|a| a.name == "web").unwrap();
+        assert_eq!(web.usd, Some(3.0));
     }
 
     #[test]

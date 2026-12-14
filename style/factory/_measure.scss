@@ -26,6 +26,9 @@
   .stream { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
   .stream-row { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; align-items: baseline; }
   .stream-row .bar { grid-column: 1 / -1; }
+  .spend-days { display: flex; align-items: flex-end; gap: 2px; height: 120px; }
+  .spend-day { flex: 1; height: 100%; display: flex; align-items: flex-end; }
+  .spend-day i { display: block; width: 100%; min-height: 1px; background: var(--accent, #4a8); border-radius: 2px 2px 0 0; }
   .pchart { width: 100%; height: 170px; margin-top: 8px; background: var(--panel-2); border-radius: 6px; }
   .pchart path { fill: none; vector-effect: non-scaling-stroke; }
   .pchart .limit { stroke: var(--red); stroke-dasharray: 4 3; opacity: .6; }
