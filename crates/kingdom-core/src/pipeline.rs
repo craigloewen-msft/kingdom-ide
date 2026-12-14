@@ -457,7 +457,15 @@ impl Pipeline {
         )
     }
 
-    /// Today's review flow: findings, then the user decides what to post.
+    /// The one line a pull request takes. Triage routes it here, the Review
+    /// station checks it out read-only and hands back findings, and QC always
+    /// stops for the user. From QC he decides what follows: post the comments
+    /// he picks, or fix the findings -- a build on the pull request's own
+    /// branch (`begin_fix`) that pushes one commit to it, never merges it.
+    ///
+    /// There is deliberately no separate "fix" line: a pull request is never
+    /// landed by the factory, so a Build ► Verify ► Ship line over it would
+    /// ship to the wrong place, and nothing could feed it.
     pub fn pr_review() -> Self {
         let mut line = Self::built_in(
             "pr-review",
@@ -473,35 +481,19 @@ impl Pipeline {
         line
     }
 
-    /// Today's fix flow: fix a review's findings and push to the PR.
-    pub fn fix_pr() -> Self {
-        Self::built_in(
-            "fix-pr",
-            "Fix PR findings",
-            &["pr-findings"],
-            vec![
-                Stage::of(StageKind::Build),
-                Stage::of(StageKind::Verify).checking(vec![Check::named("tests")]),
-                Stage::of(StageKind::Qc).gated(GatePolicy::Always),
-                Stage::of(StageKind::Ship),
-            ],
-        )
-    }
-
     pub fn built_ins() -> Vec<Pipeline> {
         vec![
             Self::bug_fix(),
             Self::change(),
             Self::feature(),
             Self::pr_review(),
-            Self::fix_pr(),
         ]
     }
 
     /// Whether the line works on a pull request rather than a plain request,
     /// and so can only be fed from the pull requests screen or intake.
     pub fn needs_pull_request(&self) -> bool {
-        self.accepts.iter().any(|a| a == "pr" || a == "pr-findings")
+        self.accepts.iter().any(|a| a == "pr")
     }
 
     /// Whether any of its agents change the work, as opposed to only reading
@@ -1150,6 +1142,23 @@ signals = ["issue_reopened"]
         assert!(feature.stages.len() > small.stages.len());
         assert!(feature.stages.iter().any(|s| s.kind == StageKind::Spec));
         assert!(feature.stages.iter().any(|s| s.kind == StageKind::Review));
+    }
+
+    #[test]
+    fn a_pull_request_has_one_line_and_it_never_ships() {
+        let lines: Vec<_> = Pipeline::built_ins()
+            .into_iter()
+            .filter(|l| l.needs_pull_request())
+            .collect();
+        assert_eq!(lines.len(), 1, "one route for a pull request");
+        let pr = &lines[0];
+        assert_eq!(pr.id, "pr-review");
+        assert!(!pr.builds(), "it only reads; the fix is begun from QC");
+        assert!(pr.stages.iter().all(|s| s.kind != StageKind::Ship));
+        assert!(pr
+            .stages
+            .iter()
+            .any(|s| s.kind == StageKind::Qc && s.gate == GatePolicy::Always));
     }
 
     #[test]

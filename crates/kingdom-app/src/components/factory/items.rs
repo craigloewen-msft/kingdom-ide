@@ -238,7 +238,7 @@ pub(crate) fn ItemCard(item: WorkItem) -> impl IntoView {
     let tag = match item.line.id.as_str() {
         "bug-fix" => "bug",
         "change" | "feature" => "feat",
-        "pr-review" | "fix-pr" => "review",
+        "pr-review" => "review",
         _ => "chore",
     };
 

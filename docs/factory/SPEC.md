@@ -92,8 +92,8 @@ Builder, Tester, Reviewer, Integrator, Watcher, Retro}`.
 ```
  Sources ─► Intake ─► Triage ─┬─► Line: Bug fix ───────► Reproduce ► Build ► Verify ► [QC] ► Ship ► Watch
                               ├─► Line: Feature ─► Spec ► [Spec gate] ► Build×N ► Integrate ► Verify ► [QC] ► Ship ► Watch
-                              ├─► Line: PR review ─► Check out ► Review ► [QC] ► Post
-                              ├─► Line: Fix PR findings ─► Build ► Verify ► [QC] ► Push
+                              ├─► Line: PR review ─► Check out ► Review ► [QC] ─┬─► Post comments
+                              │                                                 └─► Fix ► Build ► Push to the PR
                               ├─► Line: Dependency bump ─► Bump ► Verify ► [QC?] ► Ship
                               ├─► Line: Incident ─► Mitigate? ► Build ► Verify ► [QC] ► Ship ► Watch
                               ├─► Line: Migration/chore ─► Sample ► Sweep ► Verify ► [QC] ► Ship
@@ -433,7 +433,7 @@ that owns a worktree is persisted.
 | `Permissions::{ReadOnly, Browse, Propose, Review, Full}` | A stage's remit | **Keep** as is |
 | `propose_plan` + margin notes (`proposal/`, `review_notes.rs`) | The spec gate | **Keep** and re-skin |
 | `begin_review`, `submit_review`, `post_review`, `github.rs` | The PR review line | **Keep**, now fed by intake |
-| `begin_fix`, `push_fix` | The Fix PR findings line | **Keep** |
+| `begin_fix`, `push_fix` | The fix branch out of PR review's QC | **Keep** |
 | `spawn_agents` | Build ×N and Verify fan-out | **Keep** |
 | `browser_*`, `browser_test`, `kingdom-browser`, screencast | Reproduce, browser tour, QC media | **Keep** |
 | `Isolation`, `namespaces/` | Per-line isolation policy | **Keep** |

@@ -871,9 +871,7 @@ pub const FLOOR_STATIONS: [StageKind; 7] = [
 /// Where work on `line` comes from, as the floor's flow map says it: the
 /// intake sources that can start it.
 pub fn intake_of(line: &crate::pipeline::Pipeline) -> &'static str {
-    if line.accepts.iter().any(|a| a == "pr-findings") {
-        "A PR review's findings"
-    } else if line.needs_pull_request() {
+    if line.needs_pull_request() {
         "Pull requests"
     } else {
         "Issues and manual requests"
@@ -892,7 +890,6 @@ mod tests {
     #[test]
     fn each_built_in_line_names_where_its_work_comes_from() {
         assert_eq!(intake_of(&Pipeline::pr_review()), "Pull requests");
-        assert_eq!(intake_of(&Pipeline::fix_pr()), "A PR review's findings");
         assert_eq!(
             intake_of(&Pipeline::bug_fix()),
             "Issues and manual requests"
