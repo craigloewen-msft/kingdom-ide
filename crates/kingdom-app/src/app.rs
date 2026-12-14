@@ -61,6 +61,42 @@ const BRANCH_KEY: &str = "kingdom.branch";
 /// everyone's remembered choice for no gain the King can see.
 #[cfg(feature = "hydrate")]
 const ISOLATION_KEY: &str = "kingdom.network";
+/// Where the project the last work order was filed in is remembered, so the
+/// next one targets it without being picked again.
+#[cfg(feature = "hydrate")]
+const TARGET_KEY: &str = "kingdom.target";
+
+/// The remembered target project, if it is still a project of this folder.
+#[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+pub(crate) fn remembered_target(stored: Option<&str>, kingdom: &Kingdom) -> Option<CityId> {
+    let id = CityId::new(stored.filter(|s| !s.is_empty())?);
+    kingdom.city(&id).map(|c| c.id.clone())
+}
+
+/// Keeps the new-work target across visits: written whenever it changes,
+/// restored once the folder's projects are known and nothing is chosen yet.
+fn remember_target(state: KingdomState) {
+    #[cfg(feature = "hydrate")]
+    {
+        Effect::new(move |_| {
+            if let (Some(id), Some(storage)) = (state.selected.get(), local_storage()) {
+                let _ = storage.set_item(TARGET_KEY, &id.to_string());
+            }
+        });
+        Effect::new(move |_| {
+            let restored = state.kingdom.with(|k| {
+                let stored = local_storage().and_then(|s| s.get_item(TARGET_KEY).ok().flatten());
+                remembered_target(stored.as_deref(), k)
+            });
+            if restored.is_some() && state.selected.get_untracked().is_none() {
+                state.selected.set(restored);
+            }
+        });
+    }
+
+    #[cfg(not(feature = "hydrate"))]
+    let _ = state;
+}
 
 /// Shared UI state, provided via context so the three regions stay in sync
 /// without threading props through every layer.
@@ -536,6 +572,7 @@ pub fn App() -> impl IntoView {
     restore_workspace(state.workspace);
     restore_isolation(state.isolation);
     restore_preferences(state);
+    remember_target(state);
 
     // The factory-wide channel, opened once for the life of the app. It is
     // what lets a plan that has stopped to ask something say so while the user
@@ -910,5 +947,37 @@ impl Drop for KingdomWatch {
         if let (Some(handle), Some(window)) = (self.retry.take(), web_sys::window()) {
             window.clear_timeout_with_handle(handle);
         }
+    }
+}
+
+#[cfg(test)]
+mod remembered_target_tests {
+    use super::*;
+
+    fn with_project(name: &str) -> Kingdom {
+        let mut k = Kingdom::unopened();
+        k.cities.push(kingdom_core::City {
+            id: CityId::from(name),
+            name: name.to_string(),
+            path: name.to_string(),
+            kind: kingdom_core::CityKind::Unknown,
+            file_count: 0,
+            has_git: true,
+            dirty_files: 0,
+            structure: None,
+        });
+        k
+    }
+
+    #[test]
+    fn the_last_project_comes_back_while_it_still_exists() {
+        let k = with_project("agora");
+        assert_eq!(
+            remembered_target(Some("agora"), &k),
+            Some(CityId::from("agora"))
+        );
+        assert_eq!(remembered_target(Some("gone"), &k), None);
+        assert_eq!(remembered_target(Some(""), &k), None);
+        assert_eq!(remembered_target(None, &k), None);
     }
 }
