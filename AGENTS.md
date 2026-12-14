@@ -168,6 +168,12 @@ cargo leptos serve      # build + serve at http://127.0.0.1:3000
 cargo leptos watch      # same, with rebuild on change
 ```
 
+**Over HTTPS, as an installed app.** Set `FACTORY_TLS_CERT` and
+`FACTORY_TLS_KEY` (PEM; `mkcert factory.localhost` makes a trusted pair) and
+the same port speaks TLS: open `https://factory.localhost:3000`, then "Install
+app" in the browser. The manifest and icon are in `public/`; `tls.rs` is the
+seam.
+
 **Rehearse against a proving ground, not your dev folder:**
 
 ```bash

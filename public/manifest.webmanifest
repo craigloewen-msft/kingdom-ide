@@ -1,0 +1,13 @@
+{
+  "name": "Factory",
+  "short_name": "Factory",
+  "description": "One floor for every agent at work across your projects.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#16181d",
+  "theme_color": "#16181d",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

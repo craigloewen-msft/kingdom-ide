@@ -96,6 +96,20 @@ async fn main() {
     // reopened their work -- and only then discover it had nowhere to listen.
     // Holding the socket first means the worst a doomed start can do is
     // explain itself.
+    // HTTPS is opt-in, and its mistakes are caught here, before anything else
+    // starts, for the same reason the socket is bound first.
+    let tls = match kingdom_app::tls::configured().and_then(|paths| {
+        paths
+            .map(|p| kingdom_app::tls::server_config(&p))
+            .transpose()
+    }) {
+        Ok(tls) => tls,
+        Err(e) => {
+            eprintln!("\n  The factory could not start: {e}\n");
+            std::process::exit(1);
+        }
+    };
+
     let listener = match tokio::net::TcpListener::bind(&addr).await {
         Ok(listener) => listener,
         Err(e) => {
@@ -153,7 +167,14 @@ async fn main() {
         .fallback(leptos_axum::file_and_error_handler(shell))
         .with_state(leptos_options);
 
-    println!("\n  \u{2699}  Factory \u{2014} the floor is open at http://{addr}");
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    let host = kingdom_app::profile::env("HOST").unwrap_or_else(|| addr.to_string());
+    let host = if host.contains(':') {
+        host
+    } else {
+        format!("{host}:{}", addr.port())
+    };
+    println!("\n  \u{2699}  Factory \u{2014} the floor is open at {scheme}://{host}");
 
     let catalogue = kingdom_app::llm::catalogue::catalogue().await;
     println!(
@@ -186,8 +207,17 @@ async fn main() {
     // cargo-leptos waits before it reaches for SIGKILL. Dropping the serve
     // future instead stops accepting at once, which is what a development
     // server wants.
+    let serving = async move {
+        match tls {
+            Some(config) => {
+                let listener = kingdom_app::tls::TlsListener::new(listener, config);
+                axum::serve(listener, app.into_make_service()).await
+            }
+            None => axum::serve(listener, app.into_make_service()).await,
+        }
+    };
     tokio::select! {
-        served = axum::serve(listener, app.into_make_service()) => {
+        served = serving => {
             served.expect("server error");
         }
         _ = told_to_stand_down() => {

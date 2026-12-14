@@ -61,6 +61,8 @@ pub mod skills;
 #[cfg(feature = "ssr")]
 pub mod store;
 #[cfg(feature = "ssr")]
+pub mod tls;
+#[cfg(feature = "ssr")]
 pub mod tools;
 #[cfg(feature = "ssr")]
 pub mod turns;

@@ -44,6 +44,10 @@ reqwest = { version = "0.12", default-features = false, features = [
     "json",
     "rustls-tls",
 ], optional = true }
+# Serving the floor over HTTPS when a certificate is configured; see `tls.rs`.
+# `ring`, the provider reqwest already pulls in, so nothing new is compiled.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+rustls-pki-types = { version = "1", features = ["std"], optional = true }
 async-trait = { version = "0.1", optional = true }
 dotenvy = { version = "0.15", optional = true }
 thiserror = { version = "2", optional = true }
@@ -140,6 +144,8 @@ ssr = [
     "dep:leptos_axum",
     "dep:reqwest",
     "dep:async-trait",
+    "dep:tokio-rustls",
+    "dep:rustls-pki-types",
     "dep:dotenvy",
     "dep:thiserror",
     "dep:uuid",
