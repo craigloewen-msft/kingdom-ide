@@ -253,6 +253,7 @@ async fn an_orphaned_effect_is_picked_up_after_a_restart() {
             summary: "Built before the restart.".into(),
             evidence: vec![],
             repro: None,
+            fixes: vec![],
         });
     }
 

@@ -261,6 +261,10 @@ pub struct StageReport {
     /// From Reproduce: the command that shows the problem, and must fail now.
     #[serde(default)]
     pub repro: Option<String>,
+    /// From Review: the blocking and should-fix findings, one per entry. On a
+    /// line that builds, they are sent back to be fixed before QC.
+    #[serde(default)]
+    pub fixes: Vec<String>,
 }
 
 /// One check run at Verify (or again before shipping).
@@ -1014,6 +1018,7 @@ mod tests {
             summary: "Fixed the off-by-one".into(),
             evidence: vec!["test output".into()],
             repro: None,
+            fixes: vec![],
         });
         item.checks.push(CheckResult {
             name: "tests".into(),

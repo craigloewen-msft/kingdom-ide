@@ -29,7 +29,9 @@ impl Tool for ReportStage {
          of what you did or what is in the way, and `evidence`: the commands you ran and \
          what they showed, or files you wrote. At a Reproduce stage, also pass `repro`: \
          the one command that runs the test you wrote, which must fail now and pass once \
-         the problem is fixed. This must be the only tool call in the response."
+         the problem is fixed. At a Review stage, also pass `fixes`: each blocking or \
+         should-fix finding, one per entry with its `path:line` (leave out nits); they are \
+         sent back to be fixed and reviewed again before the user sees the work. This must be the only tool call in the response."
             .to_string()
     }
 
@@ -44,6 +46,11 @@ impl Tool for ReportStage {
                     "type": "array",
                     "items": { "type": "string" },
                     "description": "Commands run and their results, or files written."
+                },
+                "fixes": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Review only: each blocking or should-fix finding, with its path:line. Leave out nits."
                 },
                 "repro": {
                     "type": "string",
@@ -74,6 +81,7 @@ pub struct Report {
     pub summary: String,
     pub evidence: Vec<String>,
     pub repro: Option<String>,
+    pub fixes: Vec<String>,
 }
 
 fn read(input: &Value) -> Result<Report, Refusal> {
@@ -101,16 +109,18 @@ fn read(input: &Value) -> Result<Report, Refusal> {
     if summary.is_empty() {
         return Err(bad("`summary` must say what you did or what is in the way"));
     }
-    let evidence = match input.get("evidence") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(items)) => items
+    let strings = |field: &str| match input.get(field) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => Ok(items
             .iter()
             .filter_map(Value::as_str)
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .collect(),
-        Some(_) => return Err(bad("`evidence` must be a list of strings")),
+            .collect()),
+        Some(_) => Err(bad(&format!("`{field}` must be a list of strings"))),
     };
+    let evidence = strings("evidence")?;
+    let fixes = strings("fixes")?;
     let repro = match input.get("repro") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
@@ -122,12 +132,24 @@ fn read(input: &Value) -> Result<Report, Refusal> {
         summary,
         evidence,
         repro,
+        fixes,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_fixes_are_read_as_a_list() {
+        let r = read(&json!({"attempt": 1, "status": "done", "summary": "x",
+            "fixes": ["a.rs:1 bug", " "]}))
+        .unwrap();
+        assert_eq!(r.fixes, vec!["a.rs:1 bug".to_string()]);
+        assert!(
+            read(&json!({"attempt": 1, "status": "done", "summary": "x", "fixes": "no"})).is_err()
+        );
+    }
 
     #[test]
     fn a_report_needs_an_attempt_a_status_and_a_summary() {

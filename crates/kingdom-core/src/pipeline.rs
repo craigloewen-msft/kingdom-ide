@@ -148,7 +148,10 @@ impl StageKind {
                 "Review the change. Build it, run it, read it, and hand back your findings. If it \
                  has anything a browser can show, start it and walk through the workflow it \
                  changes with `browser_test`: the screenshots and the tester's report are put \
-                 in front of the user beside your findings, so he can check it works too."
+                 in front of the user beside your findings, so he can check it works too. \
+                 Pass every blocking or should-fix finding in `fixes` when you report: they \
+                 are sent back to be fixed, tested and reviewed again before the user sees \
+                 the work. Nits stay in your report only."
             }
             _ => "",
         }

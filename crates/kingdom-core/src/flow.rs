@@ -261,7 +261,38 @@ pub fn advance(
                             if item.stage_kind().is_some_and(|k| k.builds()) {
                                 next.rework = None;
                             }
-                            enter(&mut next, item.stage + 1, policy, at);
+                            let fixes: Vec<&str> = report
+                                .fixes
+                                .iter()
+                                .map(|f| f.trim())
+                                .filter(|f| !f.is_empty())
+                                .collect();
+                            let reviewing = item.stage_kind() == Some(StageKind::Review)
+                                && item.line.build_stage_before(item.stage).is_some();
+                            if reviewing && !fixes.is_empty() {
+                                if item.repairs < item.line.repair_loops {
+                                    let list: String =
+                                        fixes.iter().map(|f| format!("\n- {f}")).collect();
+                                    send_back(
+                                        &mut next,
+                                        format!(
+                                            "Review asked for these to be fixed before it is \
+                                             shown to the user:{list}"
+                                        ),
+                                        at,
+                                    );
+                                } else {
+                                    for f in fixes {
+                                        let doubt = format!("review finding left unfixed: {f}");
+                                        if !next.doubts.contains(&doubt) {
+                                            next.doubts.push(doubt);
+                                        }
+                                    }
+                                    enter(&mut next, item.stage + 1, policy, at);
+                                }
+                            } else {
+                                enter(&mut next, item.stage + 1, policy, at);
+                            }
                         }
                     }
                 }
@@ -1046,6 +1077,7 @@ mod tests {
             summary: "done".into(),
             evidence: vec![],
             repro: None,
+            fixes: vec![],
         })
     }
 
@@ -1425,6 +1457,7 @@ mod tests {
             summary: "x".into(),
             evidence: vec![],
             repro: None,
+            fixes: vec![],
         });
         assert!(advance(&i, stale, &Policy::default(), AT).is_err());
         let done = report(&i, ReportStatus::Done);
@@ -1657,6 +1690,74 @@ mod tests {
             AT
         )
         .is_err());
+    }
+
+    /// An item running at the Review stage of `line`.
+    fn at_review(line: Pipeline) -> WorkItem {
+        let mut i = item(line, 1);
+        let r = i
+            .line
+            .stages
+            .iter()
+            .position(|s| s.kind == StageKind::Review)
+            .unwrap();
+        let policy = Policy::for_item(&i);
+        enter(&mut i, r, &policy, AT);
+        go(&i, Event::Dispatched)
+    }
+
+    fn reviewed(i: &WorkItem, fixes: &[&str]) -> WorkItem {
+        go(
+            i,
+            Event::Reported(StageReport {
+                fixes: fixes.iter().map(|f| f.to_string()).collect(),
+                ..report_of(i)
+            }),
+        )
+    }
+
+    #[test]
+    fn review_findings_go_back_to_build_and_are_reviewed_again() {
+        let i = at_review(Pipeline::feature());
+        let i = reviewed(&i, &["src/a.rs:3 unwraps user input"]);
+        assert_eq!(i.stage_kind(), Some(StageKind::Build));
+        assert_eq!(i.state, ItemState::Queued);
+        assert_eq!(i.repairs, 1);
+        assert!(i.rework.as_deref().unwrap().contains("src/a.rs:3"));
+        // Fixed, checked again, then reviewed clean: now it reaches QC.
+        let i = go(&i, Event::Dispatched);
+        let i = go(&i, report(&i, ReportStatus::Done));
+        assert_eq!(i.stage_kind(), Some(StageKind::Verify));
+        let i = go(&i, Event::Dispatched);
+        let i = go(&i, Event::ChecksPassed { results: vec![] });
+        assert_eq!(i.stage_kind(), Some(StageKind::Review));
+        let i = go(&i, Event::Dispatched);
+        let i = reviewed(&i, &[]);
+        assert_eq!(i.stage_kind(), Some(StageKind::Qc));
+    }
+
+    #[test]
+    fn a_clean_review_goes_straight_to_qc() {
+        let i = reviewed(&at_review(Pipeline::feature()), &["  "]);
+        assert_eq!(i.stage_kind(), Some(StageKind::Qc));
+        assert_eq!(i.repairs, 0);
+    }
+
+    #[test]
+    fn spent_repairs_take_review_findings_to_qc_as_doubts() {
+        let mut i = at_review(Pipeline::feature());
+        i.repairs = i.line.repair_loops;
+        let i = reviewed(&i, &["src/a.rs:3 unwraps user input"]);
+        assert_eq!(i.stage_kind(), Some(StageKind::Qc));
+        assert!(!matches!(i.state, ItemState::Stopped { .. }));
+        assert!(i.doubts.iter().any(|d| d.contains("src/a.rs:3")));
+    }
+
+    #[test]
+    fn a_pull_request_review_hands_its_findings_to_the_user() {
+        let i = reviewed(&at_review(Pipeline::pr_review()), &["src/a.rs:3 bug"]);
+        assert_eq!(i.stage_kind(), Some(StageKind::Qc));
+        assert_eq!(i.repairs, 0);
     }
 
     fn at_verify(n: u64) -> WorkItem {
