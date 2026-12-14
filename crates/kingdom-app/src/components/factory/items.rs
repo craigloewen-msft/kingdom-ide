@@ -252,6 +252,7 @@ pub(crate) fn ItemCard(item: WorkItem) -> impl IntoView {
                 <span class=format!("tag {tag}")>{item.line.name.clone()}</span>
                 <span class="proj">{city}</span>
                 <span class=format!("pill {tint}")>{label}</span>
+                {item.cost.usd_label().map(|usd| view! { <span class="cost mono">{usd}</span> })}
             </div>
             <div class="meta">{whereabouts(&item)}</div>
         </a>

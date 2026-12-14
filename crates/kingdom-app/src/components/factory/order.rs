@@ -74,7 +74,10 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
                             <span>{city}</span>
                             <span class="faint">"\u{b7}"</span>
                             <span class="small muted">
-                                {format!("{} model calls", i.cost.requests)}
+                                {match i.cost.usd_label() {
+                                    Some(usd) => format!("{usd} \u{b7} {} model calls", i.cost.requests),
+                                    None => format!("{} model calls", i.cost.requests),
+                                }}
                             </span>
                         </p>
                     </div>

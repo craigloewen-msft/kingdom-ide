@@ -654,16 +654,14 @@ pub fn set_run(id: &WorkItemId, run: &PlanId) -> Result<(), String> {
 }
 
 /// Rolls a run's model usage up into its item's cost.
-pub fn note_usage(run: &PlanId, tokens_in: u64, tokens_out: u64) {
+pub fn note_usage(run: &PlanId, model: &str, tokens_in: u64, tokens_out: u64) {
     let Ok(mut k) = lock() else { return };
     let root = std::path::PathBuf::from(&k.root);
     let Some(id) = k.plan(run).and_then(|p| p.managed_by.clone()) else {
         return;
     };
     if let Some(item) = k.items.iter_mut().find(|i| i.id == id) {
-        item.cost.requests += 1;
-        item.cost.tokens_in += tokens_in;
-        item.cost.tokens_out += tokens_out;
+        item.cost.add(model, tokens_in, tokens_out);
         let saved = item.clone();
         let _ = store::save(&root, &saved);
     }

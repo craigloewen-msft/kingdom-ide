@@ -305,6 +305,72 @@ impl Cost {
     pub fn tokens(&self) -> u64 {
         self.tokens_in + self.tokens_out
     }
+
+    /// Adds one model call, pricing it when `model` has a known price.
+    pub fn add(&mut self, model: &str, tokens_in: u64, tokens_out: u64) {
+        self.requests += 1;
+        self.tokens_in += tokens_in;
+        self.tokens_out += tokens_out;
+        if let Some((per_in, per_out)) = price_per_million(model) {
+            let usd = (tokens_in as f64 * per_in + tokens_out as f64 * per_out) / 1_000_000.0;
+            self.usd = Some(self.usd.unwrap_or(0.0) + usd);
+        }
+    }
+
+    /// Dollars as the user reads them: `$0.48`, or `None` when unpriced.
+    pub fn usd_label(&self) -> Option<String> {
+        self.usd.map(|u| format!("${u:.2}"))
+    }
+}
+
+/// List price in dollars per million (input, output) tokens for a model,
+/// matched on its family. `None` for a model with no known price -- the
+/// offline mock among them -- so an unknown model shows no cost rather
+/// than a made-up one.
+pub fn price_per_million(model: &str) -> Option<(f64, f64)> {
+    let m = model.to_ascii_lowercase();
+    let table: &[(&str, (f64, f64))] = &[
+        ("opus", (15.0, 75.0)),
+        ("sonnet", (3.0, 15.0)),
+        ("haiku", (0.8, 4.0)),
+        ("gpt-4.1-mini", (0.4, 1.6)),
+        ("gpt-5-mini", (0.25, 2.0)),
+        ("mini", (0.4, 1.6)),
+        ("flash", (0.3, 2.5)),
+        ("gemini", (1.25, 10.0)),
+        ("gpt-4o", (2.5, 10.0)),
+        ("gpt-4.1", (2.0, 8.0)),
+        ("gpt-", (1.25, 10.0)),
+        ("o3", (2.0, 8.0)),
+        ("o4", (1.1, 4.4)),
+    ];
+    table
+        .iter()
+        .find(|(k, _)| m.contains(k))
+        .map(|(_, price)| *price)
+}
+
+#[cfg(test)]
+mod cost_tests {
+    use super::*;
+
+    #[test]
+    fn a_priced_model_adds_dollars_and_an_unpriced_one_does_not() {
+        let mut c = Cost::default();
+        c.add("mock", 1_000_000, 0);
+        assert_eq!(c.usd, None);
+        assert_eq!(c.requests, 1);
+        c.add("claude-sonnet-5.5", 1_000_000, 100_000);
+        assert_eq!(c.usd_label().as_deref(), Some("$4.50"));
+        assert_eq!(c.tokens(), 2_100_000);
+    }
+
+    #[test]
+    fn the_family_decides_the_price() {
+        assert_eq!(price_per_million("claude-opus-5"), Some((15.0, 75.0)));
+        assert_eq!(price_per_million("gpt-5-mini"), Some((0.25, 2.0)));
+        assert_eq!(price_per_million("mock"), None);
+    }
 }
 
 /// Side effects the engine has promised to carry out for an item.
