@@ -329,8 +329,19 @@ impl Cost {
 /// than a made-up one.
 pub fn price_per_million(model: &str) -> Option<(f64, f64)> {
     let m = model.to_ascii_lowercase();
+    // Opus dropped from $15/$75 to $5/$25 at 4.5; only the older ones keep
+    // the legacy price, so a newer Opus is not billed at three times its cost.
+    if m.contains("opus") {
+        let legacy = [
+            "opus-3", "3-opus", "opus-4.0", "opus-4-0", "opus-4.1", "opus-4-1",
+        ]
+        .iter()
+        .any(|k| m.contains(k))
+            || m.ends_with("opus-4")
+            || m.contains("opus-4-2025");
+        return Some(if legacy { (15.0, 75.0) } else { (5.0, 25.0) });
+    }
     let table: &[(&str, (f64, f64))] = &[
-        ("opus", (15.0, 75.0)),
         ("sonnet", (3.0, 15.0)),
         ("haiku", (0.8, 4.0)),
         ("gpt-4.1-mini", (0.4, 1.6)),
@@ -354,6 +365,20 @@ pub fn price_per_million(model: &str) -> Option<(f64, f64)> {
 mod cost_tests {
     use super::*;
 
+    /// WO-51: 86 requests re-sending ~63k tokens of context each were priced
+    /// at the legacy Opus rate ($15/M, no cache discount) and showed $81.97.
+    /// Current Opus models list at $5/M input, and a repeated prompt prefix
+    /// is billed as cached input at a fraction of that.
+    #[test]
+    fn wo_51_current_opus_is_not_priced_at_the_legacy_rate() {
+        let mut c = Cost::default();
+        for _ in 0..86 {
+            c.add("copilot/claude-opus-5.5", 63_539, 0);
+        }
+        let usd = c.usd.unwrap();
+        assert!(usd < 30.0, "5.46M input tokens priced at ${usd:.2}");
+    }
+
     #[test]
     fn a_priced_model_adds_dollars_and_an_unpriced_one_does_not() {
         let mut c = Cost::default();
@@ -367,7 +392,8 @@ mod cost_tests {
 
     #[test]
     fn the_family_decides_the_price() {
-        assert_eq!(price_per_million("claude-opus-5"), Some((15.0, 75.0)));
+        assert_eq!(price_per_million("claude-opus-5"), Some((5.0, 25.0)));
+        assert_eq!(price_per_million("claude-opus-4-1"), Some((15.0, 75.0)));
         assert_eq!(price_per_million("gpt-5-mini"), Some((0.25, 2.0)));
         assert_eq!(price_per_million("mock"), None);
     }

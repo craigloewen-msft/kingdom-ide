@@ -654,7 +654,7 @@ fn messages(brief: &Brief, can_see: bool) -> Vec<Value> {
                         "content": if tool_call.in_flight() {
                             "(still running)".to_string()
                         } else {
-                            let mut content = replayed(tool_call.report(), shed.result_cap);
+                            let mut content = replayed(tool_call.report(), shed.cap_for(reply));
                             if dropped {
                                 content.push_str(WITHOUT_ITS_PICTURE);
                             }
@@ -739,6 +739,46 @@ struct Shedding {
     opaque_from_reply: usize,
     /// The most of any one tool result that is replayed.
     result_cap: usize,
+    /// Replies before this one answered an earlier request -- a finished
+    /// stage -- and replay at most [`SETTLED_REPLAYED`] of each result.
+    settled_before_reply: usize,
+}
+
+impl Shedding {
+    /// The cap on one result of reply number `reply`.
+    fn cap_for(&self, reply: usize) -> usize {
+        if reply < self.settled_before_reply {
+            self.result_cap.min(SETTLED_REPLAYED)
+        } else {
+            self.result_cap
+        }
+    }
+}
+
+/// How much of one result is replayed once the request it served is settled.
+///
+/// A factory run puts every stage of a work order -- spec, build, verify,
+/// review, rework -- into one conversation, so each stage re-sent every earlier
+/// stage's file reads and build logs on every one of its own rounds. WO-51 made
+/// 86 requests averaging 63k tokens for a small change, most of it output the
+/// model had already acted on in a stage that was over. What it concluded is in
+/// its narration and its report; the raw output is still on disk, and the
+/// marker `replayed` adds tells it to look again if it needs to.
+const SETTLED_REPLAYED: usize = 1024;
+
+/// The reply number at which the latest request from the user begins: every
+/// reply before it served a request that has since been answered.
+fn settled_before(blocks: &[Block<'_>]) -> usize {
+    let mut replies = 0;
+    let mut settled = 0;
+    for block in blocks {
+        match block {
+            Block::Said(u) if u.speaker == Speaker::User => settled = replies,
+            Block::Said(_) => {}
+            Block::Acted(_) => replies += 1,
+        }
+    }
+    settled
 }
 
 /// How many replies back a picture is still worth sending.
@@ -810,6 +850,7 @@ fn shedding(blocks: &[Block<'_>], can_see: bool, budget: Budget) -> Shedding {
         images_from_reply: replies.saturating_sub(RECENT_REPLIES),
         opaque_from_reply: replies.saturating_sub(LIVE_REPLIES),
         result_cap: MOST_REPLAYED,
+        settled_before_reply: settled_before(blocks),
     };
 
     let fits = |shed: &Shedding| weight(&tally, shed) <= budget.bytes;
@@ -998,15 +1039,16 @@ fn weight(tally: &[Tally], shed: &Shedding) -> usize {
                     .results
                     .iter()
                     .map(|(raw, escaped)| {
+                        let cap = shed.cap_for(reply);
                         // Under the cap the whole result goes, at its escaped
                         // size. Over it, `replayed` keeps `cap` bytes of the
                         // text, which escape at about the same rate as the whole
                         // -- exactness here would mean re-scanning the kept
                         // slice for every candidate cap.
-                        if *raw <= shed.result_cap {
+                        if *raw <= cap {
                             *escaped
                         } else {
-                            escaped.saturating_mul(shed.result_cap) / (*raw).max(1)
+                            escaped.saturating_mul(cap) / (*raw).max(1)
                         }
                     })
                     .sum::<usize>()
@@ -2274,6 +2316,36 @@ mod tests {
         assert_eq!(replayed("a short result", MOST_REPLAYED), "a short result");
     }
 
+    /// WO-51: a finished stage's results stop riding every later request.
+    #[test]
+    fn a_settled_stages_results_are_replayed_short() {
+        let log = "line\n".repeat(2000);
+        let call = |id: &str| {
+            let mut c = kingdom_core::ToolCall::started(id, "bash", json!({ "cmd": "cargo test" }));
+            c = c.in_reply(id, None, None);
+            c.outcome = Some(kingdom_core::ToolOutcome::done(log.clone()));
+            Turn::Tool(c)
+        };
+        let ask = |s: &str| Turn::Message(kingdom_core::Message::new(Speaker::User, s));
+        let turns = vec![ask("build"), call("old"), ask("verify"), call("new")];
+        let out = messages(&brief_with(turns), false);
+        let result = |id: &str| {
+            out.iter().find(|m| m["tool_call_id"] == id).unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .len()
+        };
+        assert!(
+            result("old") < SETTLED_REPLAYED + 400,
+            "old: {}",
+            result("old")
+        );
+        assert!(
+            result("new") > SETTLED_REPLAYED * 4,
+            "the current stage keeps its results"
+        );
+    }
+
     /// Multi-byte text must not be cut mid-character.
     ///
     /// Slicing a `str` off a byte boundary panics, and a panic here would take
@@ -2595,6 +2667,7 @@ mod tests {
                 images_from_reply: 0,
                 opaque_from_reply: 0,
                 result_cap: MOST_REPLAYED,
+                settled_before_reply: 0,
             },
         );
 
