@@ -1048,6 +1048,11 @@ mod real_docker {
     use kingdom_core::PlanId;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    /// These tests share the process-wide service registry, and one of them
+    /// clears it to stand for a restart. Run in parallel, that wipes another's
+    /// containers from under it, so each holds this for its whole run.
+    pub(super) static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// The whole lifecycle: start, adopt, share, release, and keep the data.
     ///
     /// One test rather than five because each step needs the previous one's
@@ -1056,6 +1061,7 @@ mod real_docker {
     #[tokio::test]
     #[ignore = "needs a running Docker daemon"]
     async fn services_against_real_docker() {
+        let _serial = ONE_AT_A_TIME.lock().await;
         let root = std::env::temp_dir().join("kingdom-services-real-test");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".kingdom")).expect("make the city");
@@ -1226,6 +1232,7 @@ mod real_docker {
     #[tokio::test]
     #[ignore = "needs a running Docker daemon"]
     async fn a_restart_brings_the_well_back_to_the_agents_that_had_it() {
+        let _serial = ONE_AT_A_TIME.lock().await;
         let root = std::env::temp_dir().join("kingdom-services-restart-test");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".kingdom")).expect("make the city");
@@ -1332,6 +1339,7 @@ mod real_docker {
     #[tokio::test]
     #[ignore = "needs a running Docker daemon"]
     async fn concurrent_reconciles_raise_one_container() {
+        let _serial = ONE_AT_A_TIME.lock().await;
         let root = std::env::temp_dir().join("kingdom-services-race-test");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".kingdom")).expect("make the city");
@@ -1404,6 +1412,7 @@ mod five_agents {
     #[tokio::test]
     #[ignore = "needs a running Docker daemon and the seeded `shopfront` realm"]
     async fn five_agents_share_one_database() {
+        let _serial = super::real_docker::ONE_AT_A_TIME.lock().await;
         let Ok(city) = std::env::var("SHOPFRONT_CITY") else {
             eprintln!("set SHOPFRONT_CITY to the seeded shopfront city directory");
             return;
@@ -1484,6 +1493,7 @@ mod host_scope {
     #[tokio::test]
     #[ignore = "needs a running Docker daemon"]
     async fn a_host_well_serves_two_projects() {
+        let _serial = super::real_docker::ONE_AT_A_TIME.lock().await;
         let home = tempfile::tempdir().expect("a temporary profile");
         let _profile = crate::profile::testing::Profile::at(home.path());
 
