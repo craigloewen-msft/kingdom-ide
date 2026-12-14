@@ -94,13 +94,15 @@ impl StageKind {
 
     pub fn executor(&self) -> Executor {
         match self {
-            StageKind::Reproduce | StageKind::Build | StageKind::Integrate | StageKind::Review => {
-                Executor::Agent
-            }
+            StageKind::Reproduce
+            | StageKind::Spec
+            | StageKind::Build
+            | StageKind::Integrate
+            | StageKind::Review => Executor::Agent,
             StageKind::Verify => Executor::Checks,
             StageKind::Qc => Executor::Gate,
             StageKind::Ship => Executor::Ship,
-            StageKind::Triage | StageKind::Spec | StageKind::Watch => Executor::Pass,
+            StageKind::Triage | StageKind::Watch => Executor::Pass,
         }
     }
 
@@ -135,6 +137,11 @@ impl StageKind {
             StageKind::Integrate => {
                 "Bring the work together on the latest base branch, resolve any conflicts, \
                  and make sure the tests pass."
+            }
+            StageKind::Spec => {
+                "Write a proposal for this feature: what it adds, how it will be built, what \
+                 it touches and how it will be tested. Do not change any code yet; the user \
+                 reviews the proposal before anything is built."
             }
             StageKind::Review => {
                 "Review the change. Build it, run it, read it, and hand back your findings. If it \
@@ -429,8 +436,9 @@ impl Pipeline {
         )
     }
 
-    /// A feature change: larger than a small change, so it is specified
-    /// first, reviewed by an agent, and always held for the user at QC.
+    /// A feature change: larger than a small change, so it is proposed
+    /// first and the user reviews the proposal before anything is built;
+    /// then built, reviewed by an agent, and held for the user at QC.
     pub fn feature() -> Self {
         Self::built_in(
             "feature",
@@ -439,6 +447,7 @@ impl Pipeline {
             vec![
                 Stage::of(StageKind::Triage),
                 Stage::of(StageKind::Spec),
+                Stage::of(StageKind::Qc).gated(GatePolicy::Always),
                 Stage::of(StageKind::Build),
                 Stage::of(StageKind::Verify).checking(vec![Check::named("tests")]),
                 Stage::of(StageKind::Review),
@@ -951,6 +960,23 @@ pub fn layered(layers: Vec<Vec<Pipeline>>) -> Vec<Pipeline> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A feature request is not a small fix: its line must stop at a Spec
+    /// stage so the user reviews the proposal before anything is built.
+    #[test]
+    fn a_feature_request_line_has_a_proposal_stage_before_building() {
+        let line = Pipeline::built_ins()
+            .into_iter()
+            .find(|l| l.accepts.iter().any(|a| a == "feature") && l.builds())
+            .expect("a line accepts features");
+        let spec = line.stages.iter().position(|s| s.kind == StageKind::Spec);
+        let build = line.stages.iter().position(|s| s.kind == StageKind::Build);
+        assert!(
+            spec.is_some() && spec < build,
+            "line {:?} has no proposal (Spec) stage before Build",
+            line.id
+        );
+    }
 
     const SPEC_EXAMPLE: &str = r#"
 name = "Bug fix"
