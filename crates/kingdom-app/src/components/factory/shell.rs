@@ -18,14 +18,39 @@ struct NavLink {
     label: &'static str,
 }
 
-/// The floor is the one place work is operated from; its four stations link
-/// to the detail screens (intake, pull requests, quality control, stopped work,
-/// the queue).
-const OPERATE: &[NavLink] = &[NavLink {
-    path: "/floor",
-    icon: "\u{25a6}",
-    label: "Floor",
-}];
+/// Where work is operated from: the floor and the screens behind its stations.
+const OPERATE: &[NavLink] = &[
+    NavLink {
+        path: "/floor",
+        icon: "\u{25a6}",
+        label: "Floor",
+    },
+    NavLink {
+        path: "/queue",
+        icon: "\u{2630}",
+        label: "Queue",
+    },
+    NavLink {
+        path: "/intake",
+        icon: "\u{21e3}",
+        label: "Intake",
+    },
+    NavLink {
+        path: "/qc",
+        icon: "\u{2713}",
+        label: "Quality control",
+    },
+    NavLink {
+        path: "/andon",
+        icon: "\u{2691}",
+        label: "Stopped work",
+    },
+    NavLink {
+        path: "/pulls",
+        icon: "\u{2442}",
+        label: "Pull requests",
+    },
+];
 
 const CONFIGURE: &[NavLink] = &[
     NavLink {
@@ -392,9 +417,12 @@ mod tests {
     }
 
     #[test]
-    fn the_floor_is_the_only_place_work_is_operated_from() {
+    fn operate_lists_the_floor_and_its_detail_screens() {
         let paths: Vec<_> = OPERATE.iter().map(|l| l.path).collect();
-        assert_eq!(paths, ["/floor"]);
+        assert_eq!(
+            paths,
+            ["/floor", "/queue", "/intake", "/qc", "/andon", "/pulls"]
+        );
     }
 
     #[test]
