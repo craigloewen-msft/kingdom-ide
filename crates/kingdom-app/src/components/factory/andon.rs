@@ -57,6 +57,15 @@ pub(crate) fn resolved_since(items: &[WorkItem], now: Timestamp) -> Vec<(WorkIte
     out
 }
 
+/// The ids of every stopped item in `items`: what "Resume all" restarts.
+pub(crate) fn resumable(items: &[WorkItem]) -> Vec<String> {
+    items
+        .iter()
+        .filter(|i| matches!(i.state, ItemState::Stopped { .. }))
+        .map(|i| i.id.to_string())
+        .collect()
+}
+
 #[component]
 pub fn AndonPage() -> impl IntoView {
     let state = expect_context::<KingdomState>();
@@ -73,6 +82,24 @@ pub fn AndonPage() -> impl IntoView {
         list.sort_by_key(|i| stopped_at(i).map(|t| t.0));
         list
     });
+
+    let resume = Action::new(move |ids: &Vec<String>| {
+        let ids = ids.clone();
+        async move {
+            match crate::factory_api::resume_all(ids).await {
+                Ok(items) => {
+                    state.error.set(None);
+                    for item in items {
+                        absorb(state, item);
+                    }
+                }
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+        }
+    });
+    let resume_all = move |_| {
+        resume.dispatch(stopped.with(|s| resumable(s)));
+    };
 
     let cords = move || {
         let Some(now) = now.get() else {
@@ -134,6 +161,16 @@ pub fn AndonPage() -> impl IntoView {
                          A stop never retries on its own."
                     </p>
                 </div>
+                <Show when=move || stopped.with(|s| !s.is_empty())>
+                    <button
+                        class="btn primary"
+                        title="Start every stopped work order again at the stage it stopped in."
+                        disabled=move || resume.pending().get()
+                        on:click=resume_all
+                    >
+                        {move || format!("Resume all stopped ({})", stopped.with(Vec::len))}
+                    </button>
+                </Show>
             </div>
             <div class="grid g-main-side">
                 <div class="andon-list">
@@ -298,6 +335,26 @@ mod tests {
             note: String::new(),
             stop: Some(kind),
         }
+    }
+
+    #[test]
+    fn resume_all_takes_only_the_stopped() {
+        let make = |id: &str| {
+            WorkItem::new(
+                WorkItemId::new(id),
+                CityId::new("c"),
+                "x",
+                Pipeline::bug_fix(),
+                None,
+            )
+        };
+        let mut stopped = make("WO-1");
+        stopped.state = ItemState::Stopped {
+            why: "boom".into(),
+            kind: StopKind::Question,
+        };
+        let running = make("WO-2");
+        assert_eq!(resumable(&[stopped, running]), vec!["WO-1".to_string()]);
     }
 
     #[test]

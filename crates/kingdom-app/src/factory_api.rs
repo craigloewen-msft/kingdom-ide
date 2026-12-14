@@ -123,6 +123,24 @@ pub async fn resume_item(id: String) -> Result<WorkItem, ServerFnError> {
     .map_err(fail)
 }
 
+/// Starts every named stopped item again, each at the stage it stopped in.
+/// Returns the items that moved; one that would not resume is skipped, not fatal.
+#[server(ResumeAll, "/api")]
+pub async fn resume_all(ids: Vec<String>) -> Result<Vec<WorkItem>, ServerFnError> {
+    let moved: Vec<WorkItem> = ids
+        .into_iter()
+        .filter_map(|id| {
+            crate::factory::engine::apply(
+                &kingdom_core::WorkItemId::new(id),
+                kingdom_core::flow::Event::Resume,
+            )
+            .ok()
+        })
+        .collect();
+    crate::factory::engine::nudge();
+    Ok(moved)
+}
+
 /// Answers a stop with one of the remedies it offers (`stop::remedies`). The
 /// kinds that ask for words -- an answer, a note, a reason -- refuse to go on
 /// without them.
