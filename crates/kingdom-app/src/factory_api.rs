@@ -290,3 +290,276 @@ pub async fn accept_batch(ids: Vec<String>) -> Result<usize, ServerFnError> {
     }
     Ok(accepted)
 }
+
+// ------------------------------------------------------ measure & improve --
+
+/// A line as the lines screen shows it: the line, its record at its level,
+/// and what it still needs to earn the next.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LineCard {
+    pub line: Pipeline,
+    pub record: kingdom_core::TrackRecord,
+    pub bar_items: usize,
+    pub bar_accepted: f64,
+    pub bar_clean_days: i64,
+    /// The level it has earned, when it has.
+    pub due: Option<kingdom_core::Autonomy>,
+    /// What is still missing for the next level.
+    pub missing: Vec<String>,
+    pub meaning: String,
+    pub next_meaning: Option<String>,
+    /// The file the project would run it from, as text.
+    pub raw: String,
+    /// Whether the project already has its own file for it.
+    pub own_file: bool,
+    pub in_flight: usize,
+}
+
+/// One guidance file on the way into an agent's prompt.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecipeFile {
+    pub path: String,
+    pub bytes: usize,
+    /// `read`, `duplicate` or `over the limit`.
+    pub used: String,
+    pub body: String,
+}
+
+/// Everything an agent working in a project is given, in order.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+pub struct Recipe {
+    pub base_bytes: usize,
+    pub guidance_limit: usize,
+    pub guidance: Vec<RecipeFile>,
+    pub skills: Vec<(String, String)>,
+    pub charter_path: String,
+    pub charter: Option<String>,
+    /// What risk treats as sensitive here: the defaults and the charter's.
+    pub sensitive: Vec<String>,
+    /// Each agent stage's brief, by stage name.
+    pub stages: Vec<(String, String)>,
+    /// The remit each permission level is given, by level.
+    pub remits: Vec<(String, String)>,
+}
+
+/// How the factory is doing over the last `days`, for one project or all.
+#[server(FactoryMetrics, "/api")]
+pub async fn factory_metrics(
+    project: Option<String>,
+    days: i64,
+) -> Result<kingdom_core::Metrics, ServerFnError> {
+    let items: Vec<WorkItem> = crate::api::lock()?
+        .items
+        .iter()
+        .filter(|i| project.as_deref().is_none_or(|p| i.project.as_str() == p))
+        .cloned()
+        .collect();
+    let now = kingdom_core::Timestamp::now().ok_or_else(|| fail("The clock is unreadable."))?;
+    Ok(kingdom_core::metrics::compute(
+        &items,
+        now,
+        days.clamp(1, 365),
+    ))
+}
+
+/// A project's lines with their track records.
+#[server(LineCards, "/api")]
+pub async fn line_cards(project: String) -> Result<(Vec<LineCard>, Vec<String>), ServerFnError> {
+    use kingdom_core::autonomy::{meaning, promotion, track_record};
+    use kingdom_core::{Autonomy, Bar, Promotion};
+    let project = kingdom_core::CityId::new(project);
+    let root = project_root(&project)?;
+    let items = crate::api::lock()?.items.clone();
+    let now = kingdom_core::Timestamp::now().ok_or_else(|| fail("The clock is unreadable."))?;
+    let bar = Bar::default();
+    let (lines, errors) = crate::factory::lines::for_project(&root);
+    let cards = lines
+        .into_iter()
+        .map(|line| {
+            let record = track_record(&items, &project, &line.id, line.autonomy, now, &bar);
+            let (due, missing) = match promotion(&record, &bar) {
+                Promotion::Due { to } => (Some(to), Vec::new()),
+                Promotion::NotYet { missing } => (None, missing),
+                Promotion::AtTop => (None, Vec::new()),
+            };
+            let next = line.autonomy.0 + 1;
+            LineCard {
+                raw: crate::factory::lines::raw(&root, &line.id).unwrap_or_default(),
+                own_file: crate::factory::lines::project_file(&root, &line.id).exists(),
+                in_flight: items
+                    .iter()
+                    .filter(|i| {
+                        i.project == project && i.line.id == line.id && !i.state.is_settled()
+                    })
+                    .count(),
+                meaning: meaning(line.autonomy).to_string(),
+                next_meaning: (next <= Autonomy::MAX).then(|| meaning(Autonomy(next)).to_string()),
+                bar_items: bar.items,
+                bar_accepted: bar.accepted,
+                bar_clean_days: bar.clean_days,
+                record,
+                due,
+                missing,
+                line,
+            }
+        })
+        .collect();
+    Ok((cards, errors.iter().map(|e| e.to_string()).collect()))
+}
+
+/// Refuses a change that raises a line's autonomy: that is earned, through
+/// an approved promotion, never typed.
+#[cfg(feature = "ssr")]
+fn no_raise(
+    root: &std::path::Path,
+    line: &str,
+    to: kingdom_core::Autonomy,
+) -> Result<(), ServerFnError> {
+    let now = crate::factory::lines::find(root, line)
+        .map_err(fail)?
+        .autonomy;
+    if to > now {
+        return Err(fail(format!(
+            "Autonomy is raised by approving a promotion on the standards screen, once the \
+             line has earned it. It is at {now} here."
+        )));
+    }
+    Ok(())
+}
+
+/// Sets fields of a line for one project, by key. See `lines::set_fields`.
+#[server(SetLineFields, "/api")]
+pub async fn set_line_fields(
+    project: String,
+    line: String,
+    edits: Vec<(String, String)>,
+) -> Result<Pipeline, ServerFnError> {
+    let root = project_root(&kingdom_core::CityId::new(project))?;
+    if let Some((_, v)) = edits.iter().find(|(k, _)| k == "autonomy") {
+        let to = v
+            .trim()
+            .parse()
+            .map_err(|_| fail("Autonomy is a level from 0 to 4."))?;
+        no_raise(&root, &line, kingdom_core::Autonomy(to))?;
+    }
+    let edits: Vec<(&str, &str)> = edits
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    crate::factory::lines::set_fields(&root, &line, &edits).map_err(fail)
+}
+
+/// Replaces a project's line file with `text`, if it reads as a line.
+#[server(SaveLineRaw, "/api")]
+pub async fn save_line_raw(
+    project: String,
+    line: String,
+    text: String,
+) -> Result<Pipeline, ServerFnError> {
+    let root = project_root(&kingdom_core::CityId::new(project))?;
+    let parsed = Pipeline::from_toml(
+        &line,
+        &format!("{line}.toml"),
+        &text,
+        kingdom_core::LineOrigin::default(),
+    )
+    .map_err(|e| fail(e.to_string()))?;
+    no_raise(&root, &line, parsed.autonomy)?;
+    crate::factory::lines::write_raw(&root, &line, &text).map_err(fail)
+}
+
+/// Every kaizen proposal in the factory, oldest first.
+#[server(ListKaizen, "/api")]
+pub async fn list_kaizen() -> Result<Vec<kingdom_core::KaizenProposal>, ServerFnError> {
+    Ok(crate::factory::kaizen::all())
+}
+
+/// Carries out an open proposal.
+#[server(ApplyKaizen, "/api")]
+pub async fn apply_kaizen(id: String) -> Result<kingdom_core::KaizenProposal, ServerFnError> {
+    crate::factory::kaizen::apply(&id).map_err(fail)
+}
+
+/// Turns an open proposal down, with the reason.
+#[server(DismissKaizen, "/api")]
+pub async fn dismiss_kaizen(
+    id: String,
+    reason: String,
+) -> Result<kingdom_core::KaizenProposal, ServerFnError> {
+    crate::factory::kaizen::dismiss(&id, &reason).map_err(fail)
+}
+
+/// Runs the retro now over one project, or all. Returns how many it raised.
+#[server(RunRetro, "/api")]
+pub async fn run_retro(project: Option<String>) -> Result<usize, ServerFnError> {
+    let projects: Vec<kingdom_core::CityId> = crate::api::lock()?
+        .cities
+        .iter()
+        .filter(|c| project.as_deref().is_none_or(|p| c.id.as_str() == p))
+        .map(|c| c.id.clone())
+        .collect();
+    let mut raised = 0;
+    for p in projects {
+        raised += crate::factory::kaizen::retro(&p).map_err(fail)?.len();
+    }
+    Ok(raised)
+}
+
+/// The user saying shipped work was wrong after all.
+#[server(ReportEscape, "/api")]
+pub async fn report_escape(id: String, signal: String) -> Result<WorkItem, ServerFnError> {
+    crate::factory::watch::escape(&kingdom_core::WorkItemId::new(id), &signal).map_err(fail)
+}
+
+/// What an agent working in `project` reads, in the order it reads it.
+#[server(AgentRecipe, "/api")]
+pub async fn agent_recipe(project: String) -> Result<Recipe, ServerFnError> {
+    use crate::llm::system_prompt::{self as sp, GuidanceUse};
+    use kingdom_core::charter::{sensitive, CHARTER_FILE};
+    use kingdom_core::{Executor, Permissions};
+    let root = project_root(&kingdom_core::CityId::new(project))?;
+    let factory_root = std::path::PathBuf::from(&crate::api::lock()?.root);
+    let charter = std::fs::read_to_string(root.join(CHARTER_FILE)).ok();
+    let (lines, _) = crate::factory::lines::for_project(&root);
+    let mut stages: Vec<(String, String)> = Vec::new();
+    for stage in lines.iter().flat_map(|l| &l.stages) {
+        let label = stage.kind.label().to_string();
+        if stage.kind.executor() == Executor::Agent && !stages.iter().any(|(l, _)| *l == label) {
+            stages.push((label, stage.kind.brief().to_string()));
+        }
+    }
+    Ok(Recipe {
+        base_bytes: sp::base_size(),
+        guidance_limit: sp::GUIDANCE_LIMIT,
+        guidance: sp::guidance_report(&root, &factory_root)
+            .into_iter()
+            .map(|(g, used)| RecipeFile {
+                bytes: g.body.len(),
+                used: match used {
+                    GuidanceUse::Read => "read",
+                    GuidanceUse::Duplicate => "duplicate",
+                    GuidanceUse::OverLimit => "over the limit",
+                }
+                .into(),
+                path: g.path,
+                body: g.body,
+            })
+            .collect(),
+        skills: crate::skills::discover(&root)
+            .into_iter()
+            .map(|s| (s.name, s.description))
+            .collect(),
+        charter_path: CHARTER_FILE.into(),
+        sensitive: sensitive(charter.as_deref()),
+        charter,
+        stages,
+        remits: [
+            Permissions::ReadOnly,
+            Permissions::Review,
+            Permissions::Full,
+        ]
+        .into_iter()
+        .map(|p| (format!("{p:?}"), sp::remit(p)))
+        .collect(),
+    })
+}

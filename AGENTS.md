@@ -81,6 +81,13 @@ the factory adds):
 | shared resources (the screen) | `SharedResource`, `ResourceInventory`, `wells.rs` |
 | the andon, a stop, a remedy | `ItemState::Stopped`, `StopKind`, `Remedy`, `stop.rs` |
 | a lease, waiting behind someone | `LeaseBook`, `Leased`, `factory/leases.rs` |
+| a line's autonomy, L0–L4; earning the next level | `Autonomy`, `autonomy::promotion`, `TrackRecord`, `Bar` |
+| why this needs you | `autonomy::review_need`, `ReviewReason` |
+| waiting for your go-ahead (L0) | `ItemState::Waiting` with `Gate.before` |
+| an escape, the shipped ledger | `WatchOutcome::Escaped`, `factory/watch.rs`, `LedgerPage` |
+| the metrics screen | `metrics::compute`, `MetricsPage` |
+| standards & kaizen, a proposal, the retro | `KaizenProposal`, `kaizen::retro`, `factory/kaizen.rs` |
+| the charter | `.factory/charter.md`, `charter.rs` |
 | a proving ground (fixture) | `FixtureSpec`, `fixtures.rs` |
 | a language | `Language` |
 
@@ -142,6 +149,7 @@ setting still reads its older `KINGDOM_*` name (`profile::env`):
     plans/<plan-id>.json       one document per plan
     items/WO-n.json            one document per work item
     requests/RQ-n.json         one document per request intake took in
+    kaizen/K-n.json            one document per kaizen proposal
     plans/<id>--<slug>.md      the plan itself, filed when its worktree goes
     archive/<plan-id>.patch    the work an archived plan set aside
   realms/<name>/               the proving grounds
@@ -247,7 +255,9 @@ is invisible until a plan is halfway through a job:
   hands its address to every plan that can reach it. Without a daemon such a
   project refuses to run rather than starting an agent that cannot reach its own
   database. Almost no project needs this and no test does.
-- **The GitHub CLI (`gh`), logged in**, but only for the pull requests screen.
+- **The GitHub CLI (`gh`), logged in**, but only for the pull requests screen,
+  issue intake and watching shipped work for a reopened issue or red CI (a
+  `gh` that fails there is no signal, never an escape).
   The factory reads open pull requests through it and holds no token of its own;
   without it the screen says how to install it. `FACTORY_GH` overrides which
   `gh` runs. A review plan's own commands run with `gh` logged out and

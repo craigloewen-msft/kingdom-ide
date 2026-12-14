@@ -144,7 +144,11 @@ pub(crate) async fn choose(wanted: Option<&ModelChoice>) -> ModelChoice {
 }
 
 /// What the run is told at the start of a stage attempt.
-pub fn stage_prompt(item: &WorkItem, stage: usize, attempt: u32) -> String {
+///
+/// `charter` is the project's `.factory/charter.md`. It is given whole once,
+/// at the first attempt of the line's first agent stage -- the run keeps one
+/// conversation for the whole item, so later stages already have it.
+pub fn stage_prompt(item: &WorkItem, stage: usize, attempt: u32, charter: Option<&str>) -> String {
     let Some(s) = item.line.stages.get(stage) else {
         return String::new();
     };
@@ -160,6 +164,19 @@ pub fn stage_prompt(item: &WorkItem, stage: usize, attempt: u32) -> String {
         out.push_str(extra.trim());
     }
     out.push_str(&format!("\n\nThe request:\n{}", item.request.trim()));
+    let first_agent_stage = item
+        .line
+        .stages
+        .iter()
+        .position(|s| s.kind.executor() == kingdom_core::Executor::Agent);
+    if let Some(charter) = charter.map(str::trim).filter(|c| !c.is_empty()) {
+        if first_agent_stage == Some(stage) && attempt == 1 {
+            out.push_str(&format!(
+                "\n\nThe project's charter ({}), which every change here must keep to:\n{charter}",
+                kingdom_core::charter::CHARTER_FILE
+            ));
+        }
+    }
     if let Some(note) = &item.rework {
         out.push_str(&format!("\n\nThis was sent back to you:\n{note}"));
     }
@@ -202,7 +219,10 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
 
     raise_isolation(&run, &item).await?;
 
-    let prompt = stage_prompt(&item, stage, attempt);
+    let charter = super::engine::project_root(&item.project).and_then(|root| {
+        std::fs::read_to_string(root.join(kingdom_core::charter::CHARTER_FILE)).ok()
+    });
+    let prompt = stage_prompt(&item, stage, attempt, charter.as_deref());
     let (brief, workspace, city_name, choice) = {
         let mut kingdom = lock().map_err(|e| e.to_string())?;
         let plan = kingdom

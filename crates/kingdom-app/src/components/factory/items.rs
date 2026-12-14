@@ -117,6 +117,79 @@ pub(crate) fn whereabouts(item: &WorkItem) -> String {
     }
 }
 
+/// A moment as "3 May 14:05", in the user's own timezone. Empty on the
+/// server, which does not know it.
+pub(crate) fn day_clock(at: Option<kingdom_core::Timestamp>) -> String {
+    #[cfg(feature = "hydrate")]
+    {
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let Some(kingdom_core::Timestamp(ms)) = at else {
+            return String::new();
+        };
+        let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(ms as f64));
+        format!(
+            "{} {} {:02}:{:02}",
+            date.get_date(),
+            MONTHS[date.get_month() as usize % 12],
+            date.get_hours(),
+            date.get_minutes()
+        )
+    }
+
+    #[cfg(not(feature = "hydrate"))]
+    {
+        let _ = at;
+        String::new()
+    }
+}
+
+/// The UTC date of a moment, as "3 May". The same on server and browser,
+/// which is what a day boundary drawn in UTC wants.
+pub(crate) fn date_of(at: Option<kingdom_core::Timestamp>) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let Some(kingdom_core::Timestamp(ms)) = at else {
+        return String::new();
+    };
+    // Howard Hinnant's civil-from-days.
+    let z = ms.div_euclid(86_400_000) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{day} {}", MONTHS[(month - 1) as usize])
+}
+
+/// What became of shipped work: the outcome, its tint, and a line of detail.
+pub(crate) fn outcome_of(item: &WorkItem) -> Option<(&'static str, &'static str, String)> {
+    use kingdom_core::WatchOutcome;
+    let clock = day_clock;
+    Some(match item.outcome.as_ref()? {
+        o @ WatchOutcome::Watching { until } => (
+            o.label(),
+            "blue",
+            format!(
+                "for a revert, a reopened issue or a red build, until {}",
+                clock(*until)
+            ),
+        ),
+        o @ WatchOutcome::Verified { at } => (
+            o.label(),
+            "green",
+            format!("nothing went wrong; closed {}", clock(*at)),
+        ),
+        o @ WatchOutcome::Escaped { at, signal } => {
+            (o.label(), "red", format!("{signal} ({})", clock(*at)))
+        }
+    })
+}
+
 /// Checks in a line, as "3 passed, 1 skipped".
 pub(crate) fn check_tally(item: &WorkItem) -> Option<String> {
     if item.checks.is_empty() {
@@ -252,5 +325,14 @@ mod tests {
             reason: "no".into(),
         };
         assert_eq!(station_of(&i), None);
+    }
+
+    #[test]
+    fn a_date_reads_as_its_utc_day() {
+        use kingdom_core::Timestamp;
+        assert_eq!(date_of(Some(Timestamp(0))), "1 Jan");
+        // 2024-02-29T23:59:59Z, a leap day.
+        assert_eq!(date_of(Some(Timestamp(1_709_251_199_000))), "29 Feb");
+        assert_eq!(date_of(None), "");
     }
 }

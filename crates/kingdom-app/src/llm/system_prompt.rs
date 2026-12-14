@@ -792,6 +792,63 @@ fn discover_guidance(from: &Path, stop: &Path) -> Vec<Guidance> {
     found
 }
 
+/// What became of one guidance file on the way into the prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuidanceUse {
+    Read,
+    /// The same text as a file already read: a worktree's copy.
+    Duplicate,
+    /// Past [`MOST_GUIDANCE`]; the model never sees it.
+    OverLimit,
+}
+
+/// Every guidance file a workspace at `from` reaches, root first, and what
+/// the prompt does with each -- the same walk as [`discover_guidance`], for
+/// the standards screen to show the user what agents actually read.
+pub fn guidance_report(from: &Path, stop: &Path) -> Vec<(Guidance, GuidanceUse)> {
+    let read = discover_guidance(from, stop);
+    let mut all = Vec::new();
+    let mut here = Some(from.to_path_buf());
+    let bounded = from.starts_with(stop);
+    while let Some(dir) = here {
+        if let Some(file) = read_guidance(&dir) {
+            all.push(file);
+        }
+        if !bounded || dir == stop {
+            break;
+        }
+        here = dir.parent().map(Path::to_path_buf);
+    }
+    all.reverse();
+    let mut seen = HashSet::new();
+    all.into_iter()
+        .map(|file| {
+            let fresh = seen.insert(hash(&file.body));
+            let used = if read.iter().any(|r| r.path == file.path) {
+                GuidanceUse::Read
+            } else if !fresh {
+                GuidanceUse::Duplicate
+            } else {
+                GuidanceUse::OverLimit
+            };
+            (file, used)
+        })
+        .collect()
+}
+
+/// The most guidance the prompt carries, in bytes.
+pub const GUIDANCE_LIMIT: usize = MOST_GUIDANCE;
+
+/// The size of the fixed part every prompt opens with.
+pub fn base_size() -> usize {
+    BASE.len() + MERMAID.len() + BATCHING.len()
+}
+
+/// The remit a stage with these permissions is given, as the model reads it.
+pub fn remit(permissions: Permissions) -> String {
+    permissions_block(permissions, true)
+}
+
 /// The first guidance file in one directory, if any.
 fn read_guidance(dir: &Path) -> Option<Guidance> {
     GUIDANCE_NAMES.iter().find_map(|name| {

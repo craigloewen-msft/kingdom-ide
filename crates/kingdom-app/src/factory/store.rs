@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-fn drawer(root: &Path) -> PathBuf {
+pub(crate) fn drawer(root: &Path) -> PathBuf {
     crate::profile::kingdom_dir(root)
 }
 

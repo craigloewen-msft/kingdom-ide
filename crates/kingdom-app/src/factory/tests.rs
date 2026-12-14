@@ -281,13 +281,15 @@ impl FakeGh {
                  \"issue list\") cat {d}/issues.json ;;\n\
                  \"pr list\") cat {d}/pulls.json ;;\n\
                  \"pr view\") cat {d}/pr7.json ;;\n\
+                 \"run list\") cat {d}/runs.json ;;\n\
+                 \"api \"*) cat {d}/events.json ;;\n\
                  *) echo \"fake gh does not know $*\" >&2; exit 1 ;;\nesac\n"
             ),
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        for f in ["issues.json", "pulls.json"] {
+        for f in ["issues.json", "pulls.json", "runs.json", "events.json"] {
             std::fs::write(dir.join(f), "[]").unwrap();
         }
         *crate::github::testing::GH.lock().unwrap() = Some(script.display().to_string());
@@ -811,4 +813,222 @@ async fn a_run_going_in_circles_is_stopped() {
         stopped.trail
     );
     remedy(&item.id, kingdom_core::RemedyKind::Scrap, "test over");
+}
+
+// ------------------------------------------------------------------- M4 --
+
+/// At L0 nothing is built until the user says so: the item waits before its
+/// build stage, and a go-ahead lets it build on to QC as usual.
+#[tokio::test]
+async fn a_line_at_l0_waits_for_a_go_ahead_before_it_builds() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+    let mut l0 = line();
+    l0.autonomy = kingdom_core::Autonomy(0);
+
+    let id = engine::create(&CityId::new("c1"), "Add a greeting", l0)
+        .unwrap()
+        .id;
+    let asked = until(&id, "the go-ahead", |i| {
+        matches!(i.state, ItemState::Waiting(_))
+    })
+    .await;
+    let ItemState::Waiting(gate) = &asked.state else {
+        unreachable!()
+    };
+    assert!(gate.before, "it asks before building: {gate:?}");
+    assert_eq!(asked.stage_kind(), Some(StageKind::Build));
+    assert!(asked.run.is_none(), "no agent has started");
+
+    engine::apply(&id, Event::Verdict(kingdom_core::Verdict::Accept)).unwrap();
+    let qc = until(
+        &id,
+        "QC",
+        |i| matches!(&i.state, ItemState::Waiting(g) if !g.before),
+    )
+    .await;
+    assert_eq!(qc.stage_kind(), Some(StageKind::Qc));
+    assert!(qc.verdicts.is_empty(), "a go-ahead is not a QC verdict");
+    finish(&id).await;
+}
+
+/// Shipped work that is then reverted is an escape: the item says so, its
+/// line drops a level in the project (and so does the line's unfinished
+/// work), and a proposal is filed explaining why.
+#[tokio::test]
+async fn a_reverted_ship_escapes_and_lowers_its_line() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let gh_dir = tempfile::tempdir().unwrap();
+    let _gh = FakeGh::install(gh_dir.path());
+
+    let id = engine::create(&CityId::new("c1"), "Add a greeting", line())
+        .unwrap()
+        .id;
+    until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    engine::apply(&id, Event::Verdict(kingdom_core::Verdict::Accept)).unwrap();
+    let shipped = until(&id, "shipped", |i| i.state.is_settled()).await;
+    let ItemState::Shipped { commit, .. } = &shipped.state else {
+        panic!("{:?}", shipped.state)
+    };
+    assert!(matches!(
+        shipped.outcome,
+        Some(kingdom_core::WatchOutcome::Watching { .. })
+    ));
+
+    // Another item on the line, stopped before it starts.
+    let other = engine::create(&CityId::new("c1"), "Something else", line())
+        .unwrap()
+        .id;
+    engine::apply(
+        &other,
+        Event::Stop {
+            why: "held".into(),
+            kind: StopKind::Pulled,
+        },
+    )
+    .unwrap();
+
+    // Nothing wrong yet: the watch finds nothing.
+    assert_eq!(super::watch::check().await, 0);
+
+    git(&floor.project, &["reset", "-q", "--hard", "main"]);
+    git(&floor.project, &["revert", "--no-edit", commit]);
+    assert_eq!(super::watch::check().await, 1);
+
+    let escaped = engine::item(&id).unwrap();
+    assert!(
+        matches!(&escaped.outcome, Some(kingdom_core::WatchOutcome::Escaped { signal, .. })
+            if signal.contains("reverted")),
+        "{:?}",
+        escaped.outcome
+    );
+    let lowered = super::lines::find(&floor.project, "bug-fix").unwrap();
+    assert_eq!(lowered.autonomy, kingdom_core::Autonomy(1));
+    assert!(super::lines::project_file(&floor.project, "bug-fix").exists());
+    assert_eq!(
+        engine::item(&other).unwrap().line.autonomy,
+        kingdom_core::Autonomy(1),
+        "unfinished work on the line is lowered too"
+    );
+    let filed = super::kaizen::all();
+    assert!(
+        filed
+            .iter()
+            .any(|p| matches!(p.change, kingdom_core::Change::Demoted { .. })),
+        "{filed:#?}"
+    );
+
+    // Once is enough.
+    assert_eq!(super::watch::check().await, 0);
+    assert!(super::watch::escape(&id, "again").is_err());
+}
+
+/// A line that has met the bar is proposed for promotion, and approving the
+/// proposal is what raises it; guidance proposals open a work order instead
+/// of editing the file themselves.
+#[tokio::test]
+async fn kaizen_proposals_are_applied_only_when_approved() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let now = kingdom_core::Timestamp::now().unwrap();
+
+    // A track record: thirty items shipped at L2, all accepted first time.
+    {
+        let mut k = lock().unwrap();
+        for n in 1..=30 {
+            let mut item = WorkItem::new(
+                WorkItemId::new(format!("WO-{n}")),
+                CityId::new("c1"),
+                "done before",
+                Pipeline::bug_fix(),
+                Some(kingdom_core::Timestamp(now.0 - 3_600_000)),
+            );
+            item.state = ItemState::Shipped {
+                commit: "abc".into(),
+                into: "main".into(),
+            };
+            item.verdicts = vec![kingdom_core::QcVerdict {
+                at: None,
+                verdict: kingdom_core::Verdict::Accept,
+            }];
+            item.finished_at = Some(kingdom_core::Timestamp(now.0 - 3_600_000));
+            k.items.push(item);
+        }
+    }
+
+    let raised = super::kaizen::retro(&CityId::new("c1")).unwrap();
+    let promote = raised
+        .iter()
+        .find(|p| matches!(p.change, kingdom_core::Change::Promote { .. }))
+        .unwrap_or_else(|| panic!("{raised:#?}"));
+    assert_eq!(
+        super::lines::find(&floor.project, "bug-fix")
+            .unwrap()
+            .autonomy,
+        kingdom_core::Autonomy(2),
+        "proposing changes nothing"
+    );
+    assert!(
+        super::kaizen::retro(&CityId::new("c1")).unwrap().is_empty(),
+        "an open proposal is not raised twice"
+    );
+
+    let applied = super::kaizen::apply(&promote.id).unwrap();
+    assert!(matches!(
+        applied.state,
+        kingdom_core::KaizenState::Applied { .. }
+    ));
+    assert_eq!(
+        super::lines::find(&floor.project, "bug-fix")
+            .unwrap()
+            .autonomy,
+        kingdom_core::Autonomy(3)
+    );
+    assert!(super::kaizen::apply(&promote.id).is_err(), "only once");
+
+    let root = PathBuf::from(&lock().unwrap().root);
+    let filed = super::kaizen::file(
+        &root,
+        vec![
+            kingdom_core::KaizenProposal {
+                id: String::new(),
+                project: CityId::new("c1"),
+                title: "Say how to run the tests".into(),
+                why: "QC kept asking.".into(),
+                items: Vec::new(),
+                evidence: Vec::new(),
+                change: kingdom_core::Change::Guidance {
+                    file: "AGENTS.md".into(),
+                    append: "- Run `make test`.".into(),
+                },
+                state: kingdom_core::KaizenState::Open,
+                raised_at: Some(now),
+                raised_by: "the retro".into(),
+                rule: "test".into(),
+            };
+            2
+        ],
+    );
+    let before = lock().unwrap().items.len();
+    let applied = super::kaizen::apply(&filed[0].id).unwrap();
+    let kingdom_core::KaizenState::Applied { note, .. } = &applied.state else {
+        panic!("{:?}", applied.state)
+    };
+    let opened = lock().unwrap().items.last().cloned().unwrap();
+    assert_eq!(lock().unwrap().items.len(), before + 1);
+    assert_eq!(opened.line.id, "change");
+    assert!(opened.request.contains("make test"));
+    assert!(note.contains(opened.id.as_str()), "{note}");
+    assert!(
+        !floor.project.join("AGENTS.md").exists(),
+        "the file is changed by the order, not the proposal"
+    );
+
+    assert!(super::kaizen::dismiss(&filed[1].id, " ").is_err());
+    let dismissed = super::kaizen::dismiss(&filed[1].id, "not now").unwrap();
+    assert!(matches!(
+        dismissed.state,
+        kingdom_core::KaizenState::Dismissed { .. }
+    ));
 }

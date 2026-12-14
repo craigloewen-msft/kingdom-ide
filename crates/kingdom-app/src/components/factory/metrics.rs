@@ -1,0 +1,358 @@
+//! The metrics screen: what the factory has done, measured (SPEC §11).
+//!
+//! Every figure comes from [`kingdom_core::metrics::compute`], so a number
+//! here can always be traced to the orders behind it.
+
+use super::items::date_of;
+use crate::app::KingdomState;
+use kingdom_core::metrics::{ChartDay, ModelRow};
+use kingdom_core::Metrics;
+use leptos::prelude::*;
+
+/// A share as "87%", or a dash when there is nothing to divide.
+pub(crate) fn pct(x: Option<f64>) -> String {
+    x.map(|x| format!("{:.0}%", x * 100.0))
+        .unwrap_or_else(|| "\u{2014}".to_string())
+}
+
+/// A duration as "2d 4h", "3h 20m" or "12m".
+pub(crate) fn span(ms: Option<i64>) -> String {
+    let Some(ms) = ms else {
+        return "\u{2014}".to_string();
+    };
+    let minutes = ms / 60_000;
+    let (days, hours, mins) = (minutes / 1_440, minutes / 60 % 24, minutes % 60);
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else {
+        format!("{}m", mins.max(0))
+    }
+}
+
+fn usd(x: Option<f64>) -> String {
+    x.map(|x| format!("${x:.2}"))
+        .unwrap_or_else(|| "\u{2014}".to_string())
+}
+
+const WINDOWS: [i64; 3] = [7, 30, 90];
+
+#[component]
+pub fn MetricsPage() -> impl IntoView {
+    let state = expect_context::<KingdomState>();
+    let (days, set_days) = signal(30_i64);
+    let metrics = LocalResource::new(move || {
+        let project = state.project.get().map(|p| p.to_string());
+        let days = days.get();
+        async move { crate::factory_api::factory_metrics(project, days).await }
+    });
+
+    let body = move || match metrics.get() {
+        None => view! { <p class="sub">"Measuring\u{2026}"</p> }.into_any(),
+        Some(Err(e)) => view! { <div class="callout red">{e.to_string()}</div> }.into_any(),
+        Some(Ok(m)) => view! { <Board m=m/> }.into_any(),
+    };
+
+    view! {
+        <div class="factory-page metrics">
+            <div class="page-head">
+                <div>
+                    <h1>"Metrics"</h1>
+                    <p>
+                        "How much the factory ships, how fast, how often it is right the first \
+                         time, and what it costs. Each figure is computed from the orders \
+                         themselves."
+                    </p>
+                </div>
+                <div class="actions seg">
+                    {WINDOWS
+                        .iter()
+                        .map(|&d| {
+                            view! {
+                                <button
+                                    class="btn sm"
+                                    class:on=move || days.get() == d
+                                    on:click=move |_| set_days.set(d)
+                                >
+                                    {format!("{d} days")}
+                                </button>
+                            }
+                        })
+                        .collect_view()}
+                </div>
+            </div>
+            {body}
+        </div>
+    }
+}
+
+#[component]
+fn Board(m: Metrics) -> impl IntoView {
+    let f = &m.flow;
+    let q = &m.quality;
+    let finished = f.shipped + f.done;
+    view! {
+        <div class="grid g3 kpis">
+            <div class="kpi">
+                <div class="label">"Finished"</div>
+                <div class="value">{finished}</div>
+                <div class="tiny faint">
+                    {format!("{} shipped, {} reviews done, {} scrapped; {} on the floor", f.shipped, f.done, f.scrapped, f.wip)}
+                </div>
+            </div>
+            <div class="kpi">
+                <div class="label">"Lead time"</div>
+                <div class="value">{span(f.lead_p50)}</div>
+                <div class="tiny faint">
+                    {format!("median, request to finished; 90th percentile {}", span(f.lead_p90))}
+                </div>
+            </div>
+            <div class="kpi">
+                <div class="label">"First-pass yield"</div>
+                <div class="value">{pct(q.first_pass_yield)}</div>
+                <div class="tiny faint">
+                    {format!("{} of {} judged at QC accepted the first time", q.first_pass, q.reviewed)}
+                </div>
+            </div>
+            <div class="kpi">
+                <div class="label">"Rework"</div>
+                <div class="value">{pct(q.rework_rate)}</div>
+                <div class="tiny faint">{format!("{} items sent back at least once", q.reworked)}</div>
+            </div>
+            <div class="kpi" class:alarm={q.escapes > 0}>
+                <div class="label">"Escapes"</div>
+                <div class="value">{q.escapes}</div>
+                <div class="tiny faint">
+                    {format!("went wrong after shipping; {} verified, {} still watched", q.verified, q.watching)}
+                </div>
+            </div>
+            <div class="kpi">
+                <div class="label">"Cost per verified"</div>
+                <div class="value">{usd(m.cost.usd_per_verified)}</div>
+                <div class="tiny faint">
+                    {format!(
+                        "{} tokens in all{}",
+                        m.cost.tokens,
+                        m.cost
+                            .tokens_per_verified
+                            .map(|t| format!(", {t} per verified item"))
+                            .unwrap_or_default(),
+                    )}
+                </div>
+            </div>
+        </div>
+        <div class="grid g-main-side">
+            <div class="card">
+                <h2>"First-pass yield, day by day"</h2>
+                <p class="sub small">
+                    "Each day's share of items accepted at QC the first time, against limits drawn \
+                     from the 60 days before it. A red point is outside them: something changed."
+                </p>
+                <PChart days=m.chart.clone()/>
+            </div>
+            <div class="card">
+                <h2>"Where the time goes"</h2>
+                <p class="sub small">"Of all the hours finished items spent between request and finish."</p>
+                <div class="stream">
+                    {m
+                        .stream
+                        .iter()
+                        .map(|s| {
+                            let wait = s.key == "you";
+                            view! {
+                                <div class="stream-row">
+                                    <span class="small">{s.label.clone()}</span>
+                                    <span class="tiny faint right">
+                                        {format!("{} \u{b7} {}", span(Some(s.ms)), pct(Some(s.share)))}
+                                    </span>
+                                    <div class={if wait { "bar red" } else { "bar" }}>
+                                        <i style=format!("width:{:.1}%", s.share * 100.0)></i>
+                                    </div>
+                                </div>
+                            }
+                        })
+                        .collect_view()}
+                </div>
+            </div>
+        </div>
+        <div class="grid g2">
+            <div class="card">
+                <h2>"By line"</h2>
+                <table class="t small">
+                    <thead>
+                        <tr>
+                            <th>"Line"</th>
+                            <th>"Level"</th>
+                            <th>"Finished"</th>
+                            <th>"First pass"</th>
+                            <th>"Escapes"</th>
+                            <th>"Stops"</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {m
+                            .lines
+                            .iter()
+                            .map(|l| {
+                                view! {
+                                    <tr>
+                                        <td>{l.name.clone()}</td>
+                                        <td>{l.level.to_string()}</td>
+                                        <td>{l.finished}</td>
+                                        <td>{pct(l.first_pass_yield)}</td>
+                                        <td class:no={l.escapes > 0}>{l.escapes}</td>
+                                        <td>{l.stops}</td>
+                                    </tr>
+                                }
+                            })
+                            .collect_view()}
+                    </tbody>
+                </table>
+            </div>
+            <div class="card">
+                <h2>"By build model"</h2>
+                <table class="t small">
+                    <thead>
+                        <tr>
+                            <th>"Model"</th>
+                            <th>"Finished"</th>
+                            <th>"First pass"</th>
+                            <th>"Escapes"</th>
+                            <th>"Per item"</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {m.models.iter().map(model_row).collect_view()}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    }
+}
+
+fn model_row(r: &ModelRow) -> impl IntoView {
+    let per = match (r.usd_per_item, r.tokens_per_item) {
+        (Some(_), _) => usd(r.usd_per_item),
+        (None, Some(t)) => format!("{t} tokens"),
+        _ => "\u{2014}".to_string(),
+    };
+    view! {
+        <tr>
+            <td class="mono">{r.model.clone()}</td>
+            <td>{r.finished}</td>
+            <td>{pct(r.first_pass_yield)}</td>
+            <td class:no={r.escapes > 0}>{r.escapes}</td>
+            <td>{per}</td>
+        </tr>
+    }
+}
+
+const W: f64 = 600.0;
+const H: f64 = 160.0;
+const PAD: f64 = 8.0;
+
+/// The p-chart: each day's first-pass yield, its centre line and 3σ limits.
+#[component]
+fn PChart(days: Vec<ChartDay>) -> impl IntoView {
+    if days.iter().all(|d| d.n == 0) {
+        return view! {
+            <p class="muted small">"Nothing has been judged at QC in this window yet."</p>
+        }
+        .into_any();
+    }
+    let step = (W - 2.0 * PAD) / (days.len().max(2) - 1) as f64;
+    let x = move |i: usize| PAD + i as f64 * step;
+    let y = |p: f64| PAD + (1.0 - p.clamp(0.0, 1.0)) * (H - 2.0 * PAD);
+    let path = |pick: &dyn Fn(&ChartDay) -> Option<f64>| {
+        let mut d = String::new();
+        let mut pen = false;
+        for (i, day) in days.iter().enumerate() {
+            match pick(day) {
+                Some(v) => {
+                    d.push_str(&format!(
+                        "{}{:.1},{:.1} ",
+                        if pen { "L" } else { "M" },
+                        x(i),
+                        y(v)
+                    ));
+                    pen = true;
+                }
+                None => pen = false,
+            }
+        }
+        d
+    };
+    let upper = path(&|d| d.n.gt(&0).then_some(d.upper).flatten());
+    let lower = path(&|d| d.n.gt(&0).then_some(d.lower).flatten());
+    let center = path(&|d| d.center);
+    let line = path(&|d| d.p);
+    let points = days
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| {
+            let p = d.p?;
+            let title = format!(
+                "{}: {} of {} first time{}",
+                date_of(Some(d.day)),
+                pct(Some(p)),
+                d.n,
+                d.cause
+                    .as_ref()
+                    .map(|c| format!(" \u{2014} {c}"))
+                    .unwrap_or_default(),
+            );
+            Some(view! {
+                <circle class:out=d.out cx=format!("{:.1}", x(i)) cy=format!("{:.1}", y(p)) r="3.5">
+                    <title>{title}</title>
+                </circle>
+            })
+        })
+        .collect_view();
+    let causes = days
+        .iter()
+        .filter(|d| d.out)
+        .map(|d| {
+            let why = d
+                .cause
+                .clone()
+                .unwrap_or_else(|| "no cause the data shows".to_string());
+            view! {
+                <li>
+                    <b>{format!("{} out of limits", pct(d.p))}</b>
+                    " "
+                    <span class="muted">{why}</span>
+                </li>
+            }
+        })
+        .collect_view();
+
+    view! {
+        <svg class="pchart" viewBox=format!("0 0 {W} {H}") preserveAspectRatio="none">
+            <path class="limit" d=upper></path>
+            <path class="limit" d=lower></path>
+            <path class="center" d=center></path>
+            <path class="yield" d=line></path>
+            {points}
+        </svg>
+        <div class="row tiny faint">
+            <span>{date_of(days.first().map(|d| d.day))}</span>
+            <span class="right">{date_of(days.last().map(|d| d.day))}</span>
+        </div>
+        <ul class="small causes">{causes}</ul>
+    }
+    .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_span_reads_in_the_largest_units_that_fit() {
+        assert_eq!(span(Some(12 * 60_000)), "12m");
+        assert_eq!(span(Some(200 * 60_000)), "3h 20m");
+        assert_eq!(span(Some((52 * 60 + 5) * 60_000)), "2d 4h");
+        assert_eq!(span(None), "\u{2014}");
+    }
+}

@@ -95,10 +95,19 @@ pub fn item(id: &WorkItemId) -> Option<WorkItem> {
     lock().ok()?.item(id).cloned()
 }
 
+/// Where a project in the open factory lives on disk.
+pub fn project_root(project: &CityId) -> Option<std::path::PathBuf> {
+    let k = lock().ok()?;
+    let city = k.city(project)?;
+    Some(std::path::Path::new(&k.root).join(&city.path))
+}
+
 /// One pass: dispatch what can be, and pick up anything orphaned.
 pub fn tick() {
     super::intake::tick();
     watchdog();
+    super::watch::tick();
+    super::kaizen::tick();
     let (root, items): (String, Vec<WorkItem>) = match lock() {
         Ok(k) => (k.root.clone(), k.items.clone()),
         Err(_) => return,
@@ -374,8 +383,13 @@ async fn guard(item: &WorkItem, bench: &super::executors::Bench) -> bool {
         return true;
     };
     let findings = kingdom_core::guards::inspect(&diff);
+    // The project's charter can name more sensitive paths than the defaults.
+    let charter = project_root(&item.project).and_then(|root| {
+        std::fs::read_to_string(root.join(kingdom_core::charter::CHARTER_FILE)).ok()
+    });
     let assessed = kingdom_core::risk::assess(&findings.signals(kingdom_core::risk::RiskSignals {
         size: item.size,
+        sensitive: kingdom_core::charter::sensitive(charter.as_deref()),
         ..Default::default()
     }));
     let event = Event::Guarded {
@@ -496,6 +510,28 @@ pub fn apply(id: &WorkItemId, event: Event) -> Result<WorkItem, String> {
 
     nudge();
     Ok(next)
+}
+
+/// Changes an item outside the state machine's events: the watch on shipped
+/// work closing or catching an escape, or its line snapshot being lowered.
+/// `change` returns `None` to leave it as it is. Saved, and returned.
+pub fn amend(
+    id: &WorkItemId,
+    change: impl FnOnce(&WorkItem) -> Option<WorkItem>,
+) -> Result<Option<WorkItem>, String> {
+    let mut k = lock().map_err(|e| e.to_string())?;
+    let root = std::path::PathBuf::from(&k.root);
+    let index = k
+        .items
+        .iter()
+        .position(|i| &i.id == id)
+        .ok_or_else(|| format!("There is no {id} in this factory."))?;
+    let Some(next) = change(&k.items[index]) else {
+        return Ok(None);
+    };
+    store::save(&root, &next).map_err(|e| format!("Could not record {id}: {e}"))?;
+    k.items[index] = next.clone();
+    Ok(Some(next))
 }
 
 /// Opens a new item on `line` for `project`. The line is snapshotted: an item

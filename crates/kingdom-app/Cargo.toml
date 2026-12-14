@@ -79,6 +79,10 @@ similar.workspace = true
 # handles image bytes.
 base64 = { version = "0.22", optional = true }
 
+# Changing one field of a line file without losing the user's comments and
+# layout: a promotion approved, a kaizen proposal applied. Server-only.
+toml_edit = { version = "0.25", optional = true }
+
 
 # Client-only.
 console_error_panic_hook = { version = "0.1", optional = true }
@@ -145,6 +149,7 @@ ssr = [
     "dep:libc",
     "dep:portable-pty",
     "dep:base64",
+    "dep:toml_edit",
     "leptos/ssr",
     "leptos_meta/ssr",
     "leptos_router/ssr",

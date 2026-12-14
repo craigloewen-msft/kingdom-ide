@@ -8,11 +8,12 @@
 //! item stops for review, how many repair loops it gets, where rework goes --
 //! is tested as a table without a server.
 
-use crate::pipeline::{Executor, GatePolicy, StageKind};
+use crate::autonomy::{self, ReviewReason};
+use crate::pipeline::{Executor, StageKind};
 use crate::stop::{self, Remedy, RemedyKind, StopKind};
 use crate::work::{
-    CheckOutcome, CheckResult, Effect, Gate, ItemState, Landed, ReportStatus, Risk, StageReport,
-    TrailKind, Verdict, WorkItem,
+    CheckOutcome, CheckResult, Effect, Gate, ItemState, Landed, QcVerdict, ReportStatus, Risk,
+    StageReport, TrailKind, Verdict, WatchOutcome, WorkItem,
 };
 use crate::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -128,39 +129,6 @@ impl std::fmt::Display for Refused {
     }
 }
 
-/// Whether QC needs a person for this item, and why -- or why not.
-///
-/// `Ok(why)` stops at the gate; `Err(why_not)` walks through it. Both reasons
-/// go in the trail, so "why did this ship unseen?" always has an answer.
-pub fn needs_review(item: &WorkItem, gate: GatePolicy, policy: &Policy) -> Result<String, String> {
-    if item.risk == Risk::High {
-        return Ok("HIGH risk always stops at QC.".into());
-    }
-    match gate {
-        GatePolicy::Always => return Ok("This line stops every item at QC.".into()),
-        GatePolicy::Never => return Err("This line's QC gate is set to never.".into()),
-        GatePolicy::Policy => {}
-    }
-    if !item.doubts.is_empty() {
-        return Ok(format!("Not certain: {}.", item.doubts.join("; ")));
-    }
-    let autonomy = item.line.autonomy;
-    match autonomy.0 {
-        0..=2 => Ok(format!(
-            "The line runs at {autonomy}, so every item is reviewed."
-        )),
-        3 if item.risk == Risk::Medium => Ok("MED risk stops at QC on an L3 line.".into()),
-        3 if policy.sampled => Ok(format!(
-            "Picked by the line's 1-in-{} audit sample.",
-            item.line.sample_every
-        )),
-        3 => Err("LOW risk, every check green, and not sampled.".into()),
-        _ => Err(format!(
-            "The line runs at {autonomy}: it ships unless a check or a risk rule stops it."
-        )),
-    }
-}
-
 /// Applies `event` to `item`.
 pub fn advance(
     item: &WorkItem,
@@ -203,7 +171,16 @@ pub fn advance(
         }
 
         (_, Event::Verdict(Verdict::Scrap { reason })) => {
+            if matches!(&item.state, ItemState::Waiting(g) if !g.before) {
+                next.verdicts.push(QcVerdict {
+                    at,
+                    verdict: Verdict::Scrap {
+                        reason: reason.clone(),
+                    },
+                });
+            }
             next.pending_effect = None;
+            next.finished_at = at;
             next.state = ItemState::Scrapped {
                 reason: reason.clone(),
             };
@@ -417,8 +394,38 @@ pub fn advance(
             send_back(&mut next, failures(results), at);
         }
 
+        (ItemState::Waiting(gate), Event::Verdict(verdict)) if gate.before => match verdict {
+            Verdict::Accept => {
+                next.cleared = Some(item.stage);
+                next.log(
+                    at,
+                    TrailKind::Verdict,
+                    format!("Go-ahead given for {}.", item.stage_label()),
+                );
+                enter(&mut next, item.stage, policy, at);
+            }
+            Verdict::Rework { note } => {
+                next.cleared = Some(item.stage);
+                next.rework = Some(note.clone());
+                next.log(
+                    at,
+                    TrailKind::Verdict,
+                    format!("Go-ahead given for {}, with: {note}", item.stage_label()),
+                );
+                enter(&mut next, item.stage, policy, at);
+            }
+            Verdict::Split => {
+                return Err(Refused("Splitting an order is not built yet.".into()));
+            }
+            Verdict::Scrap { .. } => unreachable!("handled above"),
+        },
+
         (ItemState::Waiting(_), Event::Verdict(verdict)) => match verdict {
             Verdict::Accept => {
+                next.verdicts.push(QcVerdict {
+                    at,
+                    verdict: verdict.clone(),
+                });
                 next.log(at, TrailKind::Verdict, "Accepted.");
                 // A person has looked: the doubts that sent it here are settled.
                 next.doubts.clear();
@@ -431,6 +438,10 @@ pub fn advance(
                         item.line.name
                     )));
                 };
+                next.verdicts.push(QcVerdict {
+                    at,
+                    verdict: verdict.clone(),
+                });
                 next.log(at, TrailKind::Verdict, format!("Sent back: {note}"));
                 next.rework = Some(note.clone());
                 next.doubts.clear();
@@ -497,9 +508,15 @@ pub fn enter(item: &mut WorkItem, s: usize, policy: &Policy, at: Option<Timestam
                     note: "Every stage is done.".into(),
                 },
             };
+            item.finished_at = at;
+            if item.landed.is_some() {
+                watch(item, at);
+            }
             return;
         };
         match stage.kind.executor() {
+            // Watching is what happens once it has shipped, below.
+            Executor::Pass if stage.kind == StageKind::Watch => item.stage += 1,
             Executor::Pass => {
                 item.log(
                     at,
@@ -508,21 +525,48 @@ pub fn enter(item: &mut WorkItem, s: usize, policy: &Policy, at: Option<Timestam
                 );
                 item.stage += 1;
             }
-            Executor::Gate => match needs_review(item, stage.gate, policy) {
-                Ok(why) => {
+            Executor::Gate => {
+                let call = autonomy::review_need(item, stage.gate, policy.sampled);
+                if call.needed() {
+                    let reasons: Vec<String> =
+                        call.reasons.iter().map(ReviewReason::describe).collect();
+                    let why = reasons.join(" ");
                     item.log(at, TrailKind::Gated, format!("Waiting for QC: {why}"));
-                    item.state = ItemState::Waiting(Gate { why });
+                    item.state = ItemState::Waiting(Gate {
+                        why,
+                        reasons,
+                        before: false,
+                    });
                     return;
                 }
-                Err(why_not) => {
-                    item.log(
-                        at,
-                        TrailKind::Skipped,
-                        format!("No review needed: {why_not}"),
-                    );
-                    item.stage += 1;
-                }
-            },
+                item.log(
+                    at,
+                    TrailKind::Skipped,
+                    format!("No review needed: {}", call.pass),
+                );
+                item.stage += 1;
+            }
+            Executor::Agent
+                if item.line.autonomy.0 == 0
+                    && stage.kind.builds()
+                    && item.cleared != Some(item.stage) =>
+            {
+                let why = format!(
+                    "The line runs at {}: {} starts only when you say so.",
+                    item.line.autonomy, stage.kind
+                );
+                item.log(
+                    at,
+                    TrailKind::Gated,
+                    format!("Waiting for your go-ahead: {why}"),
+                );
+                item.state = ItemState::Waiting(Gate {
+                    reasons: vec![why.clone()],
+                    why,
+                    before: true,
+                });
+                return;
+            }
             Executor::Agent | Executor::Checks | Executor::Ship => {
                 item.state = ItemState::Queued;
                 item.log(at, TrailKind::Entered, format!("At {}.", stage.kind));
@@ -530,6 +574,76 @@ pub fn enter(item: &mut WorkItem, s: usize, policy: &Policy, at: Option<Timestam
             }
         }
     }
+}
+
+/// Starts watching shipped work for escapes, for its line's window.
+fn watch(item: &mut WorkItem, at: Option<Timestamp>) {
+    let window = item.line.watch_window();
+    item.outcome = Some(WatchOutcome::Watching {
+        until: at.map(|t| Timestamp(t.0 + window)),
+    });
+    item.log(
+        at,
+        TrailKind::Note,
+        format!(
+            "Watching for {} for a revert, a reopened issue or a red build.",
+            span(window)
+        ),
+    );
+}
+
+/// A span of milliseconds the way a person says it: `48h`, `90m`, `3d`.
+pub fn span(ms: i64) -> String {
+    const MIN: i64 = 60 * 1000;
+    const HOUR: i64 = 60 * MIN;
+    if ms % HOUR != 0 {
+        format!("{}m", ms / MIN)
+    } else if ms % (24 * HOUR) == 0 && ms > 48 * HOUR {
+        format!("{}d", ms / (24 * HOUR))
+    } else {
+        format!("{}h", ms / HOUR)
+    }
+}
+
+/// Records that shipped work escaped: it was reverted, its issue reopened,
+/// CI went red on it, or the user said so. `None` if it did not ship or has
+/// escaped already.
+pub fn escape(item: &WorkItem, signal: &str, at: Option<Timestamp>) -> Option<WorkItem> {
+    if !matches!(item.state, ItemState::Shipped { .. })
+        || matches!(item.outcome, Some(WatchOutcome::Escaped { .. }))
+    {
+        return None;
+    }
+    let mut next = item.clone();
+    next.outcome = Some(WatchOutcome::Escaped {
+        at,
+        signal: signal.to_string(),
+    });
+    next.log(at, TrailKind::Note, format!("Escaped: {signal}"));
+    if at.is_some() {
+        next.updated_at = at;
+    }
+    Some(next)
+}
+
+/// Closes the watch on shipped work whose window has passed with nothing
+/// wrong. `None` if it is not being watched or its window is still open.
+pub fn close_watch(item: &WorkItem, now: Timestamp) -> Option<WorkItem> {
+    let Some(WatchOutcome::Watching { until }) = item.outcome else {
+        return None;
+    };
+    if until.is_some_and(|u| u > now) {
+        return None;
+    }
+    let mut next = item.clone();
+    next.outcome = Some(WatchOutcome::Verified { at: Some(now) });
+    next.log(
+        Some(now),
+        TrailKind::Note,
+        "Verified: the watch window closed with nothing wrong.",
+    );
+    next.updated_at = Some(now);
+    Some(next)
 }
 
 fn stop(item: &mut WorkItem, why: String, kind: StopKind, at: Option<Timestamp>) {
@@ -654,6 +768,7 @@ fn apply_remedy(
             enter(next, item.stage, policy, at);
         }
         RemedyKind::Scrap => {
+            next.finished_at = at;
             next.state = ItemState::Scrapped {
                 reason: text.clone(),
             };
@@ -884,6 +999,138 @@ mod tests {
             }
         );
         assert!(i.pending_effect.is_none());
+    }
+
+    fn shipped(i: &WorkItem) -> WorkItem {
+        let i = go(i, Event::Dispatched);
+        go(
+            &i,
+            Event::Shipped {
+                commit: "abc123456".into(),
+                into: "main".into(),
+            },
+        )
+    }
+
+    #[test]
+    fn verdicts_are_kept_and_shipping_starts_the_watch() {
+        let i = to_qc(1);
+        let i = go(
+            &i,
+            Event::Verdict(Verdict::Rework {
+                note: "Handle February".into(),
+            }),
+        );
+        let i = go(&i, Event::Dispatched);
+        let i = go(&i, report(&i, ReportStatus::Done));
+        let i = go(&i, Event::Dispatched);
+        let i = go(
+            &i,
+            Event::ChecksPassed {
+                results: check(CheckOutcome::Passed),
+            },
+        );
+        let i = go(&i, Event::Verdict(Verdict::Accept));
+        assert_eq!(i.verdicts.len(), 2);
+        assert!(matches!(i.verdicts[0].verdict, Verdict::Rework { .. }));
+        let i = shipped(&i);
+        let until = Timestamp(1 + crate::pipeline::DEFAULT_WATCH);
+        assert_eq!(
+            i.outcome,
+            Some(WatchOutcome::Watching { until: Some(until) })
+        );
+        assert!(i.trail.last().unwrap().note.contains("48h"));
+
+        assert!(close_watch(&i, Timestamp(until.0 - 1)).is_none());
+        let verified = close_watch(&i, until).unwrap();
+        assert_eq!(
+            verified.outcome,
+            Some(WatchOutcome::Verified { at: Some(until) })
+        );
+
+        // An escape is taken while watching or after, but only once.
+        let escaped = escape(&verified, "reverted in def456", AT).unwrap();
+        assert!(matches!(
+            escaped.outcome,
+            Some(WatchOutcome::Escaped { .. })
+        ));
+        assert!(escape(&escaped, "again", AT).is_none());
+        assert!(escape(&to_qc(2), "not shipped", AT).is_none());
+    }
+
+    #[test]
+    fn a_watch_stage_sets_the_window() {
+        let mut line = Pipeline::change();
+        line.autonomy = Autonomy(4);
+        let mut watch = crate::pipeline::Stage::of(StageKind::Watch);
+        watch.window = Some("90m".into());
+        line.stages.push(watch);
+        let i = item(line, 1);
+        let i = go(&i, Event::Dispatched);
+        let i = go(&i, report(&i, ReportStatus::Done));
+        let i = go(&i, Event::Dispatched);
+        let i = go(
+            &i,
+            Event::ChecksPassed {
+                results: check(CheckOutcome::Passed),
+            },
+        );
+        let i = shipped(&i);
+        assert!(matches!(i.state, ItemState::Shipped { .. }));
+        assert_eq!(
+            i.outcome,
+            Some(WatchOutcome::Watching {
+                until: Some(Timestamp(1 + 90 * 60 * 1000))
+            })
+        );
+        assert!(!i
+            .trail
+            .iter()
+            .any(|t| t.note.contains("not built yet") && t.note.starts_with("Watch")));
+    }
+
+    /// L0: nothing is built until the user says so.
+    #[test]
+    fn an_l0_line_waits_for_a_go_ahead_before_building() {
+        let mut line = Pipeline::bug_fix();
+        line.autonomy = Autonomy(0);
+        let i = reproduced(&item(line, 1));
+        assert_eq!(i.stage_kind(), Some(StageKind::Build));
+        let ItemState::Waiting(gate) = &i.state else {
+            panic!("{:?}", i.state)
+        };
+        assert!(gate.before);
+        let i = go(
+            &i,
+            Event::Verdict(Verdict::Rework {
+                note: "Only touch the picker".into(),
+            }),
+        );
+        assert_eq!(i.state, ItemState::Queued);
+        assert_eq!(i.rework.as_deref(), Some("Only touch the picker"));
+        assert!(i.verdicts.is_empty(), "a go-ahead is not a QC verdict");
+        let i = go(&i, Event::Dispatched);
+        let i = go(&i, report(&i, ReportStatus::Done));
+        let i = go(&i, Event::Dispatched);
+        let i = go(
+            &i,
+            Event::ChecksPassed {
+                results: check(CheckOutcome::Passed),
+            },
+        );
+        let ItemState::Waiting(gate) = &i.state else {
+            panic!()
+        };
+        assert!(!gate.before);
+        assert_eq!(gate.reasons.len(), 1);
+        // QC rework back to Build does not ask again: the note is the say-so.
+        let i = go(
+            &i,
+            Event::Verdict(Verdict::Rework {
+                note: "February too".into(),
+            }),
+        );
+        assert_eq!(i.state, ItemState::Queued);
     }
 
     #[test]

@@ -2,7 +2,8 @@
 
 use crate::api::{get_kingdom, open_kingdom};
 use crate::components::factory::{
-    AndonPage, Floor, IntakePage, OrderPage, PlantPage, QcInbox, Shell, Upcoming,
+    AndonPage, Floor, IntakePage, LedgerPage, LinesPage, MetricsPage, OrderPage, PlantPage,
+    QcInbox, Shell, StandardsPage,
 };
 use crate::components::{Conversation, PullRequestsView, SharedResourcesView};
 use kingdom_core::{Attention, CityId, Isolation, Kingdom, ModelChoice, Plan, WorkspaceMode};
@@ -576,46 +577,10 @@ pub fn App() -> impl IntoView {
                         <Route path=path!("intake") view=IntakePage/>
                         <Route path=path!("qc") view=QcInbox/>
                         <Route path=path!("andon") view=AndonPage/>
-                        <Route
-                            path=path!("lines")
-                            view=|| view! {
-                                <Upcoming
-                                    title="Lines"
-                                    blurb="The pipelines work flows through, their stations, gates and autonomy."
-                                    milestone="M1 (built-in) and M4 (editable)"
-                                />
-                            }
-                        />
-                        <Route
-                            path=path!("standards")
-                            view=|| view! {
-                                <Upcoming
-                                    title="Standards & kaizen"
-                                    blurb="What every agent reads, and improvements the factory proposes to it."
-                                    milestone="M4"
-                                />
-                            }
-                        />
-                        <Route
-                            path=path!("metrics")
-                            view=|| view! {
-                                <Upcoming
-                                    title="Metrics"
-                                    blurb="Throughput, lead time, first-pass yield, cost per shipped unit."
-                                    milestone="M4"
-                                />
-                            }
-                        />
-                        <Route
-                            path=path!("ledger")
-                            view=|| view! {
-                                <Upcoming
-                                    title="Shipped ledger"
-                                    blurb="Everything shipped, how it shipped, and whether it stayed shipped."
-                                    milestone="M4"
-                                />
-                            }
-                        />
+                        <Route path=path!("lines") view=LinesPage/>
+                        <Route path=path!("standards") view=StandardsPage/>
+                        <Route path=path!("metrics") view=MetricsPage/>
+                        <Route path=path!("ledger") view=LedgerPage/>
                     </ParentRoute>
                 </Routes>
             </Router>

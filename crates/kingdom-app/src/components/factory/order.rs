@@ -5,7 +5,7 @@
 //! embeds its run's conversation as the logbook.
 
 use super::andon::RemedyBar;
-use super::items::{check_tally, pill_of, whereabouts, Stepper};
+use super::items::{check_tally, outcome_of, pill_of, whereabouts, Stepper};
 use crate::app::KingdomState;
 use crate::components::conversation::ConversationOf;
 use crate::components::Conversation;
@@ -142,7 +142,9 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
 
     let callout = move || {
         item.get().map(|i| {
+            let before = matches!(&i.state, ItemState::Waiting(g) if g.before);
             let (class, head) = match &i.state {
+                ItemState::Waiting(g) if g.before => ("callout blue", "Waiting for your go-ahead"),
                 ItemState::Waiting(_) => ("callout blue", "Waiting for your judgement"),
                 ItemState::Stopped { .. } => ("callout red", "Stopped"),
                 ItemState::Running | ItemState::Queued => ("callout green", "On the line"),
@@ -183,7 +185,7 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
                         <RemedyBar item=for_remedy.get_value()/>
                     </Show>
                     <Show when=move || waiting>
-                        <VerdictBar id=Signal::derive(id)/>
+                        <VerdictBar id=Signal::derive(id) before=before/>
                     </Show>
                 </div>
             }
@@ -198,9 +200,14 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
     }
 }
 
-/// Accept, send back, or scrap: the three things QC can say.
+/// Accept, send back, or scrap: the three things QC can say. `before` is the
+/// go-ahead an L0 line asks for before it builds, where accepting starts the
+/// build and a note goes to the builder.
 #[component]
-pub(crate) fn VerdictBar(id: Signal<String>) -> impl IntoView {
+pub(crate) fn VerdictBar(
+    id: Signal<String>,
+    #[prop(optional, into)] before: Signal<bool>,
+) -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let (note, set_note) = signal(String::new());
     let judge = Action::new(move |verdict: &Verdict| {
@@ -223,7 +230,13 @@ pub(crate) fn VerdictBar(id: Signal<String>) -> impl IntoView {
             <textarea
                 class="verdict-note"
                 rows="2"
-                placeholder="What should change? (needed to send it back or scrap it)"
+                placeholder=move || {
+                    if before.get() {
+                        "Anything the builder should know? (needed to start with a note or scrap it)"
+                    } else {
+                        "What should change? (needed to send it back or scrap it)"
+                    }
+                }
                 prop:value=move || note.get()
                 on:input=move |ev| set_note.set(event_target_value(&ev))
             ></textarea>
@@ -235,7 +248,7 @@ pub(crate) fn VerdictBar(id: Signal<String>) -> impl IntoView {
                         judge.dispatch(Verdict::Accept);
                     }
                 >
-                    "Accept"
+                    {move || if before.get() { "Start the build" } else { "Accept" }}
                 </button>
                 <button
                     class="btn"
@@ -244,7 +257,7 @@ pub(crate) fn VerdictBar(id: Signal<String>) -> impl IntoView {
                         judge.dispatch(Verdict::Rework { note: note.get_untracked() });
                     }
                 >
-                    "Send back"
+                    {move || if before.get() { "Start with a note" } else { "Send back" }}
                 </button>
                 <button
                     class="btn danger"
@@ -354,10 +367,35 @@ fn Traveler(item: Memo<Option<WorkItem>>) -> impl IntoView {
                                 <dd class="mono">{format!("{} on {}", l.commit, l.into)}</dd>
                             }
                         });
+                        let outcome = outcome_of(&i).map(|(label, tint, detail)| {
+                            view! {
+                                <dt>"Since shipping"</dt>
+                                <dd>
+                                    <span class=format!("pill {tint}")>{label}</span>
+                                    " "
+                                    <span class="small muted">{detail}</span>
+                                </dd>
+                            }
+                        });
+                        let verdicts = (!i.verdicts.is_empty()).then(|| {
+                            view! {
+                                <dt>"QC verdicts"</dt>
+                                <dd class="small">
+                                    {i
+                                        .verdicts
+                                        .iter()
+                                        .map(|v| v.verdict.label())
+                                        .collect::<Vec<_>>()
+                                        .join(" \u{2192} ")}
+                                </dd>
+                            }
+                        });
                         view! {
                             <dl class="kv">
                                 <dt>"Request"</dt>
                                 <dd class="request">{i.request.clone()}</dd>
+                                {outcome}
+                                {verdicts}
                                 {doubts}
                                 {rework}
                                 {report}

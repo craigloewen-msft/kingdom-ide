@@ -165,9 +165,10 @@ fn QcDetail(item: WorkItem) -> impl IntoView {
             }
         }
     });
-    let why = match &item.state {
-        ItemState::Waiting(g) => g.why.clone(),
-        _ => String::new(),
+    let (reasons_needed, before) = match &item.state {
+        ItemState::Waiting(g) if g.reasons.is_empty() => (vec![g.why.clone()], g.before),
+        ItemState::Waiting(g) => (g.reasons.clone(), g.before),
+        _ => (Vec::new(), false),
     };
     let summary = item.delivered().map(str::to_string);
     let reasons = item.risk_reasons.clone();
@@ -185,7 +186,12 @@ fn QcDetail(item: WorkItem) -> impl IntoView {
                 <h2>{item.title.clone()}</h2>
                 <a class="btn sm right" href=href>"Open work order"</a>
             </div>
-            <div class="callout blue small">{why}</div>
+            <div class="callout blue small why-needed">
+                <b>{if before { "Asks before it builds:" } else { "Why this needs you:" }}</b>
+                <ul>
+                    {reasons_needed.into_iter().map(|r| view! { <li>{r}</li> }).collect_view()}
+                </ul>
+            </div>
             {reviewed.map(|run| view! { <ReviewPacket item=id_signal run=run/> })}
             <dl class="kv">
                 <dt>"Risk"</dt>
@@ -272,7 +278,7 @@ fn QcDetail(item: WorkItem) -> impl IntoView {
                     </Suspense>
                 </dd>
             </dl>
-            <VerdictBar id=id_signal/>
+            <VerdictBar id=id_signal before=before/>
         </div>
     }
 }

@@ -6,16 +6,19 @@
 //! the agent runs that do a stage's work ([`runs`]), the deterministic
 //! stations ([`executors`], [`ship`]), the leases that keep items from
 //! colliding over what they share ([`leases`]) and the loop that drives them
-//! all ([`engine`]).
+//! all ([`engine`]). After shipping, [`watch`] looks for escapes, and
+//! [`kaizen`] files and applies what the retro proposes.
 
 pub mod engine;
 pub mod executors;
 pub mod intake;
+pub mod kaizen;
 pub mod leases;
 pub mod lines;
 pub mod runs;
 pub mod ship;
 pub mod store;
+pub mod watch;
 
 #[cfg(test)]
 mod tests;

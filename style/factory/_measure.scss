@@ -1,0 +1,77 @@
+// Measuring and improving the factory: metrics, the shipped ledger, lines and
+// their earned autonomy, and standards & kaizen (M4).
+
+.factory-page {
+  .seg { gap: 4px; }
+  .seg .btn.on, .btn.sm.on { border-color: var(--amber); color: var(--amber); background: var(--amber-soft); }
+  .t td.no, .no { color: var(--red); }
+  .grow { flex: 1; }
+  input.grow, .line-settings input, .line-settings select, .project-pick select, .raw-line textarea {
+    font: inherit;
+    color: var(--text);
+    background: var(--panel-2, var(--panel));
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 5px 8px;
+  }
+  h2.section { margin: 22px 0 10px; }
+  .section-head { margin-top: 8px; align-items: center; }
+  .section-head h2.section { margin: 14px 0 10px; }
+  pre { white-space: pre-wrap; word-break: break-word; font-family: var(--mono); font-size: 12px; margin: 6px 0; color: var(--muted); }
+  details summary { cursor: pointer; color: var(--muted); padding: 3px 0; }
+
+  // ---------- metrics ----------
+  .kpi.alarm { border-color: var(--red); }
+  .kpi.alarm .value { color: var(--red); }
+  .stream { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
+  .stream-row { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; align-items: baseline; }
+  .stream-row .bar { grid-column: 1 / -1; }
+  .pchart { width: 100%; height: 170px; margin-top: 8px; background: var(--panel-2); border-radius: 6px; }
+  .pchart path { fill: none; vector-effect: non-scaling-stroke; }
+  .pchart .limit { stroke: var(--red); stroke-dasharray: 4 3; opacity: .6; }
+  .pchart .center { stroke: var(--faint); stroke-dasharray: 2 3; }
+  .pchart .yield { stroke: var(--green); stroke-width: 2; }
+  .pchart circle { fill: var(--green); }
+  .pchart circle.out { fill: var(--red); }
+  .causes { margin: 6px 0 0; padding-left: 18px; }
+
+  // ---------- ledger ----------
+  .card.flush { padding: 0; overflow: hidden; }
+  .ledger-table { width: 100%; }
+  .ledger-table td { vertical-align: top; }
+  .ledger-table tr.escaped td:first-child { box-shadow: inset 3px 0 0 var(--red); }
+  .ledger-table tr.escape-form td { background: var(--red-soft); }
+
+  // ---------- lines ----------
+  .line-card { margin-bottom: 14px; }
+  .line-card .line-head { align-items: baseline; margin-bottom: 6px; }
+  .line-card .pipeline { margin-bottom: 12px; }
+  .autonomy-panel { display: flex; flex-direction: column; gap: 8px; }
+  .autonomy-panel .autonomy span.below { color: var(--green); border-color: var(--green-soft); }
+  .autonomy-panel .level-name { font-size: 16px; font-weight: 600; }
+  .autonomy-panel p { margin: 0; }
+  .bar-to-next { display: flex; flex-direction: column; gap: 8px; }
+  .missing { margin: 0; padding-left: 18px; color: var(--muted); }
+  .line-settings { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; align-content: start; }
+  .line-settings label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); }
+  .line-settings .row, .line-settings p { grid-column: 1 / -1; margin: 0; }
+  .raw-line { margin-top: 12px; }
+  .raw-line textarea { width: 100%; resize: vertical; margin: 6px 0; }
+
+  // ---------- standards ----------
+  .proposals { display: flex; flex-direction: column; gap: 10px; }
+  .proposal { display: flex; flex-direction: column; gap: 8px; }
+  .proposal p { margin: 0; }
+  .proposal.closed { opacity: .7; }
+  .proposal .evidence { margin: 0; padding-left: 18px; }
+  .recipe-steps { margin: 6px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 14px; }
+  .recipe-steps .bar { margin: 6px 0; }
+  .recipe .side { display: flex; flex-direction: column; gap: 14px; }
+  .recipe .side .card + .card { margin-top: 0; }
+  .recipe pre { max-height: 320px; overflow-y: auto; }
+  .chip { font-family: var(--mono); font-size: 11px; padding: 1px 6px; border-radius: 4px; background: var(--panel-3); }
+  tr.guidance-body td { padding-top: 0; }
+
+  // ---------- QC ----------
+  .why-needed ul { margin: 4px 0 0; padding-left: 18px; }
+}

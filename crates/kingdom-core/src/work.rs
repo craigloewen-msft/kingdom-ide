@@ -93,10 +93,71 @@ impl Size {
 }
 
 /// Why an item is waiting on a person.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Gate {
     /// In the user's words: "This line reviews every item", "HIGH risk".
+    /// Every reason, run together.
     pub why: String,
+    /// Each reason on its own, for the QC packet's list.
+    #[serde(default)]
+    pub reasons: Vec<String>,
+    /// Waiting for the go-ahead *before* its stage starts (an L0 line),
+    /// rather than for a verdict on finished work.
+    #[serde(default)]
+    pub before: bool,
+}
+
+impl Gate {
+    pub fn new(why: impl Into<String>) -> Self {
+        let why = why.into();
+        Self {
+            reasons: vec![why.clone()],
+            why,
+            before: false,
+        }
+    }
+}
+
+/// A verdict given at QC, kept so the line's first-pass yield can be read
+/// back without parsing the trail.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QcVerdict {
+    #[serde(default)]
+    pub at: Option<Timestamp>,
+    pub verdict: Verdict,
+}
+
+/// What became of shipped work once it was out (SPEC §9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WatchOutcome {
+    /// Shipped and inside its watch window.
+    Watching { until: Option<Timestamp> },
+    /// The window closed with nothing wrong.
+    Verified { at: Option<Timestamp> },
+    /// Something went wrong after it shipped: reverted, its issue reopened,
+    /// the base branch's CI went red on it, or the user said so.
+    Escaped {
+        at: Option<Timestamp>,
+        signal: String,
+    },
+}
+
+impl WatchOutcome {
+    pub fn label(&self) -> &'static str {
+        match self {
+            WatchOutcome::Watching { .. } => "Watching",
+            WatchOutcome::Verified { .. } => "Verified",
+            WatchOutcome::Escaped { .. } => "Escaped",
+        }
+    }
+
+    pub fn key(&self) -> &'static str {
+        match self {
+            WatchOutcome::Watching { .. } => "watching",
+            WatchOutcome::Verified { .. } => "verified",
+            WatchOutcome::Escaped { .. } => "escaped",
+        }
+    }
 }
 
 /// Where an item is in its life. The stage it is at is [`WorkItem::stage`].
@@ -402,6 +463,19 @@ pub struct WorkItem {
     /// "tcp:3000, held by WO-2".
     #[serde(default)]
     pub waiting_on: Option<String>,
+    /// Every verdict given at QC, oldest first.
+    #[serde(default)]
+    pub verdicts: Vec<QcVerdict>,
+    /// What became of it after it shipped.
+    #[serde(default)]
+    pub outcome: Option<WatchOutcome>,
+    /// On an L0 line, the stage the user said may start: the go-ahead is
+    /// for that stage, once.
+    #[serde(default)]
+    pub cleared: Option<usize>,
+    /// When it shipped, finished or was scrapped.
+    #[serde(default)]
+    pub finished_at: Option<Timestamp>,
     #[serde(default)]
     pub created_at: Option<Timestamp>,
     #[serde(default)]
@@ -448,12 +522,25 @@ impl WorkItem {
             waived: Vec::new(),
             isolation: None,
             waiting_on: None,
+            verdicts: Vec::new(),
+            outcome: None,
+            cleared: None,
+            finished_at: None,
             created_at: at,
             updated_at: at,
         };
         let note = format!("Opened on the {} line.", item.line.name);
         item.log(at, TrailKind::Created, note);
         item
+    }
+
+    /// When it settled; for an item written before that was recorded, its
+    /// last update.
+    pub fn finished(&self) -> Option<Timestamp> {
+        if !self.state.is_settled() {
+            return None;
+        }
+        self.finished_at.or(self.updated_at)
     }
 
     pub fn log(&mut self, at: Option<Timestamp>, kind: TrailKind, note: impl Into<String>) {
@@ -593,7 +680,7 @@ mod tests {
             .iter()
             .position(|s| s.kind == StageKind::Qc)
             .unwrap();
-        item.state = ItemState::Waiting(Gate { why: "x".into() });
+        item.state = ItemState::Waiting(Gate::new("x"));
         item.risk = risk;
         item.checks = vec![CheckResult {
             name: "tests".into(),
@@ -655,9 +742,7 @@ mod tests {
             Pipeline::bug_fix(),
             Some(Timestamp(5)),
         );
-        item.state = ItemState::Waiting(Gate {
-            why: "This line reviews every item.".into(),
-        });
+        item.state = ItemState::Waiting(Gate::new("This line reviews every item."));
         item.pending_effect = Some(Effect::Ship {
             stage: 4,
             attempt: 1,

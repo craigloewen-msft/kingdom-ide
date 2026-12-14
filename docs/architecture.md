@@ -49,6 +49,14 @@ crates/
                     queues behind them (LeaseBook). Pure
     plant.rs        What the plant screen shows: machine, slots, leases,
                     isolation by line. Pure
+    autonomy.rs     Whether an item needs a person (review_need, with EVERY
+                    reason), a line's track record, and whether it has
+                    earned the next level (promotion). Pure
+    metrics.rs      Throughput, lead time, first-pass yield and its p-chart,
+                    escapes, cost, the value stream -- from items. Pure
+    kaizen.rs       KaizenProposal and the deterministic retro that files
+                    them, each with its evidence. Pure
+    charter.rs      .factory/charter.md, and its sensitive-path globs. Pure
     sample.rs       Placeholder starter plans
     mockdata/       The Proving Grounds: synthetic fixtures, in Rust.
                     fixtures.rs is THE FAKE DATA
@@ -92,7 +100,12 @@ crates/
                     machine), check seats and merge queues, with patience
       store.rs      items/WO-n.json and events.jsonl in the profile
       lines.rs      Lines from .factory/lines/*.toml, ~/.factory/lines/,
-                    then the built-ins
+                    then the built-ins; edits always land in the project's
+                    own file (copied first), through toml_edit
+      watch.rs      Watching shipped work for escapes: a revert, its issue
+                    reopened, red CI. gh failing is never a signal
+      kaizen.rs     Filing, applying and dismissing kaizen proposals; the
+                    daily and after-escape retro
       intake.rs     Requests: sources from ~/.factory/sources.toml polled
                     through gh, a one-shot triage call per request, and
                     dispatch onto a line (or "needs you")
@@ -150,8 +163,8 @@ crates/
     app.rs          Shell, routes, shared UI state
     components/     factory/ (the shell: brand, top bar with the project
                     filter, left nav; the floor; intake; QC; the andon and
-                    its remedy bar; the plant; badges;
-                    placeholders for screens not yet built), prompt_bar.rs, conversation.rs
+                    its remedy bar; the plant; badges; metrics; the shipped
+                    ledger; lines; standards & kaizen), prompt_bar.rs, conversation.rs
                     (a work order's page),
                     pull_requests.rs (`/pulls`: open pull requests and asking
                     for a review), review_report.rs (the findings card),
@@ -637,6 +650,7 @@ he opened:
     requests/RQ-n.json           one document per request intake took in
     events.jsonl                 every item transition, appended
     evidence/WO-n/               check logs, kept after the worktree goes
+    kaizen/K-n.json              one document per kaizen proposal
     archive/<plan-id>.patch      the work an archived plan set aside
   realms/<name>/                 the proving grounds
 ```

@@ -19,12 +19,16 @@
 //!
 //! See `AGENTS.md` at the repository root for the philosophy behind this.
 
+pub mod autonomy;
+pub mod charter;
 pub mod discussion;
 pub mod flow;
 pub mod guards;
 pub mod ids;
 pub mod intake;
+pub mod kaizen;
 pub mod lease;
+pub mod metrics;
 pub mod mockdata;
 pub mod model;
 pub mod naming;
@@ -40,6 +44,7 @@ pub mod services;
 pub mod stop;
 pub mod work;
 
+pub use autonomy::{Bar, Promotion, ReviewReason, TrackRecord};
 pub use discussion::{
     discussion_brief, Discussion, DiscussionDelta, ReviewThread, SubmittedReview, ThreadComment,
 };
@@ -48,7 +53,9 @@ pub use intake::{
     Decision, External, IntakeOverview, Request, RequestId, RequestState, SourceCard, SourceKind,
     SourceSpec, SourcesFile, TriageReport, Trust,
 };
+pub use kaizen::{Change, KaizenProposal, KaizenState};
 pub use lease::{Grant, Held, LeaseBook, LeaseMode, Leased};
+pub use metrics::Metrics;
 pub use model::*;
 pub use permissions::*;
 pub use pipeline::{

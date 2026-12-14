@@ -495,7 +495,7 @@ mod tests {
         assert!(over_budget(&item, Timestamp(40 * minute)).is_none());
 
         // Waiting on a person is not the factory's time.
-        item.state = ItemState::Waiting(crate::work::Gate { why: "QC".into() });
+        item.state = ItemState::Waiting(crate::work::Gate::new("QC"));
         assert!(over_budget(&item, Timestamp(90 * minute)).is_none());
 
         item.state = ItemState::Queued;

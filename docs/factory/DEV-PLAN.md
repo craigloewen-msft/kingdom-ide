@@ -378,6 +378,87 @@ its own improvements.*
 **Demo:** after a few days of realm traffic: yield chart, a promotion proposal
 for Bug fix → L3, a kaizen diff to AGENTS.md from repeated rework notes.
 
+**Status:** done. `factory::tests` covers these end to end:
+
+- an L0 line that waits for a go-ahead before it builds
+- a reverted ship that escapes and lowers its line
+- kaizen proposals that change nothing until approved
+
+Pure table tests in `kingdom-core` cover `autonomy`, `metrics`, `kaizen`,
+`charter` and `pipeline.to_toml`. Every screen was also driven in the
+browser: verdict, escape, metrics, a line edit, a refused raise, and
+acknowledging a demotion. Where it differs from the steps above:
+
+- **Metrics (M4.1, M4.2).** `metrics::compute` reads the items (trails,
+  verdicts, costs, outcomes), not `events.jsonl`, so every figure traces back
+  to orders.
+  - "QC minutes" became a "waiting on you" step in the value stream. How long
+    a review takes is not a factory measure.
+  - The control chart is a p-chart of first-pass yield, with 3σ limits from
+    the 60 days before each day. A day outside its limits names a likely
+    cause when the data shows one (the build model changed).
+  - The screen has 7/30/90-day windows, six KPIs, a by-line table and a
+    by-build-model table.
+- **Autonomy and review need (M4.3, M4.4).** `autonomy::review_need` returns
+  *every* reason that applies, and QC and the order page show them:
+  - HIGH risk
+  - a line gate set to `always`
+  - level L0–L2
+  - MED risk at L3
+  - doubts: a check that could not run, a waived repro
+  - guard warnings
+  - the audit sample
+
+  Some steps work differently:
+  - Sampling is every Nth finished item on the line, not a hash. It is just
+    as deterministic.
+  - There are no judge or flaky-retry reasons, because the judge (M3.4) is
+    deferred and checks are not retried.
+  - L0 stops before Build for a go-ahead (`Gate.before`), shown as "Start
+    the build".
+  - L1 is reviewed like L2 until proposals-without-a-build land in M5.
+- **Watch (M4.5).** `factory/watch.rs` watches every shipped item for its
+  line's window (48h by default) for:
+  - a revert commit
+  - the item's issue reopened after it shipped
+  - red CI on the landed commit
+
+  An escape lowers the line one level in that project, files a **Demoted**
+  proposal and runs the retro. An escape on an L0 line lowers nothing.
+  - `gh` failing is never a signal.
+  - A clean window marks the work verified.
+  - The ledger's **Report escape** covers escapes no signal can see.
+  - Escape and watch-close amendments are not written to `events.jsonl`.
+- **Ledger (M4.6).** All, Watching and Escaped, newest first, with how each
+  shipped, its QC verdicts, cost, lead time and outcome.
+- **Lines (M4.7).** Shows the pipeline, the L0–L4 ladder with progress to
+  the next level, a settings form and a raw TOML editor.
+  - Every edit goes to the project's own `.factory/lines/<id>.toml`, through
+    `toml_edit` so comments survive. A built-in or profile line is copied
+    there first.
+  - Autonomy can only be *lowered* here. The server refuses a raise from the
+    form or the raw editor alike.
+  - Lines and Standards are per project. With "All projects" selected, the
+    page shows its own project picker.
+- **Promotion (M4.8).** The retro proposes a raise once `track_record` meets
+  the `Bar`: 30 finished items, 90% first-pass acceptance and 14 days
+  without an escape. Approving the proposal is the only way a level goes up.
+- **Standards and kaizen (M4.9).** `.factory/charter.md` is prose for
+  agents, and its `## Sensitive paths` globs make a change HIGH risk.
+  - The agent recipe shows exactly what a stage reads: base, guidance files
+    (used, duplicate or over the limit), charter and stage briefs.
+  - The retro is deterministic, not a model. It runs once a day per project,
+    after every escape, and on demand. Its rules:
+    - collisions on a shared line → isolation
+    - repeated QC notes → guidance
+    - weakened tests twice → a rule
+    - a line at the bar → promotion
+  - The retro quotes only the user's own QC notes, never request text, and
+    never cites an order twice for one rule.
+  - Applying a **Guidance** proposal opens a work order on the Small change
+    line rather than editing the file.
+  - Proposals live in `<drawer>/kaizen/K-n.json`.
+
 ---
 
 ## M5: Scale out

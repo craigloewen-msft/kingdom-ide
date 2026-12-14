@@ -264,6 +264,10 @@ pub struct Stage {
     /// Extra words for this station's agent, after its standard brief.
     #[serde(default)]
     pub instructions: Option<String>,
+    /// For a watch stage: how long shipped work is watched, as written --
+    /// `48h`, `2d`, `90m`.
+    #[serde(default)]
+    pub window: Option<String>,
 }
 
 impl Stage {
@@ -275,6 +279,7 @@ impl Stage {
             gate: GatePolicy::default(),
             checks: Vec::new(),
             instructions: None,
+            window: None,
         }
     }
 
@@ -475,6 +480,91 @@ impl Pipeline {
         (0..=end).rev().find(|&i| self.stages[i].kind.builds())
     }
 
+    /// How long shipped work on this line is watched for escapes, in
+    /// milliseconds: its watch stage's window, or [`DEFAULT_WATCH`].
+    pub fn watch_window(&self) -> i64 {
+        self.stages
+            .iter()
+            .find(|s| s.kind == StageKind::Watch)
+            .and_then(|s| s.window.as_deref())
+            .and_then(parse_window)
+            .unwrap_or(DEFAULT_WATCH)
+    }
+
+    /// The line as a line file, for writing a built-in out to a project so it
+    /// can be changed. [`Pipeline::from_toml`] reads it back to the same line.
+    pub fn to_toml(&self) -> String {
+        let mut out = String::new();
+        let mut put = |key: &str, value: String| out.push_str(&format!("{key} = {value}\n"));
+        put("name", quote(&self.name));
+        put("accepts", list(self.accepts.iter().map(|a| quote(a))));
+        put("autonomy", self.autonomy.0.to_string());
+        put(
+            "isolation",
+            quote(match self.isolation {
+                Isolation::Shared => "shared",
+                Isolation::Isolated => "isolated",
+                Isolation::Sealed => "sealed",
+            }),
+        );
+        if !self.ports.is_empty() {
+            put("ports", list(self.ports.iter().map(u16::to_string)));
+        }
+        let mut budget = Vec::new();
+        if let Some(usd) = self.budget.usd {
+            budget.push(format!("usd = {usd:?}"));
+        }
+        if let Some(m) = self.budget.wall_minutes {
+            budget.push(format!("wall_minutes = {m}"));
+        }
+        if !budget.is_empty() {
+            put("budget", format!("{{ {} }}", budget.join(", ")));
+        }
+        put("repair_loops", self.repair_loops.to_string());
+        put("sample_every", self.sample_every.to_string());
+        if let Some(wip) = self.wip {
+            put("wip", wip.to_string());
+        }
+        put(
+            "auto_dispatch",
+            quote(match self.auto_dispatch {
+                crate::work::Risk::Low => "low",
+                crate::work::Risk::Medium => "med",
+                crate::work::Risk::High => "high",
+            }),
+        );
+        for stage in &self.stages {
+            out.push_str("\n[[stage]]\n");
+            out.push_str(&format!("kind = {}\n", quote(stage.kind.key())));
+            if let Some(model) = &stage.model {
+                out.push_str(&format!("model = {}\n", quote(model)));
+            }
+            if stage.permissions != stage.kind.default_permissions() {
+                out.push_str(&format!(
+                    "permissions = {}\n",
+                    quote(permissions_key(stage.permissions))
+                ));
+            }
+            if stage.kind == StageKind::Qc && stage.gate != GatePolicy::default() {
+                out.push_str(&format!("gate = {}\n", quote(stage.gate.key())));
+            }
+            if !stage.checks.is_empty() {
+                let checks = stage.checks.iter().map(|c| match &c.cmd {
+                    None => quote(&c.name),
+                    Some(cmd) => format!("{{ name = {}, cmd = {} }}", quote(&c.name), quote(cmd)),
+                });
+                out.push_str(&format!("checks = {}\n", list(checks)));
+            }
+            if let Some(text) = &stage.instructions {
+                out.push_str(&format!("instructions = {}\n", quote(text)));
+            }
+            if let Some(window) = &stage.window {
+                out.push_str(&format!("window = {}\n", quote(window)));
+            }
+        }
+        out
+    }
+
     /// Parses a line file. `id` is the file stem and `file` the name used in
     /// errors.
     pub fn from_toml(
@@ -511,6 +601,57 @@ impl fmt::Display for LineError {
         } else {
             write!(f, "{}: {}: {}", self.file, self.field, self.message)
         }
+    }
+}
+
+/// How long shipped work is watched when its line does not say: two days.
+pub const DEFAULT_WATCH: i64 = 48 * 60 * 60 * 1000;
+
+/// Reads a watch window: a whole number and a unit, `m`, `h` or `d`.
+/// Milliseconds, or `None` for anything else.
+pub fn parse_window(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let unit = text.chars().last()?;
+    let n: i64 = text[..text.len() - unit.len_utf8()].trim().parse().ok()?;
+    let ms = match unit {
+        'm' => 60 * 1000,
+        'h' => 60 * 60 * 1000,
+        'd' => 24 * 60 * 60 * 1000,
+        _ => return None,
+    };
+    (n > 0).then(|| n * ms)
+}
+
+/// A TOML basic string.
+fn quote(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn list(items: impl Iterator<Item = String>) -> String {
+    format!("[{}]", items.collect::<Vec<_>>().join(", "))
+}
+
+fn permissions_key(p: Permissions) -> &'static str {
+    match p {
+        Permissions::ReadOnly => "read_only",
+        Permissions::Browse => "browse",
+        Permissions::Propose => "propose",
+        Permissions::Review => "review",
+        Permissions::Full => "full",
     }
 }
 
@@ -567,7 +708,6 @@ struct RawStage {
     #[allow(dead_code)]
     via: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
     window: Option<String>,
     #[serde(default)]
     #[allow(dead_code)]
@@ -720,6 +860,23 @@ impl RawLine {
                     },
                 })
                 .collect();
+            if let Some(window) = &raw.window {
+                if kind != StageKind::Watch {
+                    return Err(bad(
+                        at("window"),
+                        format!(
+                            "only a watch stage has a window, and this is {}",
+                            kind.key()
+                        ),
+                    ));
+                }
+                if parse_window(window).is_none() {
+                    return Err(bad(
+                        at("window"),
+                        format!("\"{window}\" is not a window; write it like 48h, 2d or 90m"),
+                    ));
+                }
+            }
             stages.push(Stage {
                 kind,
                 model: raw.model,
@@ -727,6 +884,7 @@ impl RawLine {
                 gate,
                 checks,
                 instructions: raw.instructions,
+                window: raw.window,
             });
         }
 
@@ -881,6 +1039,40 @@ signals = ["issue_reopened"]
         );
         assert_eq!(check.resolve(CityKind::Unknown), None);
         assert_eq!(Check::named("ci").resolve(CityKind::Rust), None);
+    }
+
+    #[test]
+    fn a_line_written_out_reads_back_the_same() {
+        let mut lines = Pipeline::built_ins();
+        let mut odd =
+            Pipeline::from_toml("bug", "bug.toml", SPEC_EXAMPLE, LineOrigin::BuiltIn).unwrap();
+        odd.stages[2].instructions = Some("Say \"why\",\n\tthen \\ stop.".into());
+        odd.wip = Some(2);
+        odd.auto_dispatch = crate::work::Risk::Low;
+        odd.stages[0].permissions = Permissions::Browse;
+        lines.push(odd);
+        for line in lines {
+            let text = line.to_toml();
+            let back = Pipeline::from_toml(&line.id, "x.toml", &text, LineOrigin::BuiltIn)
+                .unwrap_or_else(|e| panic!("{e}\n{text}"));
+            assert_eq!(back, line, "{text}");
+        }
+    }
+
+    #[test]
+    fn watch_windows_are_read() {
+        assert_eq!(parse_window("48h"), Some(DEFAULT_WATCH));
+        assert_eq!(parse_window("2d"), Some(DEFAULT_WATCH));
+        assert_eq!(parse_window("90m"), Some(90 * 60 * 1000));
+        for bad in ["", "h", "0h", "-2h", "2w", "two days"] {
+            assert_eq!(parse_window(bad), None, "{bad}");
+        }
+        let line =
+            Pipeline::from_toml("bug", "bug.toml", SPEC_EXAMPLE, LineOrigin::BuiltIn).unwrap();
+        assert_eq!(line.watch_window(), DEFAULT_WATCH);
+        let text = "name = \"x\"\n[[stage]]\nkind = \"watch\"\nwindow = \"soon\"\n";
+        let err = Pipeline::from_toml("x", "x.toml", text, LineOrigin::BuiltIn).unwrap_err();
+        assert_eq!(err.field, "stage[0].window");
     }
 
     #[test]

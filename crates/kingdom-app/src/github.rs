@@ -445,6 +445,11 @@ async fn gh(cwd: &Path, args: &[&str]) -> Result<String, String> {
     gh_with(cwd, args, None).await
 }
 
+/// [`gh`], for the factory's watch on shipped work.
+pub(crate) async fn gh_text(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    gh(cwd, args).await
+}
+
 /// [`gh`], with `input` fed to its stdin (for `--input -`).
 async fn gh_with(cwd: &Path, args: &[&str], input: Option<&[u8]>) -> Result<String, String> {
     use tokio::io::AsyncWriteExt as _;
