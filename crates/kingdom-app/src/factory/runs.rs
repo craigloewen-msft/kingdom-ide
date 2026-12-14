@@ -157,7 +157,7 @@ pub fn stage_prompt(item: &WorkItem, stage: usize, attempt: u32, charter: Option
         item.id,
         item.title,
         s.kind.label(),
-        s.kind.brief()
+        item.line.brief(s.kind)
     );
     if let Some(extra) = s.instructions.as_deref().filter(|t| !t.trim().is_empty()) {
         out.push_str("\n\n");

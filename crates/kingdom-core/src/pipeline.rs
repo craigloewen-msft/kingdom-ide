@@ -482,14 +482,22 @@ impl Pipeline {
             &["pr"],
             vec![
                 Stage::of(StageKind::Triage),
-                Stage::of(StageKind::Spec),
-                Stage::of(StageKind::Qc).gated(GatePolicy::Always),
                 Stage::of(StageKind::Review),
                 Stage::of(StageKind::Qc).gated(GatePolicy::Always),
             ],
         );
         line.autonomy = Autonomy(1);
         line
+    }
+
+    /// The brief for `kind` on this line. A pull request's review differs
+    /// from a feature's: its findings go to the user, not back to a builder.
+    pub fn brief(&self, kind: StageKind) -> &'static str {
+        if kind == StageKind::Review && self.needs_pull_request() {
+            PR_REVIEW_BRIEF
+        } else {
+            kind.brief()
+        }
     }
 
     pub fn built_ins() -> Vec<Pipeline> {
@@ -969,6 +977,16 @@ pub fn layered(layers: Vec<Vec<Pipeline>>) -> Vec<Pipeline> {
     out
 }
 
+/// The Review brief on a pull-request line: the user's three steps, in the
+/// order the review remit asks for them, ending in a report for QC.
+pub const PR_REVIEW_BRIEF: &str =
+    "Review this pull request. First say what it claims to do. Then test \
+     that claim: build and run it, and if anything a browser can show changed, walk that \
+     workflow with `browser_test`; otherwise exercise it however it can be run, and run its \
+     tests. Then read the code for bugs, risks and missing tests. File your findings and \
+     suggested comments with `submit_review`: the user reviews them at quality control. \
+     Nothing is sent back to be fixed from here.";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -995,7 +1013,11 @@ mod tests {
     /// ships then needs QC again only when policy says so.
     #[test]
     fn every_built_in_line_is_specified_and_approved_before_work() {
-        for line in Pipeline::built_ins() {
+        // A pull request's job is fixed -- review it -- so it has no spec.
+        for line in Pipeline::built_ins()
+            .into_iter()
+            .filter(|l| !l.needs_pull_request())
+        {
             let kinds: Vec<StageKind> = line.stages.iter().map(|s| s.kind).collect();
             assert_eq!(
                 &kinds[..3],
@@ -1206,6 +1228,19 @@ signals = ["issue_reopened"]
         assert_eq!(pr.id, "pr-review");
         assert!(!pr.builds(), "it only reads; the fix is begun from QC");
         assert!(pr.stages.iter().all(|s| s.kind != StageKind::Ship));
+        let kinds: Vec<_> = pr.stages.iter().map(|s| s.kind).collect();
+        assert_eq!(
+            kinds,
+            [StageKind::Triage, StageKind::Review, StageKind::Qc],
+            "no spec to approve: the review runs, then the user sees it"
+        );
+        assert!(pr.brief(StageKind::Review).contains("browser_test"));
+        assert!(pr.brief(StageKind::Review).contains("submit_review"));
+        assert!(!pr.brief(StageKind::Review).contains("`fixes`"));
+        assert_eq!(
+            Pipeline::feature().brief(StageKind::Review),
+            StageKind::Review.brief()
+        );
         assert!(pr
             .stages
             .iter()

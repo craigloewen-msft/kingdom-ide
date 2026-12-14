@@ -1166,7 +1166,10 @@ mod tests {
 
     #[test]
     fn every_line_stops_for_its_proposal_and_takes_changes_back_to_spec() {
-        for line in Pipeline::built_ins() {
+        for line in Pipeline::built_ins()
+            .into_iter()
+            .filter(|l| !l.needs_pull_request())
+        {
             let i = at_spec_gate(line);
             let i = go(
                 &i,

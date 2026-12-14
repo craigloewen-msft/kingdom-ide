@@ -1966,10 +1966,19 @@ mod tests {
     /// [`repo_with_a_pull_request`], with the pull request's branch also on
     /// the remote under its own name, as GitHub has it -- which is what a fix
     /// is pushed to. Returns the bare remote's path too.
+    /// Git in a bare repository, named with `--git-dir` so a user's
+    /// `safe.bareRepository=explicit` does not refuse it.
+    async fn git_bare(repo: &Path, args: &[&str]) -> Result<String, WorktreeError> {
+        let dir = format!("--git-dir={}", repo.display());
+        let mut all = vec![dir.as_str()];
+        all.extend_from_slice(args);
+        git(repo.parent().unwrap(), &all).await
+    }
+
     async fn repo_with_a_pushable_pull_request() -> (tempfile::TempDir, String, PathBuf) {
         let (dir, sha) = repo_with_a_pull_request().await;
         let remote = dir.path().join(".remote.git");
-        git(&remote, &["update-ref", "refs/heads/author", &sha])
+        git_bare(&remote, &["update-ref", "refs/heads/author", &sha])
             .await
             .unwrap();
         (dir, sha, remote)
@@ -2058,7 +2067,7 @@ mod tests {
         };
         assert_eq!((number, branch.as_str()), (7, "author"));
 
-        let tip = git(&remote, &["rev-parse", "refs/heads/author"])
+        let tip = git_bare(&remote, &["rev-parse", "refs/heads/author"])
             .await
             .unwrap();
         assert_eq!(
@@ -2067,7 +2076,7 @@ mod tests {
             "the pull request's branch holds the fix"
         );
         assert_eq!(
-            git(&remote, &["log", "--format=%s", "-2", "author"])
+            git_bare(&remote, &["log", "--format=%s", "-2", "author"])
                 .await
                 .unwrap(),
             "Fix #7: Add login\nAdd login\n",
@@ -2119,7 +2128,10 @@ mod tests {
             "GitHub's words: {why}"
         );
         assert_eq!(
-            git(&remote, &["rev-parse", "author"]).await.unwrap().trim(),
+            git_bare(&remote, &["rev-parse", "author"])
+                .await
+                .unwrap()
+                .trim(),
             sha,
             "nothing reached the branch"
         );
@@ -2148,7 +2160,10 @@ mod tests {
         };
         assert!(why.contains("Allow edits by maintainers"), "{why}");
         assert_eq!(
-            git(&remote, &["rev-parse", "author"]).await.unwrap().trim(),
+            git_bare(&remote, &["rev-parse", "author"])
+                .await
+                .unwrap()
+                .trim(),
             sha
         );
     }
@@ -2174,7 +2189,7 @@ mod tests {
             "clean"
         );
         assert_eq!(
-            git(&remote, &["log", "--format=%s", "-3", "author"])
+            git_bare(&remote, &["log", "--format=%s", "-3", "author"])
                 .await
                 .unwrap(),
             "Fix #7\nedit docs.md\nAdd login\n"
@@ -2191,7 +2206,7 @@ mod tests {
         let worktree = PathBuf::from(&workspace.path);
         commit(&worktree, "login.rs", "fn login(mine: &str) {}").await;
         push_to_the_pull_request(root, &remote, "login.rs", "fn login(theirs: u8) {}").await;
-        let theirs = git(&remote, &["rev-parse", "author"]).await.unwrap();
+        let theirs = git_bare(&remote, &["rev-parse", "author"]).await.unwrap();
 
         let Finish::Diverged(why) = merge(root, &workspace, "Fix #7").await.unwrap() else {
             panic!("a conflicting move must be a divergence");
@@ -2201,7 +2216,7 @@ mod tests {
             "{why}"
         );
         assert_eq!(
-            git(&remote, &["rev-parse", "author"]).await.unwrap(),
+            git_bare(&remote, &["rev-parse", "author"]).await.unwrap(),
             theirs
         );
         let rebasing = git(&worktree, &["rev-parse", "--git-path", "rebase-merge"])
