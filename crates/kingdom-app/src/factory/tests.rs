@@ -1059,3 +1059,28 @@ async fn open_pull_requests_arrive_without_any_sources_configured() {
         "the open pull request is taken in"
     );
 }
+
+#[test]
+fn the_ship_recheck_runs_each_check_once() {
+    let mut line = Pipeline::bug_fix();
+    let mut build = Stage::of(StageKind::Build);
+    build.checks = vec![Check::named("tests")];
+    let mut verify = Stage::of(StageKind::Verify);
+    verify.checks = vec![
+        Check::named("tests"),
+        Check::command("lint", "cargo clippy"),
+        Check::command("clippy again", "cargo clippy"),
+    ];
+    line.stages = vec![build, verify, Stage::of(StageKind::Ship)];
+    let mut item = WorkItem::new(
+        WorkItemId::new("WO-1"),
+        CityId::new("c1"),
+        "one check",
+        line,
+        None,
+    );
+    item.repro = Some("cargo test repro".into());
+    let stage = super::executors::checks_before_ship(&item).expect("there are checks");
+    let names: Vec<_> = stage.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["tests", "lint", super::executors::REPRO_CHECK]);
+}

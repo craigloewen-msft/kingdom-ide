@@ -224,6 +224,20 @@ pub fn note_waiting(id: &WorkItemId, waiting_on: Option<String>) {
     }
 }
 
+/// Records what an item's station is doing for it right now, for the floor
+/// and the item page. Not an event, like [`note_waiting`].
+pub fn note_doing(id: &WorkItemId, doing: Option<String>) {
+    let Ok(mut k) = lock() else { return };
+    let root = std::path::PathBuf::from(&k.root);
+    if let Some(item) = k.items.iter_mut().find(|i| &i.id == id) {
+        if item.doing != doing {
+            item.doing = doing;
+            let saved = item.clone();
+            let _ = store::save(&root, &saved);
+        }
+    }
+}
+
 fn claim(root: &str, id: &WorkItemId) -> bool {
     in_flight().insert((root.to_string(), id.clone()))
 }

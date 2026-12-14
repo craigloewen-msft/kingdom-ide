@@ -649,6 +649,7 @@ pub fn close_watch(item: &WorkItem, now: Timestamp) -> Option<WorkItem> {
 fn stop(item: &mut WorkItem, why: String, kind: StopKind, at: Option<Timestamp>) {
     item.pending_effect = None;
     item.waiting_on = None;
+    item.doing = None;
     item.log(at, TrailKind::Stopped, why.clone());
     if let Some(entry) = item.trail.last_mut() {
         entry.stop = Some(kind);
@@ -706,6 +707,7 @@ fn apply_remedy(
     }
     next.pending_effect = None;
     next.waiting_on = None;
+    next.doing = None;
     match remedy.kind {
         RemedyKind::Retry => {
             next.log(at, TrailKind::Remedied, format!("{}.", offered.label));

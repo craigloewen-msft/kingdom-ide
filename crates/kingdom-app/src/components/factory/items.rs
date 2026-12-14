@@ -103,6 +103,9 @@ pub(crate) fn whereabouts(item: &WorkItem) -> String {
             "{stage}: waiting on {}",
             item.waiting_on.as_deref().unwrap_or_default()
         ),
+        ItemState::Running if item.doing.is_some() => {
+            format!("{stage}: {}", item.doing.as_deref().unwrap_or_default())
+        }
         ItemState::Running if item.attempts > 1 => {
             format!("{stage}, attempt {}", item.attempts)
         }

@@ -225,17 +225,23 @@ fn sanitise(name: &str) -> String {
         .collect()
 }
 
-/// Every check the item's line runs before it ships, for the re-check at the
-/// ship station: the same checks, on the commit that will land.
+/// The one re-check at the ship station: every distinct check the item's
+/// line runs, once each, on the commit that will land. A check two stages
+/// both name (`tests` at build and at verify) runs once, not twice.
 pub fn checks_before_ship(item: &WorkItem) -> Option<Stage> {
-    let checks: Vec<_> = item
+    let mut checks: Vec<Check> = Vec::new();
+    for check in item
         .line
         .stages
         .iter()
-        .filter(|s| !s.checks.is_empty())
-        .flat_map(|s| s.checks.clone())
+        .flat_map(|s| s.checks.iter().cloned())
         .chain(repro_check(item))
-        .collect();
+    {
+        let same = |c: &Check| c.name == check.name || (c.cmd.is_some() && c.cmd == check.cmd);
+        if !checks.iter().any(same) {
+            checks.push(check);
+        }
+    }
     (!checks.is_empty()).then(|| {
         let mut stage = Stage::of(kingdom_core::StageKind::Verify);
         stage.checks = checks;

@@ -65,6 +65,8 @@ pub async fn ship(item: &WorkItem, attempt: u32) -> Event {
         };
     }
 
+    let doing = |what: &str| super::engine::note_doing(&item.id, Some(what.to_string()));
+    doing("bringing the work onto the latest base");
     let message = commit_message(item);
     // Whether the base moved since the work was cut. If it did not, the commit
     // that lands is exactly the tree verify already passed, and running every
@@ -94,6 +96,11 @@ pub async fn ship(item: &WorkItem, attempt: u32) -> Event {
             Ok(b) => b,
             Err(why) => return Event::ShipRefused { why },
         };
+        let names: Vec<_> = stage.checks.iter().map(|c| c.name.as_str()).collect();
+        doing(&format!(
+            "ready-to-ship check: running {} on the latest base",
+            names.join(", ")
+        ));
         let results =
             super::executors::run_checks(&bench, &stage, &format!("ship-{attempt}")).await;
         if results.iter().any(|r| r.outcome == CheckOutcome::Failed) {
@@ -113,6 +120,7 @@ pub async fn ship(item: &WorkItem, attempt: u32) -> Event {
         }
     }
 
+    doing("landing the commit");
     crate::terminal::shutdown(&run);
     crate::namespaces::shutdown(&run);
 

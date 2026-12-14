@@ -529,6 +529,10 @@ pub struct WorkItem {
     /// "tcp:3000, held by WO-2".
     #[serde(default)]
     pub waiting_on: Option<String>,
+    /// What its station is doing for it right now, while it runs without an
+    /// agent to watch: "re-running tests on the latest base".
+    #[serde(default)]
+    pub doing: Option<String>,
     /// Every verdict given at QC, oldest first.
     #[serde(default)]
     pub verdicts: Vec<QcVerdict>,
@@ -592,6 +596,7 @@ impl WorkItem {
             waived: Vec::new(),
             isolation: None,
             waiting_on: None,
+            doing: None,
             verdicts: Vec::new(),
             outcome: None,
             cleared: None,
