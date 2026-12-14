@@ -284,18 +284,31 @@ fn default_priority() -> u8 {
 }
 
 impl TriageReport {
-    /// Reads a report out of a model's reply: the first JSON object in it,
-    /// with every field checked and clamped.
+    /// Reads a report out of a model's reply: the first JSON object in it that
+    /// parses as one, with every field checked and clamped. Prose around it,
+    /// braces in that prose and a fragment of the object ahead of it are all
+    /// skipped.
     pub fn from_reply(text: &str) -> Result<Self, String> {
-        let start = text
-            .find('{')
-            .ok_or("the reply held no JSON object".to_string())?;
-        let end = text
-            .rfind('}')
-            .filter(|e| *e > start)
-            .ok_or("the reply's JSON object was not closed".to_string())?;
-        let raw: RawReport =
-            serde_json::from_str(&text[start..=end]).map_err(|e| format!("bad report: {e}"))?;
+        let mut first_error = None;
+        let mut found = None;
+        for (start, _) in text.match_indices('{') {
+            let mut stream = serde_json::Deserializer::from_str(&text[start..]).into_iter();
+            match stream.next() {
+                Some(Ok(raw)) => {
+                    found = Some(raw);
+                    break;
+                }
+                Some(Err(e)) => {
+                    first_error.get_or_insert(e);
+                }
+                None => {}
+            }
+        }
+        let raw: RawReport = match (found, first_error) {
+            (Some(raw), _) => raw,
+            (None, Some(e)) => return Err(format!("bad report: {e}")),
+            (None, None) => return Err("the reply held no JSON object".into()),
+        };
         let size = match raw.size.trim().to_ascii_uppercase().as_str() {
             "S" => Size::S,
             "M" => Size::M,
@@ -647,6 +660,17 @@ mod tests {
             "{\"kind\":\"bug\",\"size\":\"huge\",\"risk\":\"low\",\"confidence\":1,\"line\":\"x\"}"
         )
         .is_err());
+    }
+
+    #[test]
+    fn a_fragment_of_the_report_ahead_of_it_does_not_sink_it() {
+        // A first-sentence summary cut inside the JSON, then the whole reply.
+        let body = "{\"kind\":\"question\",\"size\":\"S\",\"risk\":\"LOW\",\"confidence\":0.8,\
+                    \"line\":\"feature\",\"rationale\":\"It asks. It also {wants} a fix.\"}";
+        let reply = format!("{}\n{body}", &body[..body.find(". ").unwrap() + 1]);
+        let r = TriageReport::from_reply(&reply).unwrap();
+        assert_eq!(r.kind, "question");
+        assert_eq!(r.rationale, "It asks. It also {wants} a fix.");
     }
 
     #[test]

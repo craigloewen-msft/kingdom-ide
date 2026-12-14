@@ -627,8 +627,10 @@ async fn ask_model(
         .take_turn(&brief)
         .await
         .map_err(|e| format!("the triage model failed: {e}"))?;
+    // The body is the whole reply; the summary is only a prefix of it, which
+    // can end inside the JSON and so must not be read ahead of it.
     let text = match answer.reply {
-        Reply::Spoke(draft) => format!("{}\n{}", draft.summary, draft.body),
+        Reply::Spoke(draft) => draft.body,
         Reply::Acts(_) => return Err("the triage model tried to act instead of answering".into()),
     };
     let mut report = TriageReport::from_reply(&text)?;
