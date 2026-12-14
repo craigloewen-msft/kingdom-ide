@@ -6,7 +6,6 @@
 //! watch an item cross the floor.
 
 use crate::app::KingdomState;
-use kingdom_core::flow::FLOOR_STATIONS;
 use kingdom_core::{CheckOutcome, ItemState, StageKind, WorkItem};
 use leptos::prelude::*;
 
@@ -46,25 +45,6 @@ pub(crate) fn watch_items(state: KingdomState) {
 
     #[cfg(not(feature = "hydrate"))]
     let _ = state;
-}
-
-/// The floor column an item stands in, or `None` once it is settled.
-///
-/// Stage kinds the floor has no column for are drawn in their nearest
-/// neighbour's: a spec with triage, integration with build, watching with
-/// ship.
-pub(crate) fn station_of(item: &WorkItem) -> Option<StageKind> {
-    if item.state.is_settled() {
-        return None;
-    }
-    let kind = item.stage_kind()?;
-    Some(match kind {
-        StageKind::Spec => StageKind::Triage,
-        StageKind::Integrate => StageKind::Build,
-        StageKind::Watch => StageKind::Ship,
-        k if FLOOR_STATIONS.contains(&k) => k,
-        _ => StageKind::Build,
-    })
 }
 
 /// The card edge for an item's state, as the floor's `.unit` classes name it.
@@ -308,31 +288,6 @@ pub(crate) fn Stepper(item: Memo<Option<WorkItem>>) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kingdom_core::{CityId, Pipeline, WorkItemId};
-
-    fn item() -> WorkItem {
-        let line = Pipeline::built_ins()
-            .into_iter()
-            .find(|l| l.id == "change")
-            .unwrap();
-        WorkItem::new(
-            WorkItemId::numbered(1),
-            CityId::new("web"),
-            "Fix it",
-            line,
-            None,
-        )
-    }
-
-    #[test]
-    fn a_settled_item_leaves_the_floor() {
-        let mut i = item();
-        assert_eq!(station_of(&i), Some(StageKind::Triage));
-        i.state = ItemState::Scrapped {
-            reason: "no".into(),
-        };
-        assert_eq!(station_of(&i), None);
-    }
 
     #[test]
     fn a_date_reads_as_its_utc_day() {

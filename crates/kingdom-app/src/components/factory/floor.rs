@@ -5,63 +5,62 @@
 //! way of working, kept for the jobs that are a conversation rather than an
 //! order.
 
-use super::items::{filtered, station_of, ItemCard};
+use super::items::{filtered, ItemCard};
 use super::order::absorb;
 use super::{badge_for, project_href, rail_clock, since};
 use crate::app::KingdomState;
 use crate::components::conversation::clock;
 use crate::components::PromptBar;
-use kingdom_core::flow::FLOOR_STATIONS;
-use kingdom_core::{Attention, CityId, Plan, PlanStatus, StageKind, WorkItem};
+use kingdom_core::flow::{station_of, Station};
+use kingdom_core::{Attention, CityId, Plan, PlanStatus, Request, WorkItem};
 use leptos::prelude::*;
 
-/// Which column of the direct-conversations board a plan stands in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Column {
-    /// An agent is on it, or it is queued to be.
-    Working,
-    /// Waiting on the user's judgement: a proposal, findings, a finished draft.
-    Awaiting,
-    /// Stuck until the user does something: a question, or a failure.
-    Stopped,
-    /// Merged or set aside.
-    Settled,
-}
-
-/// Where `plan` stands, given what it wants of the user.
+/// The station a direct conversation stands at, or `None` once it is settled.
 ///
 /// Pure, so the rule is tested rather than eyeballed: a question outranks
-/// everything, because a plan parked on one is blocked whatever its status
-/// says.
-pub(crate) fn column_of(plan: &Plan, attention: Option<Attention>) -> Column {
+/// everything, because a plan parked on one needs the user whatever its
+/// status says.
+pub(crate) fn station_of_plan(plan: &Plan, attention: Option<Attention>) -> Option<Station> {
     match (attention, plan.status) {
-        (Some(Attention::Question), _) | (_, PlanStatus::Failed) => Column::Stopped,
-        (_, PlanStatus::Merged | PlanStatus::Archived) => Column::Settled,
-        (Some(_), _) | (_, PlanStatus::AwaitingReview) => Column::Awaiting,
-        (None, PlanStatus::Drafting) => Column::Working,
+        (Some(Attention::Question), _) | (_, PlanStatus::Failed) => Some(Station::QualityControl),
+        (_, PlanStatus::Merged | PlanStatus::Archived) => None,
+        (Some(Attention::Proposal), _) => Some(Station::Triage),
+        (Some(_), _) | (_, PlanStatus::AwaitingReview) => Some(Station::QualityControl),
+        (None, PlanStatus::Drafting) => Some(Station::Building),
     }
 }
 
-const COLUMNS: [(Column, &str, &str); 4] = [
-    (Column::Working, "Working", "An agent is on these now."),
-    (
-        Column::Awaiting,
-        "Awaiting you",
-        "Each is waiting for a decision only you can make.",
-    ),
-    (
-        Column::Stopped,
-        "Stopped",
-        "A question, or a failure. Nothing moves until you act.",
-    ),
-    (
-        Column::Settled,
-        "Shipped & set aside",
-        "Recent history. Older entries are in the ledger.",
-    ),
-];
+/// The station an open request stands at: triage, unless it is waiting on
+/// the user.
+fn station_of_request(request: &Request) -> Option<Station> {
+    match request.state {
+        kingdom_core::RequestState::NeedsYou { .. } => Some(Station::QualityControl),
+        ref s if s.is_open() => Some(Station::Triage),
+        _ => None,
+    }
+}
 
-/// How many settled plans the last column shows before it stops.
+/// What a station holds, under its name.
+fn station_blurb(station: Station) -> &'static str {
+    match station {
+        Station::Triage => "Issues, pull requests and requests being sorted and planned",
+        Station::Building => "An agent is reproducing, building and verifying",
+        Station::QualityControl => "Needs your judgement before it goes on",
+        Station::Ship => "The last check, and the merge queue",
+    }
+}
+
+/// The detail screens a station's header links to.
+fn station_links(station: Station) -> &'static [(&'static str, &'static str)] {
+    match station {
+        Station::Triage => &[("/intake", "Intake"), ("/pulls", "Pull requests")],
+        Station::Building => &[],
+        Station::QualityControl => &[("/qc", "Reviews"), ("/andon", "Stopped")],
+        Station::Ship => &[("/queue", "Queue"), ("/ledger", "Ledger")],
+    }
+}
+
+/// How many settled items "Recently finished" shows.
 const SETTLED_SHOWN: usize = 12;
 
 #[component]
@@ -79,42 +78,6 @@ pub fn Floor() -> impl IntoView {
 
     let items = Memo::new(move |_| filtered(state));
 
-    let stations = FLOOR_STATIONS
-        .iter()
-        .map(|&kind| {
-            let here = Memo::new(move |_| {
-                items.with(|items| {
-                    items
-                        .iter()
-                        .filter(|i| station_of(i) == Some(kind))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                })
-            });
-            let gate = kind == StageKind::Qc;
-            view! {
-                <section class="station" class:gate=gate>
-                    <header>
-                        <div class="name">
-                            {kind.label()}
-                            <span class="n">{move || here.with(|h| h.len())}</span>
-                        </div>
-                        <div class="meta">{station_blurb(kind)}</div>
-                    </header>
-                    <div class="items">
-                        <For
-                            each=move || here.get()
-                            key=|i: &WorkItem| (i.id.clone(), i.state.key(), i.stage, i.trail.len())
-                            let:item
-                        >
-                            <ItemCard item=item/>
-                        </For>
-                    </div>
-                </section>
-            }
-        })
-        .collect_view();
-
     let finished = Memo::new(move |_| {
         let mut done: Vec<WorkItem> = items.with(|items| {
             items
@@ -128,7 +91,7 @@ pub fn Floor() -> impl IntoView {
         done
     });
 
-    let plans_in = move |column: Column| {
+    let plans = Memo::new(move |_| {
         let project = state.project.get();
         state.kingdom.with(|k| {
             let mut plans: Vec<Plan> = k
@@ -136,34 +99,98 @@ pub fn Floor() -> impl IntoView {
                 .iter()
                 .filter(|p| !p.is_subagent() && p.managed_by.is_none())
                 .filter(|p| project.as_ref().is_none_or(|c| &p.city == c))
-                .filter(|p| column_of(p, state.attention_of(p)) == column)
                 .cloned()
                 .collect();
             plans
                 .sort_by_key(|p| std::cmp::Reverse(state.activity_of(&p.id).or(p.last_activity())));
-            if column == Column::Settled {
-                plans.truncate(SETTLED_SHOWN);
-            }
             plans
         })
-    };
+    });
 
-    let columns = COLUMNS
+    let requests = Memo::new(move |_| {
+        let project = state.project.get();
+        state.requests.with(|rs| {
+            rs.iter()
+                .filter(|r| project.as_ref().is_none_or(|p| &r.project == p))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+
+    let stations = Station::ALL
         .iter()
-        .map(|&(column, name, blurb)| {
-            let plans = Memo::new(move |_| plans_in(column));
+        .map(|&station| {
+            let here = Memo::new(move |_| {
+                items.with(|items| {
+                    items
+                        .iter()
+                        .filter(|i| station_of(i) == Some(station))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+            });
+            let plans_here = Memo::new(move |_| {
+                plans.with(|ps| {
+                    ps.iter()
+                        .filter(|p| station_of_plan(p, state.attention_of(p)) == Some(station))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+            });
+            let requests_here = Memo::new(move |_| {
+                requests.with(|rs| {
+                    rs.iter()
+                        .filter(|r| station_of_request(r) == Some(station))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+            });
+            let count = move || {
+                here.with(|h| h.len())
+                    + plans_here.with(|p| p.len())
+                    + requests_here.with(|r| r.len())
+            };
+            let links = station_links(station)
+                .iter()
+                .map(|&(path, label)| {
+                    view! {
+                        <a class="small" href=move || project_href(path, state.project.get().as_ref())>
+                            {label}" \u{2192}"
+                        </a>
+                        " "
+                    }
+                })
+                .collect_view();
             view! {
-                <section class="station" class:gate=column == Column::Awaiting>
+                <section
+                    class=format!("station station-{}", station.key())
+                    class:gate=station == Station::QualityControl
+                >
                     <header>
                         <div class="name">
-                            {name}
-                            <span class="n">{move || plans.get().len()}</span>
+                            {station.label()}
+                            <span class="n">{count}</span>
                         </div>
-                        <div class="meta">{blurb}</div>
+                        <div class="meta">{station_blurb(station)}</div>
+                        <div class="meta">{links}</div>
                     </header>
                     <div class="items">
                         <For
-                            each=move || plans.get()
+                            each=move || requests_here.get()
+                            key=|r: &Request| (r.id.clone(), r.state.key())
+                            let:request
+                        >
+                            <RequestCard request=request/>
+                        </For>
+                        <For
+                            each=move || here.get()
+                            key=|i: &WorkItem| (i.id.clone(), i.state.key(), i.stage, i.trail.len())
+                            let:item
+                        >
+                            <ItemCard item=item/>
+                        </For>
+                        <For
+                            each=move || plans_here.get()
                             key=move |p: &Plan| {
                                 (
                                     p.id.clone(),
@@ -175,7 +202,7 @@ pub fn Floor() -> impl IntoView {
                             }
                             let:plan
                         >
-                            <PlanCard plan=plan column=column now=now/>
+                            <PlanCard plan=plan station=station now=now/>
                         </For>
                     </div>
                 </section>
@@ -226,30 +253,14 @@ pub fn Floor() -> impl IntoView {
             </Show>
             <details class="card direct">
                 <summary>
-                    <b>"Direct conversations"</b>
+                    <b>"Talk to one agent directly"</b>
                     <span class="muted small">
-                        " \u{2014} talk to one agent yourself, outside any line"
+                        " \u{2014} outside any line; it joins the stations above"
                     </span>
                 </summary>
                 <PromptBar/>
-                <div class="line floor-columns">{columns}</div>
             </details>
         </div>
-    }
-}
-
-/// What a station does, under its name.
-fn station_blurb(kind: StageKind) -> &'static str {
-    match kind {
-        StageKind::Triage => "Sorted and routed",
-        StageKind::Reproduce => "Proved broken first",
-        StageKind::Build => "An agent makes the change",
-        StageKind::Verify => "Checks run, no agent",
-        StageKind::Review => "A second agent reads it",
-        StageKind::Qc => "Waiting for you",
-        StageKind::Ship => "Rebased, re-checked, landed",
-        StageKind::Spec => "The change is specified first",
-        _ => "",
     }
 }
 
@@ -456,7 +467,7 @@ fn order_target(
 #[component]
 fn PlanCard(
     plan: Plan,
-    column: Column,
+    station: Station,
     now: Memo<Option<kingdom_core::Timestamp>>,
 ) -> impl IntoView {
     let state = expect_context::<KingdomState>();
@@ -473,11 +484,11 @@ fn PlanCard(
         let id = plan.id.clone();
         move || project_href(&format!("/order/{id}"), state.project.get().as_ref())
     };
-    let edge = match column {
-        Column::Working => "running",
-        Column::Awaiting => "waiting",
-        Column::Stopped => "stopped",
-        Column::Settled => "",
+    let edge = match station {
+        Station::Building => "running",
+        Station::QualityControl if plan.status == PlanStatus::Failed => "stopped",
+        Station::QualityControl | Station::Triage => "waiting",
+        Station::Ship => "",
     };
     let city = state
         .kingdom
@@ -491,6 +502,39 @@ fn PlanCard(
                 <span class="proj">{city}</span>
                 <span class=format!("plan-badge plan-{tint}")>{badge}</span>
                 <span class="age" title=age_hover>{age}</span>
+            </div>
+        </a>
+    }
+}
+
+/// One open request in triage, as a unit card.
+#[component]
+fn RequestCard(request: Request) -> impl IntoView {
+    let state = expect_context::<KingdomState>();
+    let href = {
+        let id = request.id.clone();
+        move || {
+            project_href(
+                &format!("/intake?request={id}"),
+                state.project.get().as_ref(),
+            )
+        }
+    };
+    let kind = request
+        .triage
+        .as_ref()
+        .map(|t| t.kind.clone())
+        .unwrap_or_else(|| "request".into());
+    view! {
+        <a class="unit waiting" href=href>
+            <div class="title">
+                <span class="faint tiny">{request.id.to_string()}" "</span>
+                {request.title.clone()}
+            </div>
+            <div class="meta">
+                <span class="tag chore">{kind}</span>
+                <span class="proj">{request.source.clone()}</span>
+                <span class="pill">{request.state.label()}</span>
             </div>
         </a>
     }
@@ -539,36 +583,27 @@ mod tests {
     }
 
     #[test]
-    fn a_question_stops_a_plan_whatever_its_status_says() {
+    fn a_question_or_failure_needs_quality_control() {
+        let qc = Some(Station::QualityControl);
         assert_eq!(
-            column_of(&plan(PlanStatus::Drafting), Some(Attention::Question)),
-            Column::Stopped
+            station_of_plan(&plan(PlanStatus::Drafting), Some(Attention::Question)),
+            qc
         );
-        assert_eq!(column_of(&plan(PlanStatus::Failed), None), Column::Stopped);
+        assert_eq!(station_of_plan(&plan(PlanStatus::Failed), None), qc);
+        assert_eq!(station_of_plan(&plan(PlanStatus::AwaitingReview), None), qc);
     }
 
     #[test]
-    fn a_plan_waiting_on_a_decision_is_awaiting_you() {
+    fn a_proposal_is_triage_and_a_drafting_plan_is_building() {
         assert_eq!(
-            column_of(&plan(PlanStatus::Drafting), Some(Attention::Proposal)),
-            Column::Awaiting
+            station_of_plan(&plan(PlanStatus::Drafting), Some(Attention::Proposal)),
+            Some(Station::Triage)
         );
         assert_eq!(
-            column_of(&plan(PlanStatus::AwaitingReview), None),
-            Column::Awaiting
+            station_of_plan(&plan(PlanStatus::Drafting), None),
+            Some(Station::Building)
         );
-    }
-
-    #[test]
-    fn working_and_settled_plans_land_in_their_own_columns() {
-        assert_eq!(
-            column_of(&plan(PlanStatus::Drafting), None),
-            Column::Working
-        );
-        assert_eq!(column_of(&plan(PlanStatus::Merged), None), Column::Settled);
-        assert_eq!(
-            column_of(&plan(PlanStatus::Archived), None),
-            Column::Settled
-        );
+        assert_eq!(station_of_plan(&plan(PlanStatus::Merged), None), None);
+        assert_eq!(station_of_plan(&plan(PlanStatus::Archived), None), None);
     }
 }
