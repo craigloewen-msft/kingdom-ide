@@ -237,7 +237,7 @@ pub(crate) fn ItemCard(item: WorkItem) -> impl IntoView {
     let (label, tint) = pill_of(&item.state);
     let tag = match item.line.id.as_str() {
         "bug-fix" => "bug",
-        "change" => "feat",
+        "change" | "feature" => "feat",
         "pr-review" | "fix-pr" => "review",
         _ => "chore",
     };

@@ -418,12 +418,31 @@ impl Pipeline {
         Self::built_in(
             "change",
             "Small change",
-            &["feature", "chore"],
+            &["chore"],
             vec![
                 Stage::of(StageKind::Triage),
                 Stage::of(StageKind::Build),
                 Stage::of(StageKind::Verify).checking(vec![Check::named("tests")]),
                 Stage::of(StageKind::Qc),
+                Stage::of(StageKind::Ship),
+            ],
+        )
+    }
+
+    /// A feature change: larger than a small change, so it is specified
+    /// first, reviewed by an agent, and always held for the user at QC.
+    pub fn feature() -> Self {
+        Self::built_in(
+            "feature",
+            "Feature change",
+            &["feature"],
+            vec![
+                Stage::of(StageKind::Triage),
+                Stage::of(StageKind::Spec),
+                Stage::of(StageKind::Build),
+                Stage::of(StageKind::Verify).checking(vec![Check::named("tests")]),
+                Stage::of(StageKind::Review),
+                Stage::of(StageKind::Qc).gated(GatePolicy::Always),
                 Stage::of(StageKind::Ship),
             ],
         )
@@ -464,6 +483,7 @@ impl Pipeline {
         vec![
             Self::bug_fix(),
             Self::change(),
+            Self::feature(),
             Self::pr_review(),
             Self::fix_pr(),
         ]
@@ -1091,6 +1111,19 @@ signals = ["issue_reopened"]
         let text = "name = \"x\"\n[[stage]]\nkind = \"build\"\n";
         let line = Pipeline::from_toml("x", "x.toml", text, LineOrigin::BuiltIn).unwrap();
         assert_eq!(line.isolation, Isolation::Isolated);
+    }
+
+    #[test]
+    fn a_feature_change_is_a_bigger_line_than_a_small_change() {
+        let lines = Pipeline::built_ins();
+        let feature = lines.iter().find(|l| l.id == "feature").unwrap();
+        let small = lines.iter().find(|l| l.id == "change").unwrap();
+        assert_eq!(feature.name, "Feature change");
+        assert!(feature.accepts.contains(&"feature".to_string()));
+        assert!(!small.accepts.contains(&"feature".to_string()));
+        assert!(feature.stages.len() > small.stages.len());
+        assert!(feature.stages.iter().any(|s| s.kind == StageKind::Spec));
+        assert!(feature.stages.iter().any(|s| s.kind == StageKind::Review));
     }
 
     #[test]
