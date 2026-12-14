@@ -258,7 +258,7 @@ pub(crate) fn on_the_wire(plan: &Plan, city_root: Option<&std::path::Path>) -> P
     };
     let services = city_root
         .map(|city_root| {
-            crate::services::running_in(city_root)
+            crate::services::running_in(&plan.id, city_root)
                 .into_iter()
                 .map(|service| {
                     // Which file this was declared in, which is what the badge

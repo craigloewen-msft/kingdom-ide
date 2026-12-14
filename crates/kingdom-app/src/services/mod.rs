@@ -213,7 +213,17 @@ pub enum Scope {
     /// The King's machine, declared in his profile.
     Host,
     /// One project, declared in its own repository. Carries the city's root.
+    ///
+    /// The scope a declaration is *read* from. What it raises is never filed
+    /// under it: see [`Scope::Plan`].
     City(PathBuf),
+    /// One plan's own copy of what its project declares.
+    ///
+    /// A project's services are raised **per plan**, not once per project:
+    /// each work order gets its own container, network and volume, so two
+    /// agents migrating one schema cannot trample each other's data. Read from
+    /// the same manifest as [`Scope::City`]; only the key differs.
+    Plan(PathBuf, PlanId),
 }
 
 impl Scope {
@@ -222,6 +232,7 @@ impl Scope {
         match self {
             Scope::Host => HOST_KEY.to_string(),
             Scope::City(root) => city_key(root),
+            Scope::Plan(root, plan) => plan_key(root, plan),
         }
     }
 
@@ -234,7 +245,9 @@ impl Scope {
     pub fn manifest_path(&self) -> PathBuf {
         match self {
             Scope::Host => crate::profile::home().join(kingdom_core::services::HOST_MANIFEST_FILE),
-            Scope::City(root) => root.join(kingdom_core::services::MANIFEST_PATH),
+            Scope::City(root) | Scope::Plan(root, _) => {
+                root.join(kingdom_core::services::MANIFEST_PATH)
+            }
         }
     }
 
@@ -242,7 +255,18 @@ impl Scope {
     pub fn kind(&self) -> ServiceScope {
         match self {
             Scope::Host => ServiceScope::Host,
-            Scope::City(_) => ServiceScope::City,
+            Scope::City(_) | Scope::Plan(..) => ServiceScope::City,
+        }
+    }
+
+    /// The volume this scope's copy of a service keeps its data in.
+    ///
+    /// A plan's copy gets a volume of its own, suffixed with its key's plan
+    /// half, so two plans never share a database's files.
+    pub fn volume_name(&self, volume: &str) -> String {
+        match self {
+            Scope::Plan(root, plan) => format!("{volume}-{:08x}", plan_hash(root, plan)),
+            Scope::Host | Scope::City(_) => volume.to_string(),
         }
     }
 }
@@ -473,6 +497,15 @@ fn scopes_for(city_root: &Path) -> [Scope; 2] {
     [Scope::Host, Scope::City(city_root.to_path_buf())]
 }
 
+/// The two scopes one plan draws **running** services from: the machine's,
+/// shared, and its own copy of its project's.
+fn scopes_of_plan(plan: &PlanId, city_root: &Path) -> [Scope; 2] {
+    [
+        Scope::Host,
+        Scope::Plan(city_root.to_path_buf(), plan.clone()),
+    ]
+}
+
 /// Brings a city's wells up and records the plans drawing from them.
 ///
 /// Private, and per **scope** rather than per plan: raising is now driven by
@@ -599,7 +632,7 @@ pub async fn reconcile(agents: Vec<(PlanId, PathBuf)>) {
     // different order on two runs would make the logs unreadable for no gain.
     let mut wanted: BTreeMap<String, (Scope, HashSet<PlanId>)> = BTreeMap::new();
     for (plan, city_root) in agents {
-        for scope in scopes_for(&city_root) {
+        for scope in scopes_of_plan(&plan, &city_root) {
             wanted
                 .entry(scope.key())
                 .or_insert_with(|| (scope, HashSet::new()))
@@ -695,7 +728,7 @@ pub async fn require(plan: &PlanId, city_root: &Path) -> Result<(), ServiceError
     // nothing -- the overwhelming majority -- is answered here, without
     // touching the guard or the daemon.
     let mut declared = Vec::new();
-    for scope in scopes_for(city_root) {
+    for scope in scopes_of_plan(plan, city_root) {
         let manifest = manifest_in(&scope)?;
         // Only containers can be missing in a way this must refuse over; a
         // mount is not raised and cannot fail to be up.
@@ -793,8 +826,11 @@ pub fn address_for(plan: &PlanId, service: &RunningService) -> String {
 /// Both scopes, because both are addresses the plan can actually use, and an
 /// address nobody is shown is an address nobody can use. Ordered host first
 /// then by name, so the list does not reshuffle between pushes.
-pub fn running_in(city_root: &Path) -> Vec<RunningService> {
-    let keys: Vec<String> = scopes_for(city_root).iter().map(Scope::key).collect();
+pub fn running_in(plan: &PlanId, city_root: &Path) -> Vec<RunningService> {
+    let keys: Vec<String> = scopes_of_plan(plan, city_root)
+        .iter()
+        .map(Scope::key)
+        .collect();
     let registry = registry();
     let mut out: Vec<RunningService> = registry
         .running
@@ -807,8 +843,8 @@ pub fn running_in(city_root: &Path) -> Vec<RunningService> {
 }
 
 /// How many plans are using a given service right now.
-pub fn users_of(city_root: &Path, service: &str) -> usize {
-    let key = (city_key(city_root), service.to_string());
+pub fn users_of(plan: &PlanId, city_root: &Path, service: &str) -> usize {
+    let key = (plan_key(city_root, plan), service.to_string());
     registry().users.get(&key).map_or(0, HashSet::len)
 }
 
@@ -848,8 +884,8 @@ pub fn draws_from(key: &str, service: &str, plan: &PlanId) -> bool {
 
 /// The address of one named service in this city's scope, or `None` if it is
 /// not up.
-pub fn address_of(city_root: &Path, service: &str) -> Option<String> {
-    let key = (city_key(city_root), service.to_string());
+pub fn address_of(plan: &PlanId, city_root: &Path, service: &str) -> Option<String> {
+    let key = (plan_key(city_root, plan), service.to_string());
     registry().running.get(&key).map(RunningService::address)
 }
 
@@ -980,13 +1016,27 @@ fn describe(
     spec: &ServiceSpec,
     runtime_is_out: bool,
 ) -> SharedResource {
-    let id = (key.to_string(), spec.name.clone());
+    // A project's services run as one copy per plan, each under its own key,
+    // so the row gathers every copy of this declaration.
+    let belongs = |filed: &(String, String)| {
+        filed.1 == spec.name
+            && (filed.0 == key || (city.is_some() && is_plan_key_of(&filed.0, key)))
+    };
     let (running, drawing) = {
         let registry = registry();
-        (
-            registry.running.get(&id).cloned(),
-            registry.users.get(&id).cloned().unwrap_or_default(),
-        )
+        let running = registry
+            .running
+            .iter()
+            .filter(|(id, _)| belongs(id))
+            .map(|(_, s)| s.clone())
+            .min_by(|a, b| a.key.cmp(&b.key));
+        let mut drawing: HashSet<PlanId> = HashSet::new();
+        for (id, users) in &registry.users {
+            if belongs(id) {
+                drawing.extend(users.iter().cloned());
+            }
+        }
+        (running, drawing)
     };
 
     // Titles rather than ids: "who else is in here?" is a question about
@@ -1647,6 +1697,25 @@ pub fn city_key(city_root: &Path) -> String {
     format!("{readable}-{:08x}", path_hash(city_root))
 }
 
+/// The key one plan's own copy of a project's services is filed under.
+///
+/// The city's key with the plan's hash after it, so `docker ps` still says
+/// which project a container belongs to, and two plans never share one.
+pub fn plan_key(city_root: &Path, plan: &PlanId) -> String {
+    format!("{}-{:08x}", city_key(city_root), plan_hash(city_root, plan))
+}
+
+fn plan_hash(city_root: &Path, plan: &PlanId) -> u32 {
+    path_hash(&city_root.join(plan.as_str()))
+}
+
+/// Whether `key` is some plan's copy within the city keyed `city`.
+fn is_plan_key_of(key: &str, city: &str) -> bool {
+    key.strip_prefix(city)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|hash| hash.len() == 8 && hash.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
 /// A stable hash of a path.
 ///
 /// FNV-1a, written out rather than pulled in: `DefaultHasher` is explicitly not
@@ -1674,8 +1743,12 @@ pub(super) fn path_hash(path: &Path) -> u32 {
 /// Returns the running service, so a caller can ask [`address_for`] about the
 /// very thing it just stood up rather than rebuilding it.
 #[cfg(test)]
-pub(crate) fn pretend_a_well_is_running(city_root: &Path, port: u16) -> RunningService {
-    pretend_a_named_well_is_running(city_root, "db", "172.31.4.10", port)
+pub(crate) fn pretend_a_well_is_running(
+    plan: &PlanId,
+    city_root: &Path,
+    port: u16,
+) -> RunningService {
+    pretend_a_named_well_is_running(plan, city_root, "db", "172.31.4.10", port)
 }
 
 /// [`pretend_a_well_is_running`] with the name and container address chosen.
@@ -1685,6 +1758,7 @@ pub(crate) fn pretend_a_well_is_running(city_root: &Path, port: u16) -> RunningS
 /// it reaches. That case needs two wells on one port at two addresses.
 #[cfg(test)]
 pub(crate) fn pretend_a_named_well_is_running(
+    plan: &PlanId,
     city_root: &Path,
     name: &str,
     host: &str,
@@ -1699,7 +1773,9 @@ pub(crate) fn pretend_a_named_well_is_running(
     )
     .expect("the manifest");
 
-    let key = city_key(city_root);
+    // Filed as the plan's own copy, which is how `reconcile` raises a
+    // project's services.
+    let key = plan_key(city_root, plan);
     let service = RunningService {
         name: name.to_string(),
         what: "mongo:7".to_string(),
@@ -2236,7 +2312,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&empty);
         let manifest = manifest_of(&empty).expect("a missing manifest is not a failure");
         assert!(manifest.is_empty());
-        assert!(running_in(&empty).is_empty());
+        assert!(running_in(&PlanId::new("nobody"), &empty).is_empty());
     }
 
     // -----------------------------------------------------------------------
@@ -2253,7 +2329,7 @@ mod tests {
     fn a_running_well(city: &str, port: u16) -> (PathBuf, RunningService) {
         let root = std::env::temp_dir().join(city);
         let _ = std::fs::remove_dir_all(&root);
-        let service = pretend_a_well_is_running(&root, port);
+        let service = pretend_a_well_is_running(&PlanId::new("well-owner"), &root, port);
         (root, service)
     }
 
@@ -2337,10 +2413,11 @@ mod tests {
     fn a_second_service_on_the_same_port_is_not_told_it_is_local() {
         let root = std::env::temp_dir().join("kingdom-two-on-one-port-test");
         let _ = std::fs::remove_dir_all(&root);
-        let relayed = pretend_a_named_well_is_running(&root, "cache", "172.31.4.10", 6379);
-        let crowded_out = pretend_a_named_well_is_running(&root, "other", "172.31.9.10", 6379);
-
         let plan = PlanId::new("plan-with-two-caches");
+        let relayed = pretend_a_named_well_is_running(&plan, &root, "cache", "172.31.4.10", 6379);
+        let crowded_out =
+            pretend_a_named_well_is_running(&plan, &root, "other", "172.31.9.10", 6379);
+
         // Exactly what `open_wells` records: one relay, for one container.
         crate::namespaces::net::pretend_wells_are_open(&plan, &["172.31.4.10:6379"]);
 
@@ -2371,12 +2448,57 @@ mod tests {
         let _profile = crate::profile::testing::Profile::at(home.path());
         let city = tempfile::tempdir().expect("a city that declares nothing");
 
-        reconcile(vec![(PlanId::new("quiet-plan"), city.path().to_path_buf())]).await;
+        let plan = PlanId::new("quiet-plan");
+        reconcile(vec![(plan.clone(), city.path().to_path_buf())]).await;
 
         assert!(
-            running_in(city.path()).is_empty(),
+            running_in(&plan, city.path()).is_empty(),
             "a city with no manifest must have nothing standing"
         );
+    }
+
+    /// Two plans in one project each get their own copy of its services.
+    ///
+    /// The request this pins: a work order must not share a database with the
+    /// one beside it. Each plan's copy is filed under its own key -- and so its
+    /// own container, network and volume -- while the machine's stay shared.
+    #[test]
+    fn two_plans_in_one_project_never_share_a_container() {
+        let root = Path::new("/home/king/work/shopfront");
+        let one = PlanId::new("plan-one");
+        let two = PlanId::new("plan-two");
+
+        let a = Scope::Plan(root.to_path_buf(), one.clone());
+        let b = Scope::Plan(root.to_path_buf(), two.clone());
+        assert_ne!(a.key(), b.key());
+        assert_ne!(
+            docker::container_name(&a.key(), "db"),
+            docker::container_name(&b.key(), "db")
+        );
+        assert_ne!(a.volume_name("shop-db"), b.volume_name("shop-db"));
+        assert_eq!(a.key(), plan_key(root, &one), "stable for one plan");
+        assert!(is_plan_key_of(&a.key(), &city_key(root)));
+        assert_eq!(
+            a.manifest_path(),
+            Scope::City(root.to_path_buf()).manifest_path()
+        );
+
+        // Both still draw from the one machine-wide scope.
+        assert_eq!(scopes_of_plan(&one, root)[0], Scope::Host);
+        assert_eq!(scopes_of_plan(&two, root)[0], Scope::Host);
+    }
+
+    /// One plan is never shown another plan's copy of a project's service.
+    #[test]
+    fn a_plan_sees_only_its_own_copy() {
+        let root = std::env::temp_dir().join("kingdom-own-copy-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let mine = PlanId::new("plan-with-its-own-db");
+        let theirs = PlanId::new("plan-next-door");
+        pretend_a_well_is_running(&mine, &root, 27017);
+
+        assert_eq!(running_in(&mine, &root).len(), 1);
+        assert!(running_in(&theirs, &root).is_empty());
     }
 
     /// Closing a kingdom lets go of every well it was holding.
@@ -2394,8 +2516,8 @@ mod tests {
         let home = tempfile::tempdir().expect("a temporary profile");
         let _profile = crate::profile::testing::Profile::at(home.path());
         let city = tempfile::tempdir().expect("a temporary city");
-        let key = city_key(city.path());
         let plan = PlanId::new("leaving-plan");
+        let key = plan_key(city.path(), &plan);
 
         {
             let mut registry = registry();
@@ -2424,12 +2546,12 @@ mod tests {
         reconcile(Vec::new()).await;
 
         assert_eq!(
-            users_of(city.path(), "db"),
+            users_of(&plan, city.path(), "db"),
             0,
             "a closed kingdom's plans are drawing from nothing"
         );
         assert!(
-            running_in(city.path()).is_empty(),
+            running_in(&plan, city.path()).is_empty(),
             "and the well is no longer held by this server"
         );
     }
@@ -2741,7 +2863,8 @@ mod tests {
         let home = tempfile::tempdir().expect("a temporary profile");
         let _profile = crate::profile::testing::Profile::at(home.path());
         let city = tempfile::tempdir().expect("a temporary city");
-        let key = city_key(city.path());
+        let plan = PlanId::new("plan-in-both-scopes");
+        let key = plan_key(city.path(), &plan);
 
         // Two wells standing: one the King's, one the project's. Registered
         // directly rather than started, so this needs no daemon -- the claim
@@ -2771,7 +2894,7 @@ mod tests {
             }
         }
 
-        let standing = running_in(city.path());
+        let standing = running_in(&plan, city.path());
         let named: Vec<(&str, ServiceScope)> = standing
             .iter()
             .map(|s| (s.name.as_str(), s.scope))

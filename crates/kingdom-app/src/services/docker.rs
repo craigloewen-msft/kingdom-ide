@@ -468,7 +468,10 @@ async fn ensure_one(
         ContainerState::Absent => {}
     }
 
-    let args: Vec<String> = run_argv(&container, network, &host, key, spec, docker_spec);
+    // A plan's own copy keeps its data in a volume of its own.
+    let mut docker_spec = docker_spec.clone();
+    docker_spec.volume = docker_spec.volume.map(|v| scope.volume_name(&v));
+    let args: Vec<String> = run_argv(&container, network, &host, key, spec, &docker_spec);
 
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     docker(&argv).await.map_err(|detail| ServiceError::Failed {
@@ -1044,7 +1047,7 @@ mod real_docker {
     use super::*;
     // The sharing half: these drive the real lifecycle end to end, so they
     // go in through the same entry points the server does.
-    use crate::services::{address_for, city_key, reconcile, registry, running_in, users_of};
+    use crate::services::{address_for, plan_key, reconcile, registry, running_in, users_of};
     use kingdom_core::PlanId;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1093,7 +1096,7 @@ mod real_docker {
 
         // First plan starts the services.
         reconcile(vec![(one.clone(), root.clone())]).await;
-        let up = running_in(&root);
+        let up = running_in(&one, &root);
         assert_eq!(up.len(), 2, "the manifest declares a cache and a postgres");
         let service = up[0].clone();
         assert!(
@@ -1151,15 +1154,19 @@ mod real_docker {
         // not be raised.
         assert_eq!(address_for(&one, &service), service.address());
 
-        // Second plan finds it standing rather than starting another.
+        // A second plan gets a copy of its own, never the first one's.
         reconcile(vec![
             (one.clone(), root.clone()),
             (two.clone(), root.clone()),
         ])
         .await;
-        let again = running_in(&root);
+        let again = running_in(&one, &root);
         assert_eq!(again[0].handle, service.handle, "adopted, not restarted");
-        assert_eq!(users_of(&root, "cache"), 2);
+        let theirs = running_in(&two, &root);
+        assert_ne!(theirs[0].handle, service.handle, "each plan has its own");
+        assert_ne!(theirs[0].address(), service.address());
+        assert_eq!(users_of(&one, &root, "cache"), 1);
+        assert_eq!(users_of(&two, &root, "cache"), 1);
 
         // Leave something behind, to prove the volume outlives the container.
         let written = docker(&[
@@ -1177,26 +1184,29 @@ mod real_docker {
         );
         let _ = docker(&["exec", &service.handle, "redis-cli", "save"]).await;
 
-        // One plan leaving does not stop it.
-        reconcile(vec![(two.clone(), root.clone())]).await;
-        assert_eq!(users_of(&root, "cache"), 1);
+        // The other plan leaving does not stop this plan's copy.
+        reconcile(vec![(one.clone(), root.clone())]).await;
+        assert_eq!(users_of(&one, &root, "cache"), 1);
         assert_eq!(
             container_state(&service.handle).await,
             ContainerState::Running
         );
+        assert_eq!(
+            container_state(&theirs[0].handle).await,
+            ContainerState::Stopped
+        );
 
-        // The last plan leaving does.
+        // Its own plan leaving does.
         reconcile(Vec::new()).await;
-        assert_eq!(users_of(&root, "cache"), 0);
+        assert_eq!(users_of(&one, &root, "cache"), 0);
         assert_eq!(
             container_state(&service.handle).await,
             ContainerState::Stopped
         );
 
-        // A later plan gets it back, with its data.
-        let three = PlanId::new("real-plan-3");
-        reconcile(vec![(three.clone(), root.clone())]).await;
-        let restarted = running_in(&root);
+        // The plan coming back gets it back, with its data.
+        reconcile(vec![(one.clone(), root.clone())]).await;
+        let restarted = running_in(&one, &root);
         assert_eq!(restarted[0].handle, service.handle);
         let read = docker(&["exec", &service.handle, "redis-cli", "get", "kingdom-probe"])
             .await
@@ -1209,10 +1219,24 @@ mod real_docker {
 
         // Tidy up: this test owns every name it used.
         reconcile(Vec::new()).await;
-        let _ = docker(&["rm", "-f", &service.handle]).await;
-        let _ = docker(&["rm", "-f", &postgres.handle]).await;
-        let _ = docker(&["volume", "rm", "kingdom-services-real-test-data"]).await;
-        let _ = docker(&["network", "rm", &network_name(&city_key(&root))]).await;
+        for handle in [
+            &service.handle,
+            &postgres.handle,
+            &theirs[0].handle,
+            &theirs[1].handle,
+        ] {
+            let _ = docker(&["rm", "-f", handle]).await;
+        }
+        for plan in [&one, &two] {
+            let scope = crate::services::Scope::Plan(root.clone(), plan.clone());
+            let _ = docker(&[
+                "volume",
+                "rm",
+                &scope.volume_name("kingdom-services-real-test-data"),
+            ])
+            .await;
+            let _ = docker(&["network", "rm", &network_name(&plan_key(&root, plan))]).await;
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1254,10 +1278,11 @@ mod real_docker {
 
         // A session in which two agents are working with a database up.
         reconcile(population.clone()).await;
-        let before = running_in(&root);
+        let before = running_in(&alice, &root);
         assert_eq!(before.len(), 1);
         let service = before[0].clone();
-        assert_eq!(users_of(&root, "cache"), 2);
+        assert_eq!(users_of(&alice, &root, "cache"), 1);
+        assert_eq!(users_of(&bob, &root, "cache"), 1);
 
         let written = docker(&[
             "exec",
@@ -1280,7 +1305,7 @@ mod real_docker {
             registry.users.clear();
         }
         assert!(
-            running_in(&root).is_empty(),
+            running_in(&alice, &root).is_empty(),
             "the fixture must start from a server that knows nothing"
         );
 
@@ -1288,7 +1313,7 @@ mod real_docker {
         // this change adds.
         reconcile(population).await;
 
-        let after = running_in(&root);
+        let after = running_in(&alice, &root);
         assert_eq!(after.len(), 1, "the well is standing again");
         assert_eq!(after[0].handle, service.handle, "adopted, not recreated");
         assert_eq!(
@@ -1297,9 +1322,9 @@ mod real_docker {
             "the address must survive a restart, or every agent's env is stale"
         );
         assert_eq!(
-            users_of(&root, "cache"),
-            2,
-            "both agents that had it must be counted again, not one and not none"
+            users_of(&alice, &root, "cache"),
+            1,
+            "the agent that had it must be counted again"
         );
 
         // It answers, and the King's data is where he left it.
@@ -1323,8 +1348,17 @@ mod real_docker {
 
         reconcile(Vec::new()).await;
         let _ = docker(&["rm", "-f", &service.handle]).await;
-        let _ = docker(&["volume", "rm", "kingdom-services-restart-test-data"]).await;
-        let _ = docker(&["network", "rm", &network_name(&city_key(&root))]).await;
+        let _ = docker(&["rm", "-f", &container_name(&plan_key(&root, &bob), "cache")]).await;
+        for plan in [&alice, &bob] {
+            let scope = crate::services::Scope::Plan(root.clone(), plan.clone());
+            let _ = docker(&[
+                "volume",
+                "rm",
+                &scope.volume_name("kingdom-services-restart-test-data"),
+            ])
+            .await;
+            let _ = docker(&["network", "rm", &network_name(&plan_key(&root, plan))]).await;
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1354,12 +1388,16 @@ mod real_docker {
         )
         .expect("write the manifest");
 
-        let container = container_name(&city_key(&root), "cache");
+        // One plan, reconciled four times at once: its one copy must be raised
+        // once.
+        let plan = PlanId::new("race-plan");
+        let key = plan_key(&root, &plan);
+        let container = container_name(&key, "cache");
         let _ = docker(&["rm", "-f", &container]).await;
 
         let running: Vec<_> = (1..=4)
-            .map(|n| {
-                let plan = PlanId::new(format!("race-plan-{n}"));
+            .map(|_| {
+                let plan = plan.clone();
                 let root = root.clone();
                 tokio::spawn(async move { reconcile(vec![(plan, root)]).await })
             })
@@ -1388,7 +1426,7 @@ mod real_docker {
 
         reconcile(Vec::new()).await;
         let _ = docker(&["rm", "-f", &container]).await;
-        let _ = docker(&["network", "rm", &network_name(&city_key(&root))]).await;
+        let _ = docker(&["network", "rm", &network_name(&key)]).await;
         let _ = std::fs::remove_dir_all(&root);
     }
 }
@@ -1405,74 +1443,47 @@ mod real_docker {
 #[cfg(test)]
 mod five_agents {
     use super::*;
-    use crate::services::{city_key, reconcile, running_in, users_of};
+    use crate::services::{plan_key, reconcile, running_in, users_of, Scope};
     use kingdom_core::PlanId;
     use std::path::PathBuf;
 
     #[tokio::test]
     #[ignore = "needs a running Docker daemon and the seeded `shopfront` realm"]
-    async fn five_agents_share_one_database() {
+    async fn five_agents_get_five_databases() {
         let _serial = super::real_docker::ONE_AT_A_TIME.lock().await;
         let Ok(city) = std::env::var("SHOPFRONT_CITY") else {
             eprintln!("set SHOPFRONT_CITY to the seeded shopfront city directory");
             return;
         };
         let root = std::path::PathBuf::from(city);
-
-        // Five plans, opened one after another as the King would -- each open
-        // reconciling against the population so far, which is exactly what
-        // `begin_plan` does.
         let plans: Vec<PlanId> = (1..=5).map(|n| PlanId::new(format!("agent-{n}"))).collect();
+        let population: Vec<(PlanId, PathBuf)> = plans
+            .iter()
+            .map(|plan| (plan.clone(), root.clone()))
+            .collect();
+        reconcile(population).await;
 
-        let mut addresses = Vec::new();
-        for open_so_far in 1..=plans.len() {
-            let population: Vec<(PlanId, PathBuf)> = plans[..open_so_far]
-                .iter()
-                .map(|plan| (plan.clone(), root.clone()))
-                .collect();
-            reconcile(population).await;
-            let up = running_in(&root);
+        // Five addresses, five containers: no work order can touch another's
+        // data.
+        let mut handles = Vec::new();
+        for plan in &plans {
+            let up = running_in(plan, &root);
             assert_eq!(up.len(), 1, "the manifest declares exactly one service");
-            addresses.push(up[0].address());
+            assert_eq!(users_of(plan, &root, "db"), 1);
+            handles.push((up[0].handle.clone(), up[0].address()));
         }
+        handles.sort();
+        handles.dedup_by(|a, b| a.0 == b.0 || a.1 == b.1);
+        assert_eq!(handles.len(), 5, "each agent must have its own database");
 
-        // One address, five plans. If this fails, each agent got its own
-        // database and the entire feature is decorative.
-        assert!(
-            addresses.windows(2).all(|w| w[0] == w[1]),
-            "all five agents must be handed the SAME address, got {addresses:?}"
-        );
-        assert_eq!(users_of(&root, "db"), 5, "five plans must be counted");
-
-        // And they are all counted against one container.
-        let running = running_in(&root);
-        assert_eq!(running.len(), 1);
-        println!(
-            "five agents sharing {} at {}",
-            running[0].what,
-            running[0].address()
-        );
-
-        // Four leaving does not take the database away from the fifth.
-        reconcile(vec![(plans[4].clone(), root.clone())]).await;
-        assert_eq!(users_of(&root, "db"), 1);
-        assert_eq!(
-            container_state(&running[0].handle).await,
-            ContainerState::Running,
-            "the last agent is still working -- the database must still be up"
-        );
-
-        // The last one out stops it.
         reconcile(Vec::new()).await;
-        assert_eq!(users_of(&root, "db"), 0);
-        assert_eq!(
-            container_state(&running[0].handle).await,
-            ContainerState::Stopped
-        );
-
-        let _ = docker(&["rm", "-f", &running[0].handle]).await;
-        let _ = docker(&["volume", "rm", "shopfront-db"]).await;
-        let _ = docker(&["network", "rm", &network_name(&city_key(&root))]).await;
+        for (plan, (handle, _)) in plans.iter().zip(&handles) {
+            assert_eq!(container_state(handle).await, ContainerState::Stopped);
+            let _ = docker(&["rm", "-f", handle]).await;
+            let scope = Scope::Plan(root.clone(), plan.clone());
+            let _ = docker(&["volume", "rm", &scope.volume_name("shopfront-db")]).await;
+            let _ = docker(&["network", "rm", &network_name(&plan_key(&root, plan))]).await;
+        }
     }
 }
 
@@ -1539,7 +1550,7 @@ mod host_scope {
             (bob.clone(), two.path().to_path_buf()),
         ])
         .await;
-        let adopted = running_in(two.path());
+        let adopted = running_in(&bob, two.path());
         assert_eq!(
             adopted[0].address(),
             raised[0].address(),

@@ -3496,7 +3496,11 @@ pub(crate) mod tests {
         // database existed. Survivable while `$MONGODB_URI` was also set;
         // since the prompt became the only channel, it is the whole feature
         // silently missing.
-        crate::services::pretend_a_well_is_running(&city_path, 27017);
+        crate::services::pretend_a_well_is_running(
+            &PlanId::new("plan-briefing"),
+            &city_path,
+            27017,
+        );
         let worktree = city_path.join(".kingdom").join("some-plan-id");
         std::fs::create_dir_all(&worktree).unwrap();
         {

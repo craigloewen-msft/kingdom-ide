@@ -503,14 +503,15 @@ fn workspace_block(
 /// looking for a variable that does not exist, and reading an empty one is a
 /// failure that reads as a broken database.
 fn services_block(plan: &kingdom_core::PlanId, city_root: &Path) -> String {
-    let running = crate::services::running_in(city_root);
+    let running = crate::services::running_in(plan, city_root);
     if running.is_empty() {
         return String::new();
     }
 
     let mut out = String::from(
-        "This project has shared services running -- one set, shared by every \
-         agent working on it, not one per agent. Reach them at these addresses:\n",
+        "This project has services running. The project's own are yours alone -- \
+         a copy raised for this work order, not shared with other agents -- \
+         and the machine's are shared. Reach them at these addresses:\n",
     );
     // The address as *this plan* reaches it, decided in one place for every
     // surface that says it. See `services::address_for`.
@@ -526,7 +527,7 @@ fn services_block(plan: &kingdom_core::PlanId, city_root: &Path) -> String {
         // about to drop a collection should know which of those it is holding.
         let shared_with = match service.scope {
             kingdom_core::ServiceScope::Host => "shared across every project on this machine",
-            kingdom_core::ServiceScope::City => "shared by this project",
+            kingdom_core::ServiceScope::City => "this work order's own copy",
         };
         let _ = writeln!(
             out,
@@ -1338,8 +1339,8 @@ mod tests {
     #[test]
     fn a_plan_with_the_well_on_its_loopback_is_told_to_use_localhost() {
         let city = temp().join("agora");
-        crate::services::pretend_a_well_is_running(&city, 27017);
         let plan = kingdom_core::PlanId::new("plan-told-localhost");
+        crate::services::pretend_a_well_is_running(&plan, &city, 27017);
         crate::namespaces::net::pretend_wells_are_open(&plan, &["172.31.4.10:27017"]);
 
         let block = services_block(&plan, &city);
@@ -1388,8 +1389,8 @@ mod tests {
     #[test]
     fn a_plan_on_the_machines_network_is_still_warned_off_localhost() {
         let city = temp().join("agora-shared");
-        crate::services::pretend_a_well_is_running(&city, 27017);
         let plan = kingdom_core::PlanId::new("plan-on-the-machines-network");
+        crate::services::pretend_a_well_is_running(&plan, &city, 27017);
         crate::namespaces::net::forget_namespace(&plan);
 
         let block = services_block(&plan, &city);
@@ -1415,9 +1416,21 @@ mod tests {
     #[test]
     fn only_the_relayed_one_of_two_services_on_a_port_is_called_local() {
         let city = temp().join("agora-crowded");
-        crate::services::pretend_a_named_well_is_running(&city, "cache", "172.31.4.10", 6379);
-        crate::services::pretend_a_named_well_is_running(&city, "other", "172.31.9.10", 6379);
         let plan = kingdom_core::PlanId::new("plan-told-about-two-caches");
+        crate::services::pretend_a_named_well_is_running(
+            &plan,
+            &city,
+            "cache",
+            "172.31.4.10",
+            6379,
+        );
+        crate::services::pretend_a_named_well_is_running(
+            &plan,
+            &city,
+            "other",
+            "172.31.9.10",
+            6379,
+        );
         crate::namespaces::net::pretend_wells_are_open(&plan, &["172.31.4.10:6379"]);
 
         let block = services_block(&plan, &city);
@@ -1451,8 +1464,8 @@ mod tests {
     #[test]
     fn the_block_follows_the_project_not_the_plans_worktree() {
         let city = temp().join("agora-with-a-worktree");
-        crate::services::pretend_a_well_is_running(&city, 27017);
         let plan = kingdom_core::PlanId::new("plan-in-a-worktree");
+        crate::services::pretend_a_well_is_running(&plan, &city, 27017);
         crate::namespaces::net::forget_namespace(&plan);
 
         // Where an isolated plan actually works: inside the city, under
