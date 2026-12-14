@@ -170,6 +170,7 @@ fn QcDetail(item: WorkItem) -> impl IntoView {
         ItemState::Waiting(g) => (g.reasons.clone(), g.before),
         _ => (Vec::new(), false),
     };
+    let spec = is_spec(&item);
     let summary = item.delivered().map(str::to_string);
     let reasons = item.risk_reasons.clone();
     let external = item.external.clone();
@@ -187,7 +188,7 @@ fn QcDetail(item: WorkItem) -> impl IntoView {
                 <a class="btn sm right" href=href>"Open work order"</a>
             </div>
             <div class="callout blue small why-needed">
-                <b>{if before { "Asks before it builds:" } else { "Why this needs you:" }}</b>
+                <b>{packet_heading(&item, before)}</b>
                 <ul>
                     {reasons_needed.into_iter().map(|r| view! { <li>{r}</li> }).collect_view()}
                 </ul>
@@ -217,7 +218,11 @@ fn QcDetail(item: WorkItem) -> impl IntoView {
                     })}
                 <dt>"Request"</dt>
                 <dd class="request">{item.request.clone()}</dd>
-                {summary.map(|s| view! { <dt>"Delivered"</dt><dd>{s}</dd> })}
+                {summary
+                    .map(|s| {
+                        let label = if spec { "Proposed plan" } else { "Delivered" };
+                        view! { <dt>{label}</dt><dd class="request">{s}</dd> }
+                    })}
                 {(!item.doubts.is_empty())
                     .then(|| {
                         view! {
@@ -392,5 +397,59 @@ fn ReviewPacket(item: Signal<String>, run: PlanId) -> impl IntoView {
                 </div>
             }
         })
+    }
+}
+
+/// Whether the item waits at its line's Spec stage: what it brings is a plan,
+/// not finished work.
+fn is_spec(item: &WorkItem) -> bool {
+    item.stage_kind() == Some(kingdom_core::StageKind::Spec)
+}
+
+/// The heading over the reasons a packet needs the user. A spec says it is a
+/// plan to approve, so it never reads like finished work.
+fn packet_heading(item: &WorkItem, before: bool) -> &'static str {
+    if is_spec(item) {
+        "A plan to approve before anything is built:"
+    } else if before {
+        "Asks before it builds:"
+    } else {
+        "Why this needs you:"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kingdom_core::{CityId, Pipeline, StageKind};
+
+    /// WO-55: a spec waiting at Quality control must say it is the plan to
+    /// approve, not read like finished work.
+    #[test]
+    fn a_spec_waiting_for_review_is_called_a_plan_to_approve() {
+        let line = Pipeline::built_ins()
+            .into_iter()
+            .find(|l| l.stages.iter().any(|s| s.kind == StageKind::Spec))
+            .unwrap();
+        let spec_at = line
+            .stages
+            .iter()
+            .position(|s| s.kind == StageKind::Spec)
+            .unwrap();
+        let mut i = WorkItem::new(
+            WorkItemId::numbered(1),
+            CityId::new("web"),
+            "Add x",
+            line,
+            None,
+        );
+        i.stage = spec_at;
+        i.state = ItemState::Waiting(Default::default());
+        assert_eq!(i.stage_kind(), Some(StageKind::Spec));
+        let h = packet_heading(&i, false).to_lowercase();
+        assert!(
+            h.contains("plan") || h.contains("spec"),
+            "heading was {h:?}"
+        );
     }
 }
