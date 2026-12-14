@@ -127,7 +127,7 @@ pub fn AndonPage() -> impl IntoView {
         <div class="factory-page andon">
             <div class="page-head">
                 <div>
-                    <h1>"Andon"</h1>
+                    <h1>"Stopped work"</h1>
                     <p>
                         "Everything that stopped -- pulled by an agent, a check, a guard, the \
                          plant or a budget. Each says what happened and offers the ways out. \

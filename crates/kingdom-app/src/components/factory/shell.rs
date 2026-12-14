@@ -6,7 +6,7 @@
 //! something.
 
 use crate::app::KingdomState;
-use kingdom_core::{Attention, CityId, ItemState, PlanStatus};
+use kingdom_core::{Attention, CityId, ItemState, Plan, PlanStatus, WorkItem};
 use leptos::prelude::*;
 use leptos_router::components::Outlet;
 use leptos_router::hooks::{use_location, use_navigate, use_query_map};
@@ -37,7 +37,7 @@ const OPERATE: &[NavLink] = &[
     NavLink {
         path: "/andon",
         icon: "\u{2691}",
-        label: "Andon",
+        label: "Stopped work",
     },
     NavLink {
         path: "/pulls",
@@ -94,6 +94,51 @@ pub(crate) struct Tally {
     pub working: usize,
     pub awaiting: usize,
     pub stopped: usize,
+    /// The user's own plans awaiting review or stopped. They show in the top
+    /// bar, but not on the Quality control or Stopped work badges: those
+    /// pages list work items only, and a badge must count what its page shows.
+    pub plans_awaiting: usize,
+    pub plans_stopped: usize,
+}
+
+/// The top bar's and the nav's counts: work items and the user's own plans,
+/// under the project filter.
+pub(crate) fn tally(
+    items: &[WorkItem],
+    plans: &[Plan],
+    project: Option<&CityId>,
+    attention_of: impl Fn(&Plan) -> Option<Attention>,
+) -> Tally {
+    let mut tally = Tally::default();
+    for item in items {
+        if project.is_some_and(|c| &item.project != c) {
+            continue;
+        }
+        match item.state {
+            ItemState::Queued | ItemState::Running => tally.working += 1,
+            ItemState::Waiting(_) => tally.awaiting += 1,
+            ItemState::Stopped { .. } => tally.stopped += 1,
+            _ => {}
+        }
+    }
+    // Plans a line manages are counted through their item, above.
+    for plan in plans
+        .iter()
+        .filter(|p| !p.is_subagent() && p.managed_by.is_none())
+    {
+        if project.is_some_and(|c| &plan.city != c) {
+            continue;
+        }
+        let attention = attention_of(plan);
+        if attention == Some(Attention::Question) || plan.status == PlanStatus::Failed {
+            tally.plans_stopped += 1;
+        } else if attention.is_some() || plan.status == PlanStatus::AwaitingReview {
+            tally.plans_awaiting += 1;
+        } else if plan.is_busy() {
+            tally.working += 1;
+        }
+    }
+    tally
 }
 
 #[component]
@@ -117,47 +162,11 @@ pub fn Shell() -> impl IntoView {
 
     let tally = Memo::new(move |_| {
         let project = state.project.get();
-        let mut tally = state.items.with(|items| {
-            let mut tally = Tally::default();
-            for item in items {
-                if project.as_ref().is_some_and(|c| &item.project != c) {
-                    continue;
-                }
-                match item.state {
-                    ItemState::Queued | ItemState::Running => tally.working += 1,
-                    ItemState::Waiting(_) => tally.awaiting += 1,
-                    ItemState::Stopped { .. } => tally.stopped += 1,
-                    _ => {}
-                }
-            }
-            tally
-        });
-        // Plans a line manages are counted through their item, above.
-        let plans = state.kingdom.with(|k| {
-            let mut tally = Tally::default();
-            for plan in k
-                .plans
-                .iter()
-                .filter(|p| !p.is_subagent() && p.managed_by.is_none())
-            {
-                if project.as_ref().is_some_and(|c| &plan.city != c) {
-                    continue;
-                }
-                let attention = state.attention_of(plan);
-                if attention == Some(Attention::Question) || plan.status == PlanStatus::Failed {
-                    tally.stopped += 1;
-                } else if attention.is_some() || plan.status == PlanStatus::AwaitingReview {
-                    tally.awaiting += 1;
-                } else if plan.is_busy() {
-                    tally.working += 1;
-                }
-            }
-            tally
-        });
-        tally.working += plans.working;
-        tally.awaiting += plans.awaiting;
-        tally.stopped += plans.stopped;
-        tally
+        state.items.with(|items| {
+            state
+                .kingdom
+                .with(|k| tally(items, &k.plans, project.as_ref(), |p| state.attention_of(p)))
+        })
     });
 
     let projects = move || {
@@ -219,7 +228,10 @@ pub fn Shell() -> impl IntoView {
                     };
                     match path {
                         "/intake" => Some((asking(), "hot")),
-                        "/floor" => Some((t.working + t.awaiting + t.stopped, "")),
+                        "/floor" => Some((
+                            t.working + t.awaiting + t.stopped + t.plans_awaiting + t.plans_stopped,
+                            "",
+                        )),
                         "/qc" => Some((t.awaiting, "hot")),
                         "/andon" => Some((t.stopped, "red")),
                         _ => None,
@@ -304,12 +316,12 @@ pub fn Shell() -> impl IntoView {
                 </span>
                 <span class="stat" title="Work waiting on your judgement">
                     <span class="dot blue"></span>
-                    <b>{move || tally.get().awaiting}</b>
+                    <b>{move || { let t = tally.get(); t.awaiting + t.plans_awaiting }}</b>
                     " awaiting you"
                 </span>
                 <span class="stat" title="Work that has stopped and needs you to unblock it">
                     <span class="dot red"></span>
-                    <b>{move || tally.get().stopped}</b>
+                    <b>{move || { let t = tally.get(); t.stopped + t.plans_stopped }}</b>
                     " stopped"
                 </span>
                 <a
@@ -359,6 +371,54 @@ pub fn Shell() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kingdom_core::{Isolation, ModelChoice, PlanId, Workspace};
+
+    fn plan(id: &str, status: PlanStatus) -> Plan {
+        let mut plan = Plan::opened(
+            PlanId::new(id),
+            CityId::new("kingdom-ide"),
+            "A plan",
+            &ModelChoice::new("mock", None),
+            Workspace::in_place("/dev/kingdom-ide"),
+            Isolation::Shared,
+        );
+        plan.status = status;
+        plan
+    }
+
+    /// The nav badge on Quality control and Andon must count what those pages
+    /// show. They list work items only; a plan awaiting review or failed is not
+    /// on either page, so it must not light either badge -- otherwise the user
+    /// sees "2" and clicks through to an empty screen.
+    #[test]
+    fn the_qc_and_andon_badges_count_only_what_those_pages_list() {
+        let plans = vec![
+            plan("plan-a", PlanStatus::AwaitingReview),
+            plan("plan-b", PlanStatus::AwaitingReview),
+            plan("plan-c", PlanStatus::Failed),
+        ];
+        let t = tally(&[], &plans, None, |_| None);
+        assert_eq!(
+            t.awaiting, 0,
+            "Quality control shows nothing, yet its badge says {}",
+            t.awaiting
+        );
+        assert_eq!(
+            t.stopped, 0,
+            "Andon shows nothing, yet its badge says {}",
+            t.stopped
+        );
+    }
+
+    /// "Andon" is factory jargon; the nav must say what the screen is.
+    #[test]
+    fn the_stopped_work_link_says_what_it_is() {
+        let link = OPERATE.iter().find(|l| l.path == "/andon").unwrap();
+        assert_ne!(
+            link.label, "Andon",
+            "the nav shows the bare jargon \"Andon\""
+        );
+    }
 
     #[test]
     fn a_link_carries_the_project_filter_only_when_there_is_one() {
