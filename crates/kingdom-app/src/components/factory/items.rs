@@ -98,7 +98,10 @@ pub(crate) fn whereabouts(item: &WorkItem) -> String {
         .map(|k| k.label().to_string())
         .unwrap_or_default();
     match &item.state {
-        ItemState::Queued => format!("Queued for {stage}"),
+        ItemState::Queued => match item.waiting_for() {
+            Some(slot) => format!("Queued for {stage}: waiting for {}", slot.label()),
+            None => format!("Queued for {stage}"),
+        },
         ItemState::Running if item.waiting_on.is_some() => format!(
             "{stage}: waiting on {}",
             item.waiting_on.as_deref().unwrap_or_default()

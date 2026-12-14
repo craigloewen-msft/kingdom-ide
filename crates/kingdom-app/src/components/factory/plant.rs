@@ -100,6 +100,11 @@ fn Plant(plant: PlantStatus) -> impl IntoView {
     } else {
         plant.slots_used as f32 / plant.slots_total as f32
     };
+    let general = if plant.general_slots_total == 0 {
+        0.0
+    } else {
+        plant.general_slots_used as f32 / plant.general_slots_total as f32
+    };
     let leases = plant.leases.clone();
     let lines = plant.lines.clone();
 
@@ -126,10 +131,16 @@ fn Plant(plant: PlantStatus) -> impl IntoView {
                 </div>
             </div>
             <div class="kpi">
-                <div class="label">"Run slots"</div>
+                <div class="label">"Agent slots"</div>
                 <div class="value">{format!("{} / {}", plant.slots_used, plant.slots_total)}</div>
                 <div class=meter_class(slots)><i style=format!("width:{}", percent(slots))></i></div>
-                <div class="tiny faint">"Items working at once; the rest queue."</div>
+                <div class="tiny faint">"Agents working at once; the rest queue."</div>
+            </div>
+            <div class="kpi">
+                <div class="label">"General slots"</div>
+                <div class="value">{format!("{} / {}", plant.general_slots_used, plant.general_slots_total)}</div>
+                <div class=meter_class(general)><i style=format!("width:{}", percent(general))></i></div>
+                <div class="tiny faint">"Checks, builds and ships running at once, with no agent."</div>
             </div>
         </div>
         {plant.namespaces_problem.clone().map(|p| view! {

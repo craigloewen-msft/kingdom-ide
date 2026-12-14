@@ -19,18 +19,29 @@
 use super::store;
 use crate::api::lock;
 use kingdom_core::flow::{self, Event, Policy};
+use kingdom_core::work::SlotKind;
 use kingdom_core::{
     stop, CheckOutcome, CheckResult, CityId, Effect, Entry, ItemState, PlanId, PlanStatus, Speaker,
     StageKind, StageReport, StopKind, Timestamp, WorkItem, WorkItemId,
 };
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::Notify;
 
-/// The most effects in flight at once, across the whole factory.
-pub const MOST_RUNNING: usize = 4;
+/// The most agent runs in flight at once, across the whole factory.
+pub const MOST_AGENTS: usize = 4;
+/// The most agent-free effects (checks, commands, shipping) in flight at once.
+pub const MOST_GENERAL: usize = 10;
+
+/// The cap on the pool `kind`.
+pub fn most(kind: SlotKind) -> usize {
+    match kind {
+        SlotKind::Agent => MOST_AGENTS,
+        SlotKind::General => MOST_GENERAL,
+    }
+}
 
 /// How often the engine looks without being nudged.
 const TICK: Duration = Duration::from_secs(2);
@@ -42,7 +53,7 @@ type Slot = (String, WorkItemId);
 
 struct Engine {
     wake: Notify,
-    in_flight: Mutex<HashSet<Slot>>,
+    in_flight: Mutex<HashMap<Slot, SlotKind>>,
     started: AtomicBool,
 }
 
@@ -50,18 +61,21 @@ fn engine() -> &'static Engine {
     static ENGINE: OnceLock<Engine> = OnceLock::new();
     ENGINE.get_or_init(|| Engine {
         wake: Notify::new(),
-        in_flight: Mutex::new(HashSet::new()),
+        in_flight: Mutex::new(HashMap::new()),
         started: AtomicBool::new(false),
     })
 }
 
-fn in_flight() -> std::sync::MutexGuard<'static, HashSet<Slot>> {
+fn in_flight() -> std::sync::MutexGuard<'static, HashMap<Slot, SlotKind>> {
     engine().in_flight.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// How many of the factory at `root`'s slots are working now.
-pub fn busy(root: &str) -> usize {
-    in_flight().iter().filter(|(r, _)| r == root).count()
+/// How many of the factory at `root`'s slots of `kind` are working now.
+pub fn busy(root: &str, kind: SlotKind) -> usize {
+    in_flight()
+        .iter()
+        .filter(|((r, _), k)| r == root && **k == kind)
+        .count()
 }
 
 /// Starts the engine, once. Safe to call from anywhere on the server; outside
@@ -121,16 +135,27 @@ pub fn tick() {
         let Some(effect) = item.pending_effect.clone() else {
             continue;
         };
-        if item.state != ItemState::Running || !claim(&root, &item.id) {
+        if item.state != ItemState::Running || !claim(&root, &item.id, effect.slot_kind()) {
             continue;
         }
         spawn(root.clone(), item.id.clone(), effect, true);
     }
 
-    let mut busy = in_flight().iter().filter(|(r, _)| *r == root).count();
+    let mut agents = busy(&root, SlotKind::Agent);
+    let mut general = busy(&root, SlotKind::General);
     for item in items.iter().filter(|i| flow::wants_slot(i)) {
-        if busy >= MOST_RUNNING {
-            break;
+        let Some(kind) = item.waiting_for() else {
+            continue;
+        };
+        // A full pool skips only its own kind, so a queued Ship never waits
+        // behind four agents.
+        if !has_room(kind, agents, general) {
+            if !has_room(SlotKind::Agent, agents, general)
+                && !has_room(SlotKind::General, agents, general)
+            {
+                break;
+            }
+            continue;
         }
         if let Some(wip) = item.line.wip.filter(|w| *w > 0) {
             let on_line = items
@@ -145,13 +170,16 @@ pub fn tick() {
                 continue;
             }
         }
-        if !claim(&root, &item.id) {
+        if !claim(&root, &item.id, kind) {
             continue;
         }
         match apply(&item.id, Event::Dispatched) {
             Ok(next) => match next.pending_effect.clone() {
                 Some(effect) => {
-                    busy += 1;
+                    match kind {
+                        SlotKind::Agent => agents += 1,
+                        SlotKind::General => general += 1,
+                    }
                     spawn(root.clone(), item.id.clone(), effect, false);
                 }
                 None => release(&root, &item.id),
@@ -238,8 +266,22 @@ pub fn note_doing(id: &WorkItemId, doing: Option<String>) {
     }
 }
 
-fn claim(root: &str, id: &WorkItemId) -> bool {
-    in_flight().insert((root.to_string(), id.clone()))
+/// Whether the pool `kind` has a free slot, given how many of each are busy.
+fn has_room(kind: SlotKind, agents: usize, general: usize) -> bool {
+    match kind {
+        SlotKind::Agent => agents < most(kind),
+        SlotKind::General => general < most(kind),
+    }
+}
+
+fn claim(root: &str, id: &WorkItemId, kind: SlotKind) -> bool {
+    let mut slots = in_flight();
+    let key = (root.to_string(), id.clone());
+    if slots.contains_key(&key) {
+        return false;
+    }
+    slots.insert(key, kind);
+    true
 }
 
 fn release(root: &str, id: &WorkItemId) {
@@ -713,5 +755,19 @@ pub fn note_usage(run: &PlanId, model: &str, tokens_in: u64, tokens_out: u64) {
         item.cost.add(model, tokens_in, tokens_out);
         let saved = item.clone();
         let _ = store::save(&root, &saved);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_pool_leaves_the_other_open() {
+        assert!(!has_room(SlotKind::Agent, MOST_AGENTS, 0));
+        assert!(has_room(SlotKind::General, MOST_AGENTS, 0));
+        assert!(has_room(SlotKind::Agent, 0, MOST_GENERAL));
+        assert!(!has_room(SlotKind::General, 0, MOST_GENERAL));
+        assert_eq!((MOST_AGENTS, MOST_GENERAL), (4, 10));
     }
 }

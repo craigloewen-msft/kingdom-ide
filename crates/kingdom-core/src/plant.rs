@@ -47,6 +47,9 @@ pub struct PlantStatus {
     pub machine: Machine,
     pub slots_used: usize,
     pub slots_total: usize,
+    /// Slots for work no agent is present for: checks, commands, shipping.
+    pub general_slots_used: usize,
+    pub general_slots_total: usize,
     pub leases: Vec<Leased>,
     pub lines: Vec<LineIsolation>,
     /// Why a network or machine of its own cannot be had here, if it cannot.

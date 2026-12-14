@@ -188,8 +188,13 @@ pub async fn plant_status(
     }
     Ok(PlantStatus {
         machine: machine(),
-        slots_used: crate::factory::engine::busy(&root),
-        slots_total: crate::factory::engine::MOST_RUNNING,
+        slots_used: crate::factory::engine::busy(&root, kingdom_core::work::SlotKind::Agent),
+        slots_total: crate::factory::engine::MOST_AGENTS,
+        general_slots_used: crate::factory::engine::busy(
+            &root,
+            kingdom_core::work::SlotKind::General,
+        ),
+        general_slots_total: crate::factory::engine::MOST_GENERAL,
         leases: crate::factory::leases::rows(),
         lines,
         namespaces_problem: crate::namespaces::availability()

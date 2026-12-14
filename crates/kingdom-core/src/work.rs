@@ -390,7 +390,42 @@ pub enum Effect {
     ConfirmRed { stage: usize, attempt: u32 },
 }
 
+/// Which queue a work item waits in: for an agent, or for anything else
+/// (checks, builds, commands, shipping), which only the machine limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SlotKind {
+    Agent,
+    General,
+}
+
+impl SlotKind {
+    /// The pool the stage `kind` runs in.
+    pub fn of_stage(kind: StageKind) -> Self {
+        match kind.executor() {
+            crate::pipeline::Executor::Agent => SlotKind::Agent,
+            _ => SlotKind::General,
+        }
+    }
+
+    /// The queue's name as shown.
+    pub fn label(&self) -> &'static str {
+        match self {
+            SlotKind::Agent => "an agent",
+            SlotKind::General => "a general slot",
+        }
+    }
+}
+
 impl Effect {
+    pub fn slot_kind(&self) -> SlotKind {
+        match self {
+            Effect::StartRun { .. } => SlotKind::Agent,
+            Effect::RunChecks { .. } | Effect::Ship { .. } | Effect::ConfirmRed { .. } => {
+                SlotKind::General
+            }
+        }
+    }
+
     pub fn stage(&self) -> usize {
         match self {
             Effect::StartRun { stage, .. }
@@ -666,6 +701,22 @@ impl WorkItem {
         self.current_stage().map(|s| s.kind)
     }
 
+    /// What it is waiting on: the queue it is in while queued, or the slot it
+    /// holds while its effect runs. `None` when it needs no slot.
+    pub fn waiting_for(&self) -> Option<SlotKind> {
+        match (&self.state, &self.pending_effect) {
+            (ItemState::Running, Some(effect)) => Some(effect.slot_kind()),
+            (ItemState::Queued, _) => {
+                let kind = self.stage_kind()?;
+                match kind.executor() {
+                    crate::pipeline::Executor::Pass | crate::pipeline::Executor::Gate => None,
+                    _ => Some(SlotKind::of_stage(kind)),
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// The stage's name as shown, or the final state's.
     pub fn stage_label(&self) -> &str {
         match self.current_stage() {
@@ -746,6 +797,66 @@ impl ItemPulse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_waiting_item_records_which_queue_it_is_in() {
+        let mut item = at_qc(1, Risk::Low, 0);
+        let at = |item: &mut WorkItem, kind: StageKind| {
+            item.stage = item
+                .line
+                .stages
+                .iter()
+                .position(|s| s.kind == kind)
+                .unwrap();
+        };
+        item.state = ItemState::Queued;
+        at(&mut item, StageKind::Build);
+        assert_eq!(item.waiting_for(), Some(SlotKind::Agent));
+        at(&mut item, StageKind::Verify);
+        assert_eq!(item.waiting_for(), Some(SlotKind::General));
+        at(&mut item, StageKind::Ship);
+        assert_eq!(item.waiting_for(), Some(SlotKind::General));
+        at(&mut item, StageKind::Qc);
+        assert_eq!(item.waiting_for(), None, "a gate takes no slot");
+        // Running, the effect it carries decides: a repro check is general.
+        item.state = ItemState::Running;
+        item.pending_effect = Some(Effect::ConfirmRed {
+            stage: 0,
+            attempt: 1,
+        });
+        assert_eq!(item.waiting_for(), Some(SlotKind::General));
+    }
+
+    #[test]
+    fn only_agent_runs_take_an_agent_slot() {
+        assert_eq!(
+            Effect::StartRun {
+                stage: 0,
+                attempt: 1
+            }
+            .slot_kind(),
+            SlotKind::Agent
+        );
+        for e in [
+            Effect::RunChecks {
+                stage: 0,
+                attempt: 1,
+            },
+            Effect::Ship {
+                stage: 0,
+                attempt: 1,
+            },
+            Effect::ConfirmRed {
+                stage: 0,
+                attempt: 1,
+            },
+        ] {
+            assert_eq!(e.slot_kind(), SlotKind::General);
+        }
+        assert_eq!(SlotKind::of_stage(StageKind::Build), SlotKind::Agent);
+        assert_eq!(SlotKind::of_stage(StageKind::Verify), SlotKind::General);
+        assert_eq!(SlotKind::of_stage(StageKind::Ship), SlotKind::General);
+    }
 
     fn at_qc(n: u64, risk: Risk, made: i64) -> WorkItem {
         let mut item = WorkItem::new(
