@@ -209,7 +209,6 @@ pub fn Floor() -> impl IntoView {
                 <h2>"New work order"</h2>
                 <OrderComposer/>
             </div>
-            <FlowMap/>
             <div class="line stations">{stations}</div>
             <Show when=move || !finished.with(|f| f.is_empty())>
                 <div class="card finished">
@@ -236,58 +235,6 @@ pub fn Floor() -> impl IntoView {
                 <div class="line floor-columns">{columns}</div>
             </details>
         </div>
-    }
-}
-
-/// The whole flow on one card: where work comes in, the stations each line
-/// takes it through, and where the user judges it before it ships.
-#[component]
-fn FlowMap() -> impl IntoView {
-    let rows = kingdom_core::pipeline::Pipeline::built_ins()
-        .into_iter()
-        .map(|line| {
-            let stages = line
-                .stages
-                .iter()
-                .map(|stage| {
-                    let kind = stage.kind;
-                    view! {
-                        <span class="flow-arrow">"\u{2192}"</span>
-                        <span
-                            class="flow-step"
-                            class:gate=kind == StageKind::Qc
-                            title=station_blurb(kind)
-                        >
-                            {kind.label()}
-                        </span>
-                    }
-                })
-                .collect_view();
-            view! {
-                <div class="flow-row">
-                    <span class="flow-source">{kingdom_core::flow::intake_of(&line)}</span>
-                    <span class="flow-arrow">"\u{2192}"</span>
-                    <span class="flow-line">{line.name.clone()}</span>
-                    {stages}
-                </div>
-            }
-        })
-        .collect_view();
-    view! {
-        <details class="card flow-map" open>
-            <summary>
-                <b>"How work flows"</b>
-                <span class="muted small">
-                    " \u{2014} intake \u{2192} line \u{2192} stations \u{2192} your QC \u{2192} ship"
-                </span>
-            </summary>
-            <p class="muted small">
-                "Requests arrive from issues, pull requests, or you. Triage routes each to a line; \
-                 agents build and review, checks verify, and nothing ships until it passes QC \
-                 \u{2014} the gold station, where you judge it. Hover a station for what it does."
-            </p>
-            <div class="flow-rows">{rows}</div>
-        </details>
     }
 }
 

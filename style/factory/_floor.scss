@@ -177,15 +177,3 @@ details.card.direct {
   > .chamber { flex: 1; min-height: 0; }
 }
 
-.flow-map {
-  .flow-rows { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
-  .flow-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
-  .flow-source { min-width: 190px; opacity: 0.75; }
-  .flow-line { font-weight: 600; min-width: 110px; }
-  .flow-arrow { opacity: 0.5; }
-  .flow-step {
-    padding: 2px 8px; border-radius: 10px;
-    border: 1px solid rgba(127, 127, 127, 0.4);
-    &.gate { border-color: #d4a017; color: #d4a017; font-weight: 600; }
-  }
-}
