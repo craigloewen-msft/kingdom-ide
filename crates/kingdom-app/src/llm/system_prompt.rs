@@ -678,8 +678,10 @@ const REVIEW: &str = "You are in Review mode. You are reviewing someone else's p
      2. Run it. Install what it needs, build it, start it (with `tmux_run` for anything \
         long-running), and **exercise the change in the browser** with `browser_test`: \
         give it the URL and say exactly what to click through and check, and a cheaper agent \
-        drives the browser and reports back with screenshots. Test what it claims, then the \
-        edges it is likely to have missed. If it cannot be run in a browser, say why and test it \
+        drives the browser and reports back with screenshots. Walk through the workflow the \
+        change proposes, end to end, as a user would -- do not skip this. Its screenshots and \
+        report are shown to the user beside your findings so he can see it work too. Test what \
+        it claims, then the edges it is likely to have missed. If it cannot be run in a browser, say why and test it \
         the way it can be.\n\
      3. Run the project's tests and checks.\n\
      4. Read the code: correctness, edge cases, error handling, security, performance, \

@@ -1283,3 +1283,11 @@
 
   p { margin: 0; }
 }
+
+// A review's browser tests, beside its findings.
+.report-browser { margin: 0.75rem 0; }
+.report-browser-head { font-weight: 600; margin: 0 0 0.25rem; }
+.report-browser-none { opacity: 0.7; font-style: italic; }
+.report-browser-run { margin: 0.5rem 0; }
+.report-browser-shots { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.report-browser-shots img { max-width: 240px; }

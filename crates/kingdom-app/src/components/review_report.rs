@@ -26,6 +26,8 @@ use leptos::prelude::*;
 #[component]
 pub fn ReviewReport(
     review: PullRequestReview,
+    /// The reviewing plan, whose browser tests are shown with the findings.
+    plan: kingdom_core::PlanId,
     /// The pull request the findings are about, as it was checked out.
     pull: PullRequestRef,
     /// Asks for a plan that fixes what was found, on the pull request itself.
@@ -122,6 +124,8 @@ pub fn ReviewReport(
             </p>
 
             <Prose text=without_headline(&review.body) class="proposal-body"/>
+
+            <BrowserTests plan=plan/>
 
             <ThreadView discussion=discussion new_ids=new_ids/>
 
@@ -334,6 +338,56 @@ fn ThreadView(
                 </div>
             }
         })}
+    }
+}
+
+/// The browser tests the review ran: what each checked, its report, and its
+/// screenshots, each a link to the tester's own conversation. Live, because a
+/// tester's record arrives on the same signal as everything else.
+#[component]
+fn BrowserTests(plan: kingdom_core::PlanId) -> impl IntoView {
+    let state = expect_context::<crate::app::KingdomState>();
+    let parent = plan.clone();
+    let runs = Memo::new(move |_| state.kingdom.with(|k| k.browser_tests_of(&parent)));
+    view! {
+        <div class="report-browser">
+            <p class="report-browser-head">"Tested in the browser"</p>
+            <Show
+                when=move || !runs.get().is_empty()
+                fallback=|| view! {
+                    <p class="report-browser-none">
+                        "The agent did not test this in the browser."
+                    </p>
+                }
+            >
+                {
+                    let plan = plan.clone();
+                    move || runs.get().into_iter().map(|run| {
+                        let href = format!("/plan/{}", run.plan);
+                        let shots = run.screenshots.iter()
+                            .map(|path| {
+                                let src = crate::artifact::url(&plan, path);
+                                view! {
+                                    <a class="deed-sight" href=src.clone() target="_blank" rel="noreferrer">
+                                        <img src=src.clone() alt="A screenshot the browser test took"/>
+                                    </a>
+                                }
+                            })
+                            .collect_view();
+                        view! {
+                            <div class="report-browser-run">
+                                <a class="errand-link" href=href>
+                                    {format!("{} \u{00b7} {}", run.task, run.status.label())}
+                                    " \u{2192} the test's chat"
+                                </a>
+                                {run.report.map(|r| view! { <Prose text=r class="thread-body"/> })}
+                                <div class="report-browser-shots">{shots}</div>
+                            </div>
+                        }
+                    }).collect_view()
+                }
+            </Show>
+        </div>
     }
 }
 

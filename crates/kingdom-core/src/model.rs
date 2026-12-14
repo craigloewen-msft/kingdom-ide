@@ -47,6 +47,20 @@ pub struct Kingdom {
     pub requests: Vec<crate::intake::Request>,
 }
 
+/// One browser test a plan ran, as [`Kingdom::browser_tests_of`] reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrowserTestRun {
+    /// The tester's own plan, whose conversation is the whole session.
+    pub plan: PlanId,
+    /// What it was asked to check.
+    pub task: String,
+    pub status: PlanStatus,
+    /// Its last words: the PASS/FAIL report, once it has one.
+    pub report: Option<String>,
+    /// Workspace-relative paths of the screenshots it took.
+    pub screenshots: Vec<String>,
+}
+
 impl Kingdom {
     /// An empty kingdom, shown before any folder has been chosen.
     pub fn unopened() -> Self {
@@ -109,6 +123,51 @@ impl Kingdom {
             Some(subagent) => &subagent.parent == parent && subagent.tool_call == tool_call,
             None => false,
         })
+    }
+
+    /// Every browser test a plan ran, in the order it ran them: what each
+    /// tester was asked, its own conversation, its last words and the
+    /// screenshots it took. A review's findings card shows these so the user
+    /// can see for himself that the change works, not only read that it does.
+    pub fn browser_tests_of(&self, parent: &PlanId) -> Vec<BrowserTestRun> {
+        let Some(plan) = self.plan(parent) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in &plan.transcript {
+            let Entry::Tool(call) = entry else { continue };
+            if call.tool != "browser_test" {
+                continue;
+            }
+            for tester in self.subagents_of(parent, &call.id) {
+                let mut screenshots = Vec::new();
+                let mut report = None;
+                for e in &tester.transcript {
+                    match e {
+                        Entry::Tool(t) => screenshots.extend(
+                            t.artifacts()
+                                .iter()
+                                .filter(|a| a.is_image())
+                                .map(|a| a.path.clone()),
+                        ),
+                        Entry::Message(m)
+                            if m.speaker == Speaker::Assistant && !m.body.trim().is_empty() =>
+                        {
+                            report = Some(m.body.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                out.push(BrowserTestRun {
+                    plan: tester.id.clone(),
+                    task: tester.prompt.clone(),
+                    status: tester.status,
+                    report,
+                    screenshots,
+                });
+            }
+        }
+        out
     }
 
     /// Files a plan into the kingdom, replacing whatever was there under its id.
@@ -6006,5 +6065,63 @@ mod isolation_tests {
             "a different model is still the same worktree -- only the thinking changes"
         );
         assert_eq!(second_opinion.permissions, Permissions::Browse);
+    }
+}
+
+#[cfg(test)]
+mod browser_test_tests {
+    use super::*;
+
+    /// A review's browser tests are found through its `browser_test` calls,
+    /// with each tester's screenshots and final report -- what the findings
+    /// card puts in front of the user.
+    #[test]
+    fn a_plans_browser_tests_carry_their_screenshots_and_report() {
+        let mut parent = Plan::opened(
+            PlanId::new("plan-1"),
+            CityId::new("c1"),
+            "Review #7",
+            &ModelChoice::new("mock", None),
+            Workspace::in_place("/dev/testburg"),
+            Isolation::Shared,
+        );
+        parent.begin_tool_call(ToolCall::started(
+            "call-1",
+            "browser_test",
+            serde_json::json!({}),
+        ));
+        parent.begin_tool_call(ToolCall::started("call-2", "bash", serde_json::json!({})));
+
+        let mut tester = Plan::spawned(PlanId::new("plan-2"), &parent, "call-1", "Click save");
+        tester.begin_tool_call(ToolCall::started(
+            "s1",
+            "browser_screenshot",
+            serde_json::json!({}),
+        ));
+        tester.settle_tool_call(
+            "s1",
+            ToolOutcome::produced(
+                "shot",
+                vec![ToolArtifact {
+                    path: ".kingdom/artifacts/shot-1.png".into(),
+                    media_type: "image/png".into(),
+                }],
+            ),
+        );
+        tester.transcript.push(Entry::Message(Message::new(
+            Speaker::Assistant,
+            "PASS: saved",
+        )));
+        let other = Plan::spawned(PlanId::new("plan-3"), &parent, "call-2", "unrelated");
+
+        let mut kingdom = Kingdom::unopened();
+        kingdom.plans = vec![parent, tester, other];
+
+        let runs = kingdom.browser_tests_of(&PlanId::new("plan-1"));
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].plan, PlanId::new("plan-2"));
+        assert_eq!(runs[0].task, "Click save");
+        assert_eq!(runs[0].screenshots, vec![".kingdom/artifacts/shot-1.png"]);
+        assert_eq!(runs[0].report.as_deref(), Some("PASS: saved"));
     }
 }

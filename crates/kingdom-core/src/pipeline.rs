@@ -137,7 +137,10 @@ impl StageKind {
                  and make sure the tests pass."
             }
             StageKind::Review => {
-                "Review the change. Build it, run it, read it, and hand back your findings."
+                "Review the change. Build it, run it, read it, and hand back your findings. If it \
+                 has anything a browser can show, start it and walk through the workflow it \
+                 changes with `browser_test`: the screenshots and the tester's report are put \
+                 in front of the user beside your findings, so he can check it works too."
             }
             _ => "",
         }

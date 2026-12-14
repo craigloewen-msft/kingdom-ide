@@ -357,6 +357,7 @@ fn ReviewPacket(item: Signal<String>, run: PlanId) -> impl IntoView {
                 <div class="review-packet">
                     <ReviewReport
                         review=review
+                        plan=run.get_value()
                         pull=pull
                         on_fix=Callback::new(move |()| {
                             fix.dispatch(());

@@ -1442,6 +1442,7 @@ fn ConversationBody(
                         {move || findings.get().zip(pull.get_value()).map(|(review, pull)| view! {
                             <ReviewReport
                                 review=review
+                                plan=id.get_value()
                                 pull=pull
                                 on_fix=on_fix
                                 fixing=fixing_pending
