@@ -214,7 +214,7 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
 
     let model_override = match &spec.model {
         Some(m) => Some(choose(Some(&ModelChoice::new(m.clone(), None))).await),
-        None => None,
+        None => routine_model(&run, spec.kind).await,
     };
 
     raise_isolation(&run, &item).await?;
@@ -272,6 +272,18 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
             Ok(())
         }
     }
+}
+
+/// A cheaper model for a stage that does not need the run's strongest one,
+/// when the line names none; see `llm::catalogue::stage_model_id`.
+async fn routine_model(run: &PlanId, kind: kingdom_core::StageKind) -> Option<ModelChoice> {
+    let current = crate::api::snapshot(run)?.choice();
+    if current.model == crate::llm::mock::MODEL_ID {
+        return None;
+    }
+    let catalogue = crate::llm::catalogue::catalogue().await;
+    let id = crate::llm::catalogue::stage_model_id(&catalogue.options, kind, &current.model)?;
+    Some(catalogue.resolve(Some(&ModelChoice::new(id, None))))
 }
 
 /// Walls the run off further when the item now needs it -- the user gave it a

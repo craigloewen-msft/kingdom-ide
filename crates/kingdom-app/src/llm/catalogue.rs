@@ -98,6 +98,38 @@ pub fn browser_tester_id(
     })
 }
 
+/// Mid-tier models, best first, for agent stages whose work is routine
+/// enough that the strongest model is wasted on it. Substrings of the id, as
+/// with [`CHEAP_FOR_BROWSING`].
+const MID_TIER: &[&str] = &["sonnet", "gpt-5-mini", "gpt-4.1", "haiku", "mini"];
+
+/// Which model an agent stage the line names no model for is handed to, or
+/// `None` for "the run's own".
+///
+/// Building and reviewing need the strongest model on offer, so they keep the
+/// run's. Writing a failing test and resolving a rebase are narrower jobs and
+/// go to the first mid-tier model that can take tools. A run on the mock stays
+/// on the mock, so an offline rehearsal never reaches for a real model.
+pub fn stage_model_id(
+    options: &[kingdom_core::ModelOption],
+    kind: kingdom_core::StageKind,
+    run_model: &str,
+) -> Option<String> {
+    use kingdom_core::StageKind;
+    if run_model == super::mock::MODEL_ID {
+        return None;
+    }
+    if !matches!(kind, StageKind::Reproduce | StageKind::Integrate) {
+        return None;
+    }
+    MID_TIER.iter().find_map(|needle| {
+        options
+            .iter()
+            .find(|o| o.can_act && o.id.to_ascii_lowercase().contains(needle))
+            .map(|o| o.id.clone())
+    })
+}
+
 /// Combines two providers' credential states into the one the picker shows.
 ///
 /// Deliberately pessimistic. The mock is always `Ready`, so an optimistic rule
@@ -147,6 +179,32 @@ mod tests {
         let mut mute = option("copilot/claude-haiku-4.5", false);
         mute.can_act = false;
         assert_eq!(browser_tester_id(&[mute], None), None);
+    }
+
+    #[test]
+    fn routine_stages_go_to_a_mid_tier_model_and_the_hard_ones_stay_put() {
+        use kingdom_core::StageKind;
+        let options = vec![
+            option("copilot/claude-opus-5", true),
+            option("copilot/claude-haiku-4.5", false),
+            option("copilot/claude-sonnet-4.5", false),
+        ];
+        let opus = "copilot/claude-opus-5";
+        assert_eq!(
+            stage_model_id(&options, StageKind::Reproduce, opus).as_deref(),
+            Some("copilot/claude-sonnet-4.5")
+        );
+        assert_eq!(
+            stage_model_id(&options, StageKind::Integrate, opus).as_deref(),
+            Some("copilot/claude-sonnet-4.5")
+        );
+        assert_eq!(stage_model_id(&options, StageKind::Build, opus), None);
+        assert_eq!(stage_model_id(&options, StageKind::Review, opus), None);
+        // A rehearsal on the mock never reaches for a real model.
+        assert_eq!(
+            stage_model_id(&options, StageKind::Reproduce, crate::llm::mock::MODEL_ID),
+            None
+        );
     }
 
     fn option(id: &str, recommended: bool) -> ModelOption {
