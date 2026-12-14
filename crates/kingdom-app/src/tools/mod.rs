@@ -796,9 +796,7 @@ fn normalise(path: &Path) -> PathBuf {
 ///
 /// # A Kingdom checking out Kingdom
 ///
-/// Empty for an ordinary project: a plan working on somebody else's repository
-/// gets the machine as it is, and imposing variables on it would be Kingdom
-/// reaching into work that is none of its business.
+/// A plan working on another project gets no rehearsal settings.
 ///
 /// It is *not* empty when the workspace is a Kingdom checkout, because that is
 /// the one case where a child process is another Kingdom -- a rehearsal server
@@ -822,10 +820,14 @@ fn normalise(path: &Path) -> PathBuf {
 ///
 /// # A review cannot reach GitHub
 ///
-/// The other case that is not empty, and the one that is about the King's
-/// standing rather than his resources. A plan reviewing a pull request is told
-/// its findings are for him alone, and these make the accidental breach of
-/// that fail rather than succeed -- see [`review_environment`].
+/// A plan reviewing a pull request gets settings that prevent accidental
+/// writes to GitHub -- see [`review_environment`].
+///
+/// # Rust build artifacts
+///
+/// Rust worktrees get separate target directories so builds don't wait on
+/// each other's Cargo lock. When present, sccache can reuse compiled
+/// dependencies without sharing the target directory.
 pub fn child_environment(shop: &Sandbox) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if shop.permissions() == Permissions::Review {
@@ -834,7 +836,7 @@ pub fn child_environment(shop: &Sandbox) -> Vec<(String, String)> {
     if runs_a_kingdom(shop.root()) {
         out.extend(kingdom_environment(shop));
     }
-    if let Some(dir) = shared_cargo_target(shop.root()) {
+    if let Some(dir) = plan_cargo_target(shop.root()) {
         out.push(("CARGO_TARGET_DIR".to_string(), dir.display().to_string()));
         if which("sccache") {
             out.push(("RUSTC_WRAPPER".to_string(), "sccache".to_string()));
@@ -848,30 +850,7 @@ fn which(program: &str) -> bool {
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
 }
 
-/// A cargo target directory of the plan's own, beside its siblings'.
-///
-/// It used to be one directory shared by every plan, and that was slower in
-/// practice: cargo holds an exclusive lock on a target directory for a whole
-/// build, so concurrent plans queued behind one another ("Blocking waiting for
-/// file lock"), and each worktree's own crates never shared artifacts anyway
-/// because their paths differ. Dependencies are shared instead through
-/// `sccache` when it is installed, which takes no such lock.
-///
-/// Original rationale, still true for the location:
-///
-/// A plan works in a fresh worktree at `<project>/.kingdom/<plan-id>`, and a
-/// fresh worktree has an empty `target/`, so without this every plan compiled
-/// every dependency from scratch -- minutes of work, repeated per plan, and
-/// gigabytes of duplicate artifacts. Dependencies are keyed by package and
-/// features, not by path, so plans can share them; cargo's own lock on the
-/// directory keeps two concurrent builds from corrupting it.
-///
-/// Kept apart from the project's own `target/` (under it, in `plans/`) so a
-/// plan never contends with, or invalidates, the user's own build.
-///
-/// `None` outside a plan worktree, or when the workspace is not a Rust
-/// project. An explicit `CARGO_TARGET_DIR` in a command still wins.
-pub fn shared_cargo_target(root: &Path) -> Option<std::path::PathBuf> {
+fn plan_cargo_target(root: &Path) -> Option<std::path::PathBuf> {
     if !root.join("Cargo.toml").is_file() {
         return None;
     }
@@ -1053,41 +1032,37 @@ pub trait Tool: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn each_plan_of_a_rust_project_gets_its_own_target_dir() {
-        let dir = tempfile::tempdir().unwrap();
-        let project = dir.path();
-        let ws = project.join(".kingdom").join("plan-1");
-        std::fs::create_dir_all(&ws).unwrap();
-        assert_eq!(super::shared_cargo_target(&ws), None, "not Rust");
-        std::fs::write(ws.join("Cargo.toml"), "").unwrap();
-        assert_eq!(
-            super::shared_cargo_target(&ws),
-            Some(project.join("target").join("plans").join("plan-1"))
-        );
-        std::fs::write(project.join("Cargo.toml"), "").unwrap();
-        assert_eq!(super::shared_cargo_target(project), None, "not a plan");
-        let env =
-            super::child_environment(&Sandbox::new(Workspace::in_place(ws.display().to_string())));
-        assert!(env.iter().any(|(k, _)| k == "CARGO_TARGET_DIR"));
-    }
-
     use super::*;
 
     fn sandbox() -> Sandbox {
         Sandbox::new(Workspace::in_place("/dev/city"))
     }
 
-    /// An ordinary project is handed the machine as it is.
-    ///
-    /// Kingdom imposing variables on a repository that is not its own would be
-    /// reaching into work that is none of its business, and would be invisible
-    /// to whoever later wondered why their build behaved differently here.
     #[test]
-    fn a_project_that_is_not_kingdom_gets_no_environment_of_ours() {
-        let dir = tempfile::tempdir().expect("a temporary workspace");
-        let shop = Sandbox::new(Workspace::in_place(dir.path().display().to_string()));
+    fn rust_worktrees_do_not_share_a_target_directory() {
+        let dir = tempfile::tempdir().expect("a temporary project");
+        for id in ["plan-1", "plan-2"] {
+            let worktree = dir.path().join(".kingdom").join(id);
+            std::fs::create_dir_all(&worktree).expect("a plan worktree");
+            let shop = Sandbox::new(Workspace::in_place(worktree.display().to_string()));
+            assert!(child_environment(&shop).is_empty());
 
+            std::fs::write(worktree.join("Cargo.toml"), "[workspace]\n").expect("a Rust manifest");
+            let env = child_environment(&shop);
+            let target = env
+                .iter()
+                .find(|(key, _)| key == "CARGO_TARGET_DIR")
+                .map(|(_, value)| Path::new(value));
+            let expected = dir.path().join("target").join("plans").join(id);
+            assert_eq!(target, Some(expected.as_path()));
+        }
+    }
+
+    #[test]
+    fn a_rust_project_outside_a_worktree_gets_no_environment_of_ours() {
+        let dir = tempfile::tempdir().expect("a temporary project");
+        std::fs::write(dir.path().join("Cargo.toml"), "[workspace]\n").expect("a Rust manifest");
+        let shop = Sandbox::new(Workspace::in_place(dir.path().display().to_string()));
         assert!(child_environment(&shop).is_empty());
     }
 

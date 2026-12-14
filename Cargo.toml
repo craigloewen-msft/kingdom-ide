@@ -40,11 +40,9 @@ similar = { version = "2", features = ["inline"] }
 # I/O, so it crosses to wasm with `kingdom-core`.
 toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
 
-# Native dev/test builds. Every plan of this repository shares one target dir
-# (`tools::shared_cargo_target`), so concurrent worktrees contend on cargo's
-# lock and on the linker; full DWARF is the bulk of what they write and link.
-# Line tables keep panic backtraces readable for our crates; dependencies get
-# none, since nobody steps through them.
+# Native dev/test builds. Full DWARF is the bulk of what the compiler writes
+# and the linker reads. Keep line tables for our crates' panic backtraces and
+# omit debug info from dependencies.
 [profile.dev]
 debug = "line-tables-only"
 [profile.dev.package."*"]
