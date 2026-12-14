@@ -143,7 +143,13 @@ fn LedgerRow(item: WorkItem) -> impl IntoView {
                     " "
                     {item.title.clone()}
                 </a>
-                <div class="tiny faint">{city}" \u{b7} "{detail}</div>
+                <div class="tiny faint">
+                    {city}" \u{b7} "{detail}
+                    {item.external.clone().map(|e| view! {
+                        " \u{b7} "
+                        <a href=e.url.clone() target="_blank" rel="noopener">{e.label()}</a>
+                    })}
+                </div>
             </td>
             <td class="small">{item.line.name.clone()}</td>
             <td class="small">

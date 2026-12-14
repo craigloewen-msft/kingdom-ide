@@ -204,6 +204,18 @@ pub struct External {
     pub url: String,
 }
 
+impl External {
+    /// How a link to it reads: "PR #40", "issue #12".
+    pub fn label(&self) -> String {
+        let kind = if self.key.starts_with("pr:") {
+            "PR"
+        } else {
+            "issue"
+        };
+        format!("{kind} #{}", self.number)
+    }
+}
+
 /// Where a request is in intake.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RequestState {
@@ -573,6 +585,22 @@ mod tests {
 
     fn needs_you(d: &Decision) -> bool {
         matches!(d, Decision::NeedsYou { .. })
+    }
+
+    #[test]
+    fn an_external_link_says_what_it_points_at() {
+        let pr = External {
+            key: "pr:o/r#40".into(),
+            number: 40,
+            url: "u".into(),
+        };
+        let issue = External {
+            key: "issue:o/r#12".into(),
+            number: 12,
+            url: "u".into(),
+        };
+        assert_eq!(pr.label(), "PR #40");
+        assert_eq!(issue.label(), "issue #12");
     }
 
     #[test]

@@ -147,7 +147,11 @@ pub fn IntakePage() -> impl IntoView {
                             </div>
                             <div class="tiny muted">
                                 {r.source.clone()}
-                                {r.external.as_ref().map(|e| format!(" \u{b7} #{}", e.number))}
+                                {r.external.clone().map(|e| view! {
+                                    " \u{b7} "
+                                    <a href=e.url.clone() target="_blank" rel="noopener"
+                                        on:click=|ev| ev.stop_propagation()>{e.label()}</a>
+                                })}
                                 {(r.trust == Trust::Untrusted).then_some(" \u{b7} untrusted")}
                                 " \u{b7} "
                                 {move || since(clock.get(), received)}

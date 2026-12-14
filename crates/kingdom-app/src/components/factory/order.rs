@@ -72,6 +72,10 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
                             <span>{i.line.name.clone()}" line"</span>
                             <span class="faint">"\u{b7}"</span>
                             <span>{city}</span>
+                            {i.external.clone().map(|e| view! {
+                                <span class="faint">"\u{b7}"</span>
+                                <a href=e.url.clone() target="_blank" rel="noopener">{e.label()}</a>
+                            })}
                             <span class="faint">"\u{b7}"</span>
                             <span class="small muted">
                                 {match i.cost.usd_label() {
