@@ -834,7 +834,36 @@ pub fn child_environment(shop: &Sandbox) -> Vec<(String, String)> {
     if runs_a_kingdom(shop.root()) {
         out.extend(kingdom_environment(shop));
     }
+    if let Some(dir) = shared_cargo_target(shop.root()) {
+        out.push(("CARGO_TARGET_DIR".to_string(), dir.display().to_string()));
+    }
     out
+}
+
+/// One cargo target directory shared by every plan of a Rust project.
+///
+/// A plan works in a fresh worktree at `<project>/.kingdom/<plan-id>`, and a
+/// fresh worktree has an empty `target/`, so without this every plan compiled
+/// every dependency from scratch -- minutes of work, repeated per plan, and
+/// gigabytes of duplicate artifacts. Dependencies are keyed by package and
+/// features, not by path, so plans can share them; cargo's own lock on the
+/// directory keeps two concurrent builds from corrupting it.
+///
+/// Kept apart from the project's own `target/` (under it, in `plans/`) so a
+/// plan never contends with, or invalidates, the user's own build.
+///
+/// `None` outside a plan worktree, or when the workspace is not a Rust
+/// project. An explicit `CARGO_TARGET_DIR` in a command still wins.
+pub fn shared_cargo_target(root: &Path) -> Option<std::path::PathBuf> {
+    if !root.join("Cargo.toml").is_file() {
+        return None;
+    }
+    let parent = root.parent()?;
+    if parent.file_name()? != ".kingdom" {
+        return None;
+    }
+    let project = parent.parent()?;
+    Some(project.join("target").join("plans"))
 }
 
 /// Where a review's push-refusing git hook is written, relative to its
@@ -1007,6 +1036,25 @@ pub trait Tool: Send + Sync {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plans_of_a_rust_project_share_one_target_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        let ws = project.join(".kingdom").join("plan-1");
+        std::fs::create_dir_all(&ws).unwrap();
+        assert_eq!(super::shared_cargo_target(&ws), None, "not Rust");
+        std::fs::write(ws.join("Cargo.toml"), "").unwrap();
+        assert_eq!(
+            super::shared_cargo_target(&ws),
+            Some(project.join("target").join("plans"))
+        );
+        std::fs::write(project.join("Cargo.toml"), "").unwrap();
+        assert_eq!(super::shared_cargo_target(project), None, "not a plan");
+        let env =
+            super::child_environment(&Sandbox::new(Workspace::in_place(ws.display().to_string())));
+        assert!(env.iter().any(|(k, _)| k == "CARGO_TARGET_DIR"));
+    }
+
     use super::*;
 
     fn sandbox() -> Sandbox {
