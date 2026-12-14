@@ -1454,6 +1454,17 @@ fn answer_from(parsed: &Value) -> Result<Answer, ModelError> {
     // this: one choice in, one choice out.
     let choices = parsed["choices"].as_array().cloned().unwrap_or_default();
 
+    // `"choices": []` is the gateway delivering nothing at all -- not a model
+    // that chose silence. Named apart so the log points at the gateway, and
+    // transient because the identical request usually succeeds next time.
+    if choices.is_empty() {
+        return Err(ModelError::Empty(
+            "Copilot sent a reply with no choices in it: the gateway delivered no answer \
+             from the model."
+                .to_string(),
+        ));
+    }
+
     // Read once, before any ending: how full the window is is true of the turn,
     // not of the way it happened to end.
     let tokens = tokens_used(parsed);
@@ -3342,6 +3353,25 @@ mod tests {
             "a turn cut off by the output cap must be reported as that rather than as \
              an empty reply of unknown cause -- they have different fixes: {said}"
         );
+    }
+
+    /// A gateway reply with `"choices": []` is not a model that chose to say
+    /// nothing: no choice was delivered at all (WO-62, haiku 4.5 subagents).
+    /// It must be named for what it is, not folded into "empty reply".
+    #[test]
+    fn a_reply_with_no_choices_is_reported_as_such() {
+        let response = serde_json::json!({
+            "choices": [],
+            "usage": {"completion_tokens": 2, "prompt_tokens": 9355, "total_tokens": 9357},
+            "model": "claude-haiku-4.5"
+        });
+        let err = answer_from(&response).expect_err("no choices is an error");
+        let said = err.to_string();
+        assert!(
+            said.contains("no choices") && !said.contains("empty reply"),
+            "a reply carrying no choices must say so: {said}"
+        );
+        assert!(err.is_transient());
     }
 
     /// The `usage` block is the only honest source of how full the window is,
