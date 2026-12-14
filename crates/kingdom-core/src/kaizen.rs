@@ -430,7 +430,9 @@ mod tests {
     }
 
     fn stopped(n: u64, kind: StopKind) -> WorkItem {
-        let mut i = item(n, Pipeline::bug_fix());
+        let mut line = Pipeline::bug_fix();
+        line.isolation = crate::Isolation::Shared;
+        let mut i = item(n, line);
         i.trail.push(TrailEntry {
             at: Some(Timestamp(NOW.0 - DAY_MS)),
             stage: 2,
@@ -454,11 +456,20 @@ mod tests {
         retro(&RetroInput {
             project: &CityId::new("web"),
             items,
-            lines: &Pipeline::built_ins(),
+            lines: &shared_lines(),
             existing,
             now: NOW,
             bar: Bar::default(),
         })
+    }
+
+    /// The built-in lines, put back on the machine's own network.
+    fn shared_lines() -> Vec<Pipeline> {
+        let mut lines = Pipeline::built_ins();
+        for l in &mut lines {
+            l.isolation = crate::Isolation::Shared;
+        }
+        lines
     }
 
     #[test]

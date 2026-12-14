@@ -431,7 +431,8 @@ mod tests {
         assert_eq!(kinds(&q), vec![Answer, Retry, Scrap]);
         let tw = stopped(StopKind::TestWeakened, StageKind::Verify);
         assert_eq!(kinds(&tw), vec![SendBack, AllowOnce, Scrap]);
-        let rc = stopped(StopKind::ResourceCollision, StageKind::Verify);
+        let mut rc = stopped(StopKind::ResourceCollision, StageKind::Verify);
+        rc.line.isolation = crate::Isolation::Shared;
         assert_eq!(kinds(&rc), vec![OwnNetwork, Retry, Scrap]);
         let mut isolated = rc.clone();
         isolated.isolation = Some(Isolation::Isolated);

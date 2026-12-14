@@ -1528,6 +1528,7 @@ mod tests {
     #[test]
     fn own_network_walls_the_item_off() {
         let mut i = at_verify(1);
+        i.line.isolation = Isolation::Shared;
         i = go(
             &i,
             Event::Stop {

@@ -710,6 +710,8 @@ async fn an_item_waits_for_a_port_another_holds() {
 
     let mut wants = line();
     wants.ports = vec![port];
+    // Ports are leased only on the machine's own network.
+    wants.isolation = kingdom_core::Isolation::Shared;
     let item = engine::create(&CityId::new("c1"), "Add a greeting", wants).unwrap();
     let waiting = until(&item.id, "waiting on the port", |i| i.waiting_on.is_some()).await;
     assert!(
@@ -756,6 +758,8 @@ async fn a_port_waited_on_too_long_is_a_collision() {
 
     let mut wants = line();
     wants.ports = vec![port];
+    // Ports are leased only on the machine's own network.
+    wants.isolation = kingdom_core::Isolation::Shared;
     let item = engine::create(&CityId::new("c1"), "Add a greeting", wants).unwrap();
     let stopped = until(&item.id, "a stop", |i| stopped_as(i).is_some()).await;
     super::leases::set_patience(Duration::from_secs(600));

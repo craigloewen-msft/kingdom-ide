@@ -332,7 +332,8 @@ pub struct Pipeline {
     pub accepts: Vec<String>,
     #[serde(default)]
     pub autonomy: Autonomy,
-    #[serde(default)]
+    /// Its own network by default, so two items never collide on a port.
+    #[serde(default = "default_isolation")]
     pub isolation: Isolation,
     /// Ports the work binds while it runs. On this machine they are leased,
     /// so two items needing port 3000 take turns instead of colliding.
@@ -365,6 +366,10 @@ fn default_sample_every() -> u32 {
     5
 }
 
+fn default_isolation() -> Isolation {
+    Isolation::Isolated
+}
+
 fn default_auto_dispatch() -> crate::work::Risk {
     crate::work::Risk::Medium
 }
@@ -376,7 +381,7 @@ impl Pipeline {
             name: name.into(),
             accepts: accepts.iter().map(|s| s.to_string()).collect(),
             autonomy: Autonomy::default(),
-            isolation: Isolation::Shared,
+            isolation: Isolation::Isolated,
             ports: Vec::new(),
             budget: Budget::default(),
             repair_loops: default_repair_loops(),
@@ -747,7 +752,7 @@ impl RawLine {
             }
         };
         let isolation = match self.isolation.as_deref().map(str::to_ascii_lowercase) {
-            None => Isolation::Shared,
+            None => Isolation::Isolated,
             Some(s) if s == "shared" => Isolation::Shared,
             Some(s) if s == "isolated" => Isolation::Isolated,
             Some(s) if s == "sealed" => Isolation::Sealed,
@@ -1073,6 +1078,16 @@ signals = ["issue_reopened"]
         let text = "name = \"x\"\n[[stage]]\nkind = \"watch\"\nwindow = \"soon\"\n";
         let err = Pipeline::from_toml("x", "x.toml", text, LineOrigin::BuiltIn).unwrap_err();
         assert_eq!(err.field, "stage[0].window");
+    }
+
+    #[test]
+    fn lines_get_their_own_network_by_default() {
+        for line in Pipeline::built_ins() {
+            assert_eq!(line.isolation, Isolation::Isolated, "{}", line.id);
+        }
+        let text = "name = \"x\"\n[[stage]]\nkind = \"build\"\n";
+        let line = Pipeline::from_toml("x", "x.toml", text, LineOrigin::BuiltIn).unwrap();
+        assert_eq!(line.isolation, Isolation::Isolated);
     }
 
     #[test]
