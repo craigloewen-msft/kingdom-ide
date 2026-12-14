@@ -379,20 +379,24 @@ impl ReviewComment {
 
 /// The comments the King is offered to file for a review.
 ///
-/// The court's own list when it gave one; otherwise the whole report as a
-/// single general comment, so a review from before comments existed -- or one
-/// where the court gave none -- still has something to file.
+/// The full report always comes first, as the review's general comment, so
+/// what is filed is the report the user read -- never a pointer to a file the
+/// pull request's author cannot see. The court's own comments follow; a
+/// general one that only points at the draft is dropped.
 pub fn comments_to_file(review: &PullRequestReview) -> Vec<ReviewComment> {
-    let given: Vec<ReviewComment> = review
-        .comments
-        .iter()
-        .filter(|c| !c.body.trim().is_empty())
-        .cloned()
-        .collect();
-    if !given.is_empty() {
-        return given;
+    let mut out = Vec::new();
+    if !review.body.trim().is_empty() {
+        out.push(ReviewComment::general(review.body.trim()));
     }
-    vec![ReviewComment::general(review.body.trim())]
+    out.extend(
+        review
+            .comments
+            .iter()
+            .filter(|c| !c.body.trim().is_empty())
+            .filter(|c| c.anchor().is_some() || !c.body.contains("draft.md"))
+            .cloned(),
+    );
+    out
 }
 
 fn first() -> u32 {
@@ -607,9 +611,17 @@ mod tests {
             },
             ReviewComment::general("  "),
         ];
+        r.comments.push(ReviewComment::general(
+            "See the draft.md for the full review.",
+        ));
         let c = comments_to_file(&r);
-        assert_eq!(c.len(), 1, "blank comments are dropped");
-        assert_eq!(c[0].location(), "src/a.rs:3");
+        assert_eq!(c.len(), 2, "blank and draft-pointing comments are dropped");
+        assert!(
+            c[0].body.contains("double-submits"),
+            "the full report is filed"
+        );
+        assert_eq!(c[0].location(), "General");
+        assert_eq!(c[1].location(), "src/a.rs:3");
     }
 
     /// The fix plan carries the review's conversation, but the final findings

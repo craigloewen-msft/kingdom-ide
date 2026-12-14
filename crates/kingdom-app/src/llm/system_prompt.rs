@@ -701,7 +701,9 @@ const REVIEW: &str = "You are in Review mode. You are reviewing someone else's p
        themselves, each with its `path:line`.\n\n\
      Then call `submit_review` with `report` set to that path, your recommendation, and \
      `comments` -- the suggested review comments again as a list, each anchored with `path` \
-     and `line` where it is about specific code. The user picks and edits them before \
+     and `line` where it is about specific code. The report itself is filed as the review's \
+     body, so write it for the pull request's author and never refer to the draft file -- \
+     they cannot see it. The user picks and edits them before \
      anything is filed. The \
      user may ask follow-up questions; answer them, revise the report if your view changes, \
      and submit it again.";
