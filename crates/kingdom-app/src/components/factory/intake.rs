@@ -213,7 +213,7 @@ pub fn IntakePage() -> impl IntoView {
 
             <Suspense>
                 {move || overview.get().map(|o| match o {
-                    Ok(o) => view! { <Sources overview=o/> }.into_any(),
+                    Ok(o) => view! { <SourcesLink overview=o/> }.into_any(),
                     Err(e) => view! { <div class="callout red small">{e.to_string()}</div> }.into_any(),
                 })}
             </Suspense>
@@ -225,7 +225,7 @@ pub fn IntakePage() -> impl IntoView {
                         when=move || !shown.with(|s| s.is_empty())
                         fallback=|| view! {
                             <p class="muted small">
-                                "Nothing here. Requests arrive from the sources above, or from \
+                                "Nothing here. Requests arrive from your sources, or from \
                                  \u{201c}+ Work order\u{201d} with the line left to triage."
                             </p>
                         }
@@ -269,6 +269,56 @@ fn state_pill(s: &RequestState) -> AnyView {
             view! { <span class="pill">{format!("repeats {of}")}</span> }.into_any()
         }
         RequestState::Declined { .. } => view! { <span class="pill">"declined"</span> }.into_any(),
+    }
+}
+
+/// How many sources there are, and how many are in trouble -- all the
+/// intake page says about them; the cards live on `/intake/sources`.
+pub(crate) fn source_summary(o: &IntakeOverview) -> (usize, usize) {
+    let troubled = o
+        .sources
+        .iter()
+        .filter(|s| s.enabled && s.trouble.is_some())
+        .count()
+        + usize::from(o.trouble.is_some());
+    (o.sources.len(), troubled)
+}
+
+#[component]
+fn SourcesLink(overview: IntakeOverview) -> impl IntoView {
+    let (count, troubled) = source_summary(&overview);
+    let text = if troubled > 0 {
+        format!("{troubled} source problem(s) \u{2014} see sources \u{2192}")
+    } else {
+        format!("{count} source(s) \u{2192}")
+    };
+    let class = if troubled > 0 {
+        "callout red small"
+    } else {
+        "faint small"
+    };
+    view! { <div class=class><a href="/intake/sources">{text}</a></div> }
+}
+
+/// Where requests come from: one card per source, and how to add one.
+#[component]
+pub fn IntakeSourcesPage() -> impl IntoView {
+    let overview = LocalResource::new(|| async { crate::factory_api::intake_status().await });
+    view! {
+        <div class="page">
+            <div class="page-head">
+                <div>
+                    <h1>"Intake sources"</h1>
+                    <p><a href="/intake">"\u{2190} Back to intake"</a></p>
+                </div>
+            </div>
+            <Suspense>
+                {move || overview.get().map(|o| match o {
+                    Ok(o) => view! { <Sources overview=o/> }.into_any(),
+                    Err(e) => view! { <div class="callout red small">{e.to_string()}</div> }.into_any(),
+                })}
+            </Suspense>
+        </div>
     }
 }
 
@@ -588,4 +638,41 @@ pub(crate) fn needing_you(requests: &[Request], project: Option<&CityId>) -> usi
         .filter(|r| project.is_none_or(|p| &r.project == p))
         .filter(|r| matches!(r.state, RequestState::NeedsYou { .. }))
         .count()
+}
+
+#[cfg(test)]
+mod source_summary_tests {
+    use super::*;
+
+    fn card(enabled: bool, trouble: Option<&str>) -> kingdom_core::SourceCard {
+        kingdom_core::SourceCard {
+            name: "s".into(),
+            kind: SourceKind::GithubIssues,
+            projects: vec![],
+            labels: vec![],
+            line: None,
+            trust: Trust::Trusted,
+            enabled,
+            last_polled: None,
+            trouble: trouble.map(Into::into),
+            received: 0,
+        }
+    }
+
+    #[test]
+    fn counts_only_live_trouble_and_file_trouble() {
+        let mut o = IntakeOverview {
+            on: true,
+            file: "f".into(),
+            trouble: None,
+            sources: vec![
+                card(true, None),
+                card(true, Some("x")),
+                card(false, Some("y")),
+            ],
+        };
+        assert_eq!(source_summary(&o), (3, 1));
+        o.trouble = Some("bad toml".into());
+        assert_eq!(source_summary(&o), (3, 2));
+    }
 }

@@ -21,7 +21,7 @@ mod standards;
 pub use andon::AndonPage;
 pub(crate) use badges::{badge_for, rail_clock, since};
 pub use floor::Floor;
-pub use intake::IntakePage;
+pub use intake::{IntakePage, IntakeSourcesPage};
 pub use ledger::LedgerPage;
 pub use lines::LinesPage;
 pub use metrics::MetricsPage;
