@@ -2731,12 +2731,11 @@ mod tests {
     /// `running_in` answers with both scopes, and every caller that places a
     /// well *somewhere* has to know which is which.
     ///
-    /// The map is the one that bites. `api::kingdom_network` puts a wellhead on
-    /// a **town's square**, and a host well belongs to no town -- so passed
-    /// through unfiltered, one Redis is drawn once in every city that has an
-    /// agent in it: the same container claimed by three projects that do not
-    /// own it. The feed filters on `scope`, and this pins the fact that makes
-    /// the filter necessary rather than decorative.
+    /// A per-project view is the one that bites: a host well belongs to no
+    /// project, so passed through unfiltered one Redis would be listed under
+    /// every project that has an agent in it -- the same container claimed by
+    /// three projects that do not own it. Callers filter on `scope`, and this
+    /// pins the fact that makes the filter necessary rather than decorative.
     #[tokio::test]
     async fn running_in_answers_with_both_scopes_and_says_which_is_which() {
         let home = tempfile::tempdir().expect("a temporary profile");

@@ -1,0 +1,94 @@
+// The factory shell: brand, top bar and left nav around the routed page.
+//
+// Ported from `docs/factory/mocks/assets/factory.css`. Scoped under
+// `.factory-shell` so it cannot reach into the older component styles.
+
+.factory-shell {
+  display: grid;
+  grid-template-columns: 216px minmax(0, 1fr);
+  grid-template-rows: 48px minmax(0, 1fr);
+  grid-template-areas: "brand top" "nav main";
+  height: 100vh;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.45 var(--sans);
+
+  a { color: inherit; text-decoration: none; }
+
+/* ---------- shell ---------- */
+.brand {
+  grid-area: brand;
+  display: flex; align-items: center; gap: 10px;
+  padding: 0 16px;
+  border-right: 1px solid var(--line-soft);
+  border-bottom: 1px solid var(--line-soft);
+  font-weight: 700; letter-spacing: .3px;
+}
+.brand .logo {
+  width: 22px; height: 22px; border-radius: 5px;
+  background: repeating-linear-gradient(135deg, var(--amber) 0 5px, #111 5px 10px);
+}
+.brand small { color: var(--faint); font-weight: 500; }
+.topbar {
+  grid-area: top;
+  display: flex; align-items: center; gap: 14px;
+  padding: 0 18px;
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--panel);
+}
+.topbar .search {
+  flex: 0 1 380px;
+  background: var(--bg); border: 1px solid var(--line);
+  border-radius: 6px; padding: 6px 10px; color: var(--faint);
+}
+.topbar .spacer { flex: 1; }
+.topbar .stat { display: flex; align-items: center; gap: 6px; color: var(--muted); white-space: nowrap; }
+.topbar .stat b { color: var(--text); }
+.nav {
+  grid-area: nav;
+  border-right: 1px solid var(--line-soft);
+  padding: 12px 8px;
+  display: flex; flex-direction: column; gap: 2px;
+  overflow-y: auto;
+}
+.nav .group { color: var(--faint); font-size: 11px; text-transform: uppercase; letter-spacing: .8px; padding: 14px 10px 6px; }
+.nav a {
+  display: flex; align-items: center; gap: 10px;
+  padding: 7px 10px; border-radius: 6px; color: var(--muted);
+}
+.nav a:hover { background: var(--panel-2); color: var(--text); }
+.nav a.active { background: var(--amber-soft); color: var(--amber); }
+.nav a .ico { width: 18px; text-align: center; }
+.nav a .count { margin-left: auto; font-size: 11px; padding: 0 6px; border-radius: 10px; background: var(--panel-3); color: var(--text); }
+.nav a .count.hot { background: var(--amber); color: #111; font-weight: 700; }
+.nav a .count.red { background: var(--red); color: #fff; font-weight: 700; }
+.nav .foot { margin-top: auto; padding: 10px; color: var(--faint); font-size: 11px; }
+main { grid-area: main; overflow: auto; padding: 20px 24px 120px; }
+
+
+  .nav .project-select, .topbar select {
+    background: var(--bg); color: var(--text);
+    border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px;
+    font: inherit;
+  }
+  .nav .foot { word-break: break-all; }
+  .nav .foot button {
+    background: none; border: 0; padding: 0; color: var(--amber); cursor: pointer;
+    font: inherit;
+  }
+}
+
+.factory-main {
+  grid-area: main;
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  > * { flex: 1; min-height: 0; }
+}
+
+// While a pane is being dragged, the pointer sweeps across the page; without
+// this it drags a text selection along with it.
+body.resizing { user-select: none; cursor: col-resize; }

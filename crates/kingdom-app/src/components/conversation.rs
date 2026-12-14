@@ -7,9 +7,9 @@
 
 use crate::api::{
     annotate_file, annotate_proposal, approve_plan, begin_fix, delete_entry, draft_plan,
-    end_terminal, finish_plan, get_kingdom, plan_briefing, plan_delete_file, plan_write_file,
-    post_review_comments, refresh_discussion, say, send_file_notes, send_notes, set_aside_plan,
-    stop_plan, unqueue, withdraw_file_note, withdraw_note,
+    end_terminal, finish_plan, get_kingdom, plan_briefing, post_review_comments,
+    refresh_discussion, say, send_file_notes, send_notes, set_aside_plan, stop_plan, unqueue,
+    withdraw_file_note, withdraw_note,
 };
 use crate::app::KingdomState;
 use crate::components::prompt_bar::autogrow;
@@ -17,17 +17,14 @@ use crate::components::resizer::{restore_flag, restore_width, store_flag, Bounds
 // The rail's badge, shared rather than restated. The chamber and the rail draw
 // the same plan from the same three facts, and two matches over them drifted
 // apart once already.
-use crate::components::sidebar::badge_for;
+use crate::components::factory::badge_for;
 use crate::components::BrowserView;
-use crate::components::CityRail;
+use crate::components::ChangesRail;
 use crate::components::DiffView;
 use crate::components::PortsBadge;
 use crate::components::Prose;
 use crate::components::ReviewMargin;
-use crate::components::SourceView;
 use crate::components::TerminalView;
-// `FileTree` is not named here: the files rail is `CityRail`, which stacks the
-// tree over the review drawer and mounts both itself.
 use crate::components::{ProposalCard, ReviewReport};
 use kingdom_core::{
     Disposition, Entry, Permissions, Plan, PlanId, PlanStatus, Speaker, Timestamp, ToolCall,
@@ -38,8 +35,8 @@ use leptos_router::hooks::use_params_map;
 /// What is showing in the panel beside the transcript.
 ///
 /// **One focused panel at a time**, and this type is why. The spyglass, the
-/// diff and the source view all want the full-height column right of the
-/// conversation, and all three are things the King reads *against* the
+/// diff and the terminal all want the full-height column right of the
+/// conversation, and all three are things the user reads *against* the
 /// transcript rather than instead of it. Two of them side by side would leave
 /// three columns fighting over a screen the transcript is supposed to be the
 /// middle of, so opening any one closes the others -- not by three booleans
@@ -57,9 +54,6 @@ enum Aside {
     /// A file under review, named relative to the plan's workspace: what this
     /// plan changed about it.
     Diff(String),
-    /// A file being read whole, named the same way. Opened from the files tree,
-    /// where most files have no diff to show.
-    Source(String),
 }
 
 impl Aside {
@@ -85,26 +79,6 @@ impl Aside {
     fn diff_file(&self) -> Option<String> {
         match self {
             Aside::Diff(path) => Some(path.clone()),
-            _ => None,
-        }
-    }
-
-    /// The file being read whole, if that is what is showing.
-    fn source_file(&self) -> Option<String> {
-        match self {
-            Aside::Source(path) => Some(path.clone()),
-            _ => None,
-        }
-    }
-
-    /// The file being shown either way.
-    ///
-    /// What the rail highlights against: the tree and the drawer may hold the
-    /// same path, and the King should see the row he pressed marked whichever
-    /// pane he pressed it in.
-    fn file(&self) -> Option<String> {
-        match self {
-            Aside::Diff(path) | Aside::Source(path) => Some(path.clone()),
             _ => None,
         }
     }
@@ -134,21 +108,6 @@ const DIFF_BOUNDS: Bounds = Bounds {
 };
 
 const DIFF_WIDTH_KEY: &str = "kingdom.diff_width";
-
-/// How wide the source view may be dragged.
-///
-/// Its own bounds and its own key, deliberately not shared with the diff's --
-/// the precedent the spyglass and the diff set, and for its reason. One column
-/// of code needs less room than two side by side, so the default is narrower;
-/// the width the King drags for one should still be there when he comes back to
-/// it rather than having been overwritten by another panel.
-const SOURCE_BOUNDS: Bounds = Bounds {
-    min: 320.0,
-    max: 1200.0,
-    default: 520.0,
-};
-
-const SOURCE_WIDTH_KEY: &str = "kingdom.source_width";
 
 /// How wide the terminal may be dragged.
 ///
@@ -435,8 +394,8 @@ pub fn Conversation() -> impl IntoView {
                 }
                 None => view! {
                     <div class="empty-chamber">
-                        <p>"No such plan in the records."</p>
-                        <a class="back-link" href="/">"\u{2190} Back to the realm"</a>
+                        <p>"No such work order in the records."</p>
+                        <a class="back-link" href="/">"\u{2190} Back to the floor"</a>
                     </div>
                 }
                 .into_any(),
@@ -609,9 +568,9 @@ fn ConversationBody(
     let back = Memo::new(move |_| match parent.get() {
         Some((id, _)) => (
             format!("/plan/{id}"),
-            "Back to the plan that sent this errand".to_string(),
+            "Back to the work order that started this sub-task".to_string(),
         ),
-        None => ("/".to_string(), "Back to the realm".to_string()),
+        None => ("/".to_string(), "Back to the floor".to_string()),
     });
     let outcome = Memo::new(move |_| {
         live.with(|p| {
@@ -619,7 +578,7 @@ fn ConversationBody(
                 .and_then(|p| p.outcome.as_ref())
                 .map(|o| o.summary())
         })
-        .unwrap_or_else(|| "This plan is closed.".to_string())
+        .unwrap_or_else(|| "This work order is closed.".to_string())
     });
 
     // Keeps the newest line in view -- but only while the King is reading the
@@ -973,44 +932,10 @@ fn ConversationBody(
     restore_width(terminal_width, TERMINAL_WIDTH_KEY, TERMINAL_BOUNDS);
     let diff_width = RwSignal::new(DIFF_BOUNDS.default);
     restore_width(diff_width, DIFF_WIDTH_KEY, DIFF_BOUNDS);
-    let source_width = RwSignal::new(SOURCE_BOUNDS.default);
-    restore_width(source_width, SOURCE_WIDTH_KEY, SOURCE_BOUNDS);
-
-    // The file the rail should mark as open, whichever way it is showing.
-    let open_file = Memo::new(move |_| aside.get().file());
-
-    // And the same answer, published where the map can read it.
-    //
-    // The map is mounted outside the router's outlet -- it may never unmount,
-    // see `ThroneRoom` -- so a shared signal is the only seam between this
-    // conversation and the pane at the foot of the rail. Exactly what
-    // `state.selected` already is for the city, which is why this sits beside
-    // it rather than being threaded through as a prop.
-    //
-    // Cleared on the way out, so the map does not go on pointing at a building
-    // in a plan the King has left.
-    //
-    // Guarded for `state.selected`'s reason above: `set` notifies even when the
-    // value has not moved, and `ConversationBody` is built afresh whenever the
-    // open plan changes identity -- so an unguarded write re-announced the same
-    // open file and moved a camera nobody had asked to move.
-    Effect::new(move |_| {
-        let open = open_file.get();
-        if state.focus_file.get_untracked() != open {
-            state.focus_file.set(open);
-        }
-    });
-    on_cleanup(move || {
-        state.focus_file.try_set(None);
-        // And any building pressed but not yet read. A pick that outlived its
-        // chamber would open a file of the *previous* plan's city in the next
-        // one the King walks into.
-        state.picked_file.try_set(None);
-    });
-    // And the two the panels fetch by. Split, because a diff and a whole file
-    // are different requests and the wrong panel must not fire one.
+    // The file the rail should mark as open, and the one the diff panel
+    // fetches.
     let diff_file = Memo::new(move |_| aside.get().diff_file());
-    let source_file = Memo::new(move |_| aside.get().source_file());
+    let open_file = diff_file;
 
     // A change signal for the review drawer, free from the watch socket: every
     // transcript entry is a moment the court may have touched a file.
@@ -1019,41 +944,10 @@ fn ConversationBody(
 
     // Opening a file is the one thing that can *replace* what is in the panel
     // rather than merely closing it, so the rail hands the path here and this
-    // is where the browser gives way. Two callbacks, because the two panes of
-    // the rail mean different things by "show me this": the drawer asks what
-    // changed, and the tree asks what is there.
+    // is where the browser gives way. The review margin opens a noted file the
+    // same way.
     let review_file = Callback::new(move |path: String| aside.set(Aside::Diff(path)));
-    let read_file = Callback::new(move |path: String| aside.set(Aside::Source(path)));
-
-    // Opening a file from the review margin. Deliberately the *source* view:
-    // the margin lists notes from both panels, and a note written on a file
-    // with no diff could not be reopened at all if this asked for one.
-    let open_noted_file = read_file;
-
-    // And opening one the King pressed on the rail's map.
-    //
-    // The third way into the panel, and it arrives as a signal rather than a
-    // callback because the map cannot be handed one: it is mounted outside the
-    // router's outlet and may never unmount (see `ThroneRoom`), so a closure
-    // belonging to this chamber would outlive the chamber. `state.picked_file`
-    // is the seam, exactly as `state.focus_file` is in the other direction.
-    //
-    // `Aside::Source` and not `Aside::Diff`, for the reason written just above
-    // about the review margin: the map draws every file of the city, and most
-    // of them have no diff to show.
-    //
-    // Cleared as soon as it is read, which is what makes it a message rather
-    // than a state. Without that, closing the panel and pressing the same
-    // building again would set the signal to a value it already held, no effect
-    // would run, and the King would press a house that had visibly worked a
-    // moment ago and watch it do nothing.
-    Effect::new(move |_| {
-        let Some(path) = state.picked_file.get() else {
-            return;
-        };
-        state.picked_file.set(None);
-        aside.set(Aside::Source(path));
-    });
+    let open_noted_file = review_file;
 
     // What the plan has changed. Held here rather than in the rail because two
     // views read it: the drawer's rows and its badge, and the diff panel, which
@@ -1086,12 +980,6 @@ fn ConversationBody(
             .unwrap_or((0, 0))
     });
 
-    // The source view's own stamp. The summary cannot serve here: a file the
-    // plan has not changed is absent from it, so its counts never move however
-    // much the court edits the file. The transcript's length does move, and it
-    // is the same free signal the review drawer already refetches on.
-    let source_version = activity;
-
     // What the King has written against lines of code, read live off the plan
     // so a note written in another tab appears here, and so the margin empties
     // the moment the review is sent.
@@ -1112,17 +1000,6 @@ fn ConversationBody(
             .filter(|n| n.path == path)
             .collect()
     });
-    let notes_on_source = Memo::new(move |_| {
-        let Some(path) = source_file.get() else {
-            return Vec::new();
-        };
-        review_notes
-            .get()
-            .into_iter()
-            .filter(|n| n.path == path)
-            .collect()
-    });
-
     // Writing one. The panels are presentational -- every call in this view is
     // owned here, as the proposal card's already were -- so they hand the note
     // up and this decides what happens to it.
@@ -1147,63 +1024,6 @@ fn ConversationBody(
             });
         },
     );
-
-    // The King's own edits, saved and deleted. The panel is presentational --
-    // every call in this view is owned here, as the note above it is -- so it
-    // hands up what was typed and this decides what happens to it.
-    //
-    // The path is read here rather than passed up, for `annotate_line`'s reason:
-    // the panel knows the buffer and the chamber knows which file is open, and a
-    // path carried through the panel would be a second copy to keep in step with
-    // `Aside`.
-    //
-    // `saved_stamp` is the answer coming back. A `Callback` cannot return the
-    // result of a server call, and the panel needs the new stamp -- without it
-    // the second save of a session is checked against the stamp of the file
-    // before the first, and refused as stale by the King's own edit.
-    let saved_stamp = RwSignal::new(None::<kingdom_core::FileStamp>);
-    let save_file = Callback::new(move |(content, stamp): (String, kingdom_core::FileStamp)| {
-        let Some(path) = open_file.get_untracked() else {
-            return;
-        };
-        let plan_id = id.get_value();
-        leptos::task::spawn_local(async move {
-            match plan_write_file(plan_id.to_string(), path, content, stamp).await {
-                Ok(written) => {
-                    state.error.set(None);
-                    saved_stamp.set(Some(written.stamp));
-                    // The plan is not updated from here: the save appended a
-                    // note server-side, and the watch socket delivers the
-                    // whole plan back. Inserting a stale copy would race it.
-                }
-                Err(e) => state.error.set(Some(e.to_string())),
-            }
-        });
-    });
-
-    // How many times a file has been deleted. Not read for its value: the files
-    // tree caches every listing and deliberately never refetches, so a deleted
-    // file would sit in it forever. Bumping this clears that cache. On delete
-    // only -- a save changes no listing.
-    let tree_revision = RwSignal::new(0usize);
-    let delete_file = Callback::new(move |stamp: kingdom_core::FileStamp| {
-        let Some(path) = open_file.get_untracked() else {
-            return;
-        };
-        let plan_id = id.get_value();
-        leptos::task::spawn_local(async move {
-            match plan_delete_file(plan_id.to_string(), path, stamp).await {
-                Ok(updated) => {
-                    state.error.set(None);
-                    state.kingdom.update(|k| k.insert(updated));
-                    tree_revision.update(|r| *r += 1);
-                    // The panel was showing a file that no longer exists.
-                    aside.set(Aside::Hidden);
-                }
-                Err(e) => state.error.set(Some(e.to_string())),
-            }
-        });
-    });
 
     // Taking one back. Losing the race is reported rather than swallowed, for
     // the reason `api::withdraw_file_note` gives.
@@ -1276,19 +1096,13 @@ fn ConversationBody(
         // transcript alone, so it stays a full-height column down the left
         // whatever the group beside it is doing.
         <div class="chamber-frame">
-            // The files of the city this plan works in. Part of the chamber and
-            // not of the throne room: it describes the ground a *conversation*
-            // stands on, so on the map it was an orphan telling the King to go
-            // and choose a city, beside the screen whose whole job is choosing
-            // one.
-            <CityRail
+            // What this run changed, file by file.
+            <ChangesRail
                 plan=id.get_value()
                 summary=summary
                 looking=looking
                 activity=activity
-                revision=tree_revision
                 open_file=open_file
-                on_read=read_file
                 on_diff=review_file
             />
             // The transcript and the panel beside it: side by side rather than
@@ -1320,7 +1134,7 @@ fn ConversationBody(
                             <Show when=move || is_subagent>
                                 <div class="chamber-crumb">
                                     <span class="crumb-mark">"\u{26b1}"</span>
-                                    "Errand of "
+                                    "Sub-task of "
                                     {move || match parent.get() {
                                         Some((id, title)) => view! {
                                             <a class="crumb-parent" href=format!("/plan/{id}")>{title}</a>
@@ -1330,7 +1144,7 @@ fn ConversationBody(
                                         // loaded -- a deep link, most likely. Still say what
                                         // this is; the alternative reads as an ordinary plan.
                                         None => view! {
-                                            <span class="crumb-parent">"another plan"</span>
+                                            <span class="crumb-parent">"another work order"</span>
                                         }
                                         .into_any(),
                                     }}
@@ -1344,7 +1158,7 @@ fn ConversationBody(
                             >{move || title.get()}</h1>
                             <div class="chamber-meta">
                                 <span class="chamber-city">
-                                    {move || city.get().unwrap_or_else(|| "unknown city".into())}
+                                    {move || city.get().unwrap_or_else(|| "unknown project".into())}
                                 </span>
                                 <span class="chamber-model">{plan.choice().label()}</span>
                                 // Isolation the user cannot see is isolation he cannot
@@ -1433,7 +1247,7 @@ fn ConversationBody(
                         <button
                             class="spyglass-toggle"
                             class:open=move || aside.get().is_browser()
-                            title="Watch this plan's browser"
+                            title="Watch this work order's browser"
                             on:click=move |_| aside.update(|a| {
                                 // Toggles, and in doing so closes a diff: there
                                 // is one panel, and this is asking for it.
@@ -1450,7 +1264,7 @@ fn ConversationBody(
                         <button
                             class="terminal-toggle"
                             class:open=move || aside.get().is_terminal()
-                            title="Open a shell in this plan's workspace"
+                            title="Open a shell in this work order's workspace"
                             on:click=move |_| aside.update(|a| {
                                 *a = if a.is_terminal() { Aside::Hidden } else { Aside::Terminal };
                             })
@@ -1467,7 +1281,7 @@ fn ConversationBody(
                         <button
                             class="orders-toggle"
                             class:open=move || reading_orders.get()
-                            title="Read the standing orders this plan was given"
+                            title="Read the standing orders this work order was given"
                             on:click=move |_| {
                                 let opening = !reading_orders.get_untracked();
                                 set_reading_orders.set(opening);
@@ -1498,7 +1312,7 @@ fn ConversationBody(
                         <Show when={move || drafting.get()}>
                             <div class="chat-msg drafting">
                                 <span class="msg-at"></span>
-                                <span class="msg-who">"Court"</span>
+                                <span class="msg-who">"Agent"</span>
                                 <span class="msg-body">"Drawing up the plan\u{2026}"</span>
                             </div>
                         </Show>
@@ -1524,7 +1338,7 @@ fn ConversationBody(
                                         <span class="queued-mark">"waiting to be heard"</span>
                                         <button
                                             class="queued-drop"
-                                            title="Take this back before the court hears it"
+                                            title="Take this back before the agent reads it"
                                             on:click=move |_| withdraw.run((
                                                 id.get_value(),
                                                 queued_id.clone(),
@@ -1582,7 +1396,7 @@ fn ConversationBody(
                             <Show when=move || offer_keep_going.get()>
                                 <button
                                     class="nudge-btn"
-                                    title="Send the court round again"
+                                    title="Send the agent round again"
                                     on:click=move |_| decree(KEEP_GOING.to_string())
                                 >
                                     "\u{21bb} Keep going"
@@ -1593,7 +1407,7 @@ fn ConversationBody(
                             <Show when=move || offer_catch_up.get()>
                                 <button
                                     class="nudge-btn"
-                                    title="Ask the court to merge the latest base branch in \
+                                    title="Ask the agent to merge the latest base branch in \
                                            and settle the conflicts"
                                     on:click=move |_| decree(
                                         fixing
@@ -1683,7 +1497,7 @@ fn ConversationBody(
                                 fallback=move || view! {
                                     <div class="chamber-outcome errand-outcome">
                                         <span class="outcome-text">
-                                            "This errand reports to the plan that sent it. \
+                                            "This sub-task reports to the work order that started it. \
                                              To steer the work, speak there."
                                         </span>
                                     </div>
@@ -1717,7 +1531,7 @@ fn ConversationBody(
                                     // useful thing to type is what he would change *about
                                     // the plan*.
                                     if drafting.get() {
-                                        "The court is working \u{2014} say something for it to hear next\u{2026}"
+                                        "The agent is working \u{2014} say something for it to read next\u{2026}"
                                     } else if reviewing {
                                         "Ask about the findings, or what else to test\u{2026}"
                                     } else if permissions.get().is_full() {
@@ -1754,7 +1568,7 @@ fn ConversationBody(
                             <Show when={move || drafting.get() && busy.get()}>
                                 <button
                                     class="stop-btn"
-                                    title="Stop the court where it stands"
+                                    title="Stop the agent where it stands"
                                     disabled={move || stop.pending().get()}
                                     on:click=move |_| { stop.dispatch(id.get_value()); }
                                 >
@@ -1770,7 +1584,7 @@ fn ConversationBody(
                             // the two things the user does from here.
                             <button
                                 class="done-btn"
-                                title="Finish with this plan"
+                                title="Finish this work order"
                                 disabled={move || drafting.get() || finish.pending().get()}
                                 on:click=move |_| set_showing_done.update(|s| *s = !*s)
                             >
@@ -1786,7 +1600,7 @@ fn ConversationBody(
                         <Show when={move || showing_done.get()}>
                             <div class="done-picker">
                                 <div class="picker-head">
-                                    <span class="picker-title">"Finish with this plan"</span>
+                                    <span class="picker-title">"Finish this work order"</span>
                                     <button
                                         class="picker-close"
                                         on:click=move |_| set_showing_done.set(false)
@@ -1808,7 +1622,7 @@ fn ConversationBody(
                                                 <span class="done-name">"Close the review"</span>
                                                 <span class="done-detail">
                                                     "Clears the checkout. The findings are \
-                                                     filed with your plans; nothing is posted \
+                                                     filed with your work orders; nothing is posted \
                                                      to GitHub."
                                                 </span>
                                             </button>
@@ -1877,7 +1691,7 @@ fn ConversationBody(
                                 <header class="orders-head">
                                     <h2>"The standing orders"</h2>
                                     <p class="orders-note">
-                                        "What the court is told before it is asked anything, \
+                                        "What the agent is told before it is asked anything, \
                                          as it would be assembled now."
                                     </p>
                                     <button
@@ -1992,29 +1806,6 @@ fn ConversationBody(
                     />
                 </Show>
 
-                <Show when=move || source_file.get().is_some()>
-                    <Resizer
-                        width=source_width
-                        grows=Grows::Leftwards
-                        bounds=SOURCE_BOUNDS
-                        storage_key=SOURCE_WIDTH_KEY
-                        class="spyglass-resizer"
-                    />
-                    <SourceView
-                        plan=id.get_value()
-                        path=source_file
-                        version=source_version
-                        notes=notes_on_source
-                        width=source_width
-                        focused=focused_now
-                        on_focus=toggle_focus
-                        on_note=annotate_line
-                        on_save=save_file
-                        on_delete=delete_file
-                        saved=saved_stamp
-                        on_close=Callback::new(move |_: ()| aside.set(Aside::Hidden))
-                    />
-                </Show>
             </div>
         </div>
     }
@@ -2161,7 +1952,7 @@ fn Transcript(live: Memo<Option<Plan>>, follow: Follow) -> impl IntoView {
                             <div class="chat-msg" class:is_user=is_user>
                                 <span class="msg-at">{clock(u.at)}</span>
                                 <span class="msg-who">
-                                    {if is_user { "You" } else { "Court" }}
+                                    {if is_user { "You" } else { "Agent" }}
                                 </span>
                                 // The court's prose is markdown and is rendered
                                 // as such. The King's is not: he typed it, and
@@ -2421,8 +2212,8 @@ fn Subagents(tool_call: kingdom_core::ToolCall, plan: Memo<Option<PlanId>>) -> i
                     {move || {
                         let sent = subagents.get().len().max(asked.get_value().len());
                         match sent {
-                            1 => "The court sent an errand".to_string(),
-                            n => format!("The court sent {n} errands"),
+                            1 => "The agent started a sub-task".to_string(),
+                            n => format!("The agent started {n} sub-tasks"),
                         }
                     }}
                 </span>
@@ -2678,7 +2469,7 @@ fn Question(tool_call: kingdom_core::ToolCall, plan: Memo<Option<PlanId>>) -> im
         <div class="chat-question" class:answered=move || sent.get()>
             <div class="question-head">
                 <span class="question-mark">"\u{2637}"</span>
-                <span class="question-who">"The court asks"</span>
+                <span class="question-who">"The agent asks"</span>
                 // Only when there is more than one. With a single question the
                 // counter is noise, and "1 of 1" reads like a wizard that lost
                 // its other pages.
@@ -2698,7 +2489,7 @@ fn Question(tool_call: kingdom_core::ToolCall, plan: Memo<Option<PlanId>>) -> im
                     // the composer, and the turn can be stopped.
                     return view! {
                         <p class="question-text">
-                            "The court asked something this chamber could not read. \
+                            "The agent asked something this log could not read. \
                              Stop the turn, or say what you want in the composer."
                         </p>
                     }
@@ -3178,7 +2969,7 @@ fn Sight(src: String) -> impl IntoView {
             when=move || !gone.get()
             fallback=move || view! {
                 <div class="deed-sight sight-gone">
-                    "The workshop this was taken in has been cleared away."
+                    "The sandbox this was taken in has been cleared away."
                 </div>
             }
         >
@@ -3194,7 +2985,7 @@ fn Sight(src: String) -> impl IntoView {
                 <img
                     class="sight-frame"
                     src=src.clone()
-                    alt="What the court saw"
+                    alt="What the agent saw"
                     loading="lazy"
                     on:error=move |_| set_gone.set(true)
                 />
@@ -3665,7 +3456,7 @@ impl PlanWatch {
         use wasm_bindgen::JsCast;
 
         let socket = web_sys::WebSocket::new(&Self::url(id))
-            .expect("the chamber's watch socket should be constructible");
+            .expect("the conversation's watch socket should be constructible");
 
         let on_message = Closure::<dyn FnMut(web_sys::MessageEvent)>::new({
             let insert = insert.clone();
@@ -3823,7 +3614,7 @@ mod tests {
         for status in PlanStatus::ALL {
             assert!(
                 !can_keep_going(status, true),
-                "an errand is never prodded from here: {status:?}"
+                "a subagent is never prodded from here: {status:?}"
             );
         }
     }
@@ -3860,7 +3651,7 @@ mod tests {
         plan.transcript.push(call("bash", true));
         assert!(
             !merge_wants_the_court(&plan),
-            "a refusal the court has already moved past is history, not a question"
+            "a refusal the model has already moved past is history, not a question"
         );
 
         // And pressing the button is itself enough to withdraw it, because what
@@ -3874,11 +3665,11 @@ mod tests {
         spoken.say(Speaker::User, catch_up_decree("main"));
         assert!(
             !merge_wants_the_court(&spoken),
-            "a second click must find the offer gone, not send the decree twice"
+            "a second click must find the offer gone, not send the prompt twice"
         );
     }
 
-    /// The decree names the branch the plan was actually cut from.
+    /// The prompt names the branch the plan was actually cut from.
     ///
     /// A plan cut from a release branch and told to merge `main` would be sent
     /// at the wrong history -- and would do it, competently, which is the worst
@@ -3897,35 +3688,35 @@ mod tests {
             head_repository: Some("ada/r".into()),
             maintainer_can_modify: true,
         };
-        let decree = catch_up_with_pull_request(&pr);
+        let prompt = catch_up_with_pull_request(&pr);
         assert!(
-            decree.contains("git fetch upstream pull/42/head"),
-            "{decree}"
+            prompt.contains("git fetch upstream pull/42/head"),
+            "{prompt}"
         );
-        assert!(decree.contains("`fix-login`") && decree.contains("Do not push"));
-        assert!(decree.contains("builds") && decree.contains("tests"));
+        assert!(prompt.contains("`fix-login`") && prompt.contains("Do not push"));
+        assert!(prompt.contains("builds") && prompt.contains("tests"));
     }
 
     #[test]
     fn catching_up_names_the_branch_this_plan_was_cut_from() {
-        let decree = catch_up_decree("release/2.1");
+        let prompt = catch_up_decree("release/2.1");
         assert!(
-            decree.contains("release/2.1"),
-            "the decree must name the real base: {decree}"
+            prompt.contains("release/2.1"),
+            "the prompt must name the real base: {prompt}"
         );
         assert!(
-            !decree.contains("main"),
-            "and must not assume main: {decree}"
+            !prompt.contains("main"),
+            "and must not assume main: {prompt}"
         );
 
         // Merging is the easy half. A resolution that does not build is a branch
-        // that merges and breaks the project, so the decree asks for both.
-        let decree = catch_up_decree("main");
-        assert!(decree.contains("conflict"), "{decree}");
+        // that merges and breaks the project, so the prompt asks for both.
+        let prompt = catch_up_decree("main");
+        assert!(prompt.contains("conflict"), "{prompt}");
         assert!(
-            decree.contains("builds") && decree.contains("tests"),
+            prompt.contains("builds") && prompt.contains("tests"),
             "a conflict resolved into a broken build is not a plan ready to \
-             merge: {decree}"
+             merge: {prompt}"
         );
     }
 
@@ -3942,7 +3733,6 @@ mod tests {
 
         assert!(Aside::Browser.is_showing());
         assert!(Aside::Diff("src/lib.rs".into()).is_showing());
-        assert!(Aside::Source("src/lib.rs".into()).is_showing());
     }
 
     /// The panel gives up its inline width exactly when it is focused.
@@ -4118,7 +3908,7 @@ mod tests {
 
         assert!(
             is_open_question(&asked),
-            "an unanswered question is diverted to `Question`, so it is never a deed line"
+            "an unanswered question is diverted to `Question`, so it is never a tool-call line"
         );
 
         // Answered an hour later -- twice its own budget. Were this ever drawn
@@ -4334,7 +4124,7 @@ mod tests {
         assert_eq!(
             timing(&settled, now),
             Some(("400ms".to_string(), false)),
-            "a settled deed reports what it took, and a budget it no longer has \
+            "a settled tool call reports what it took, and a budget it no longer has \
              any use for is not shown"
         );
 
@@ -4343,7 +4133,7 @@ mod tests {
         assert_eq!(
             timing(&unknown, now),
             None,
-            "a settled deed with no end recorded says nothing rather than zero"
+            "a settled tool call with no end recorded says nothing rather than zero"
         );
 
         let mut running = ToolCall::started("c", "bash", json!({}));
@@ -4351,7 +4141,7 @@ mod tests {
         assert_eq!(
             timing(&running, now),
             Some(("12s".to_string(), false)),
-            "a running deed with no budget simply counts up"
+            "a running tool call with no budget simply counts up"
         );
 
         assert_eq!(
@@ -4448,7 +4238,7 @@ mod tests {
         assert_eq!(
             drawn,
             vec![said.to_string()],
-            "three deeds from one reply must carry one remark between them"
+            "three tool calls from one reply must carry one remark between them"
         );
     }
 
@@ -4470,7 +4260,7 @@ mod tests {
         assert_eq!(
             remark(&blank),
             None,
-            "whitespace is not something the court said"
+            "whitespace is not something the model said"
         );
 
         let mut padded = ToolCall::started("call-3", "bash", json!({}));
@@ -4498,7 +4288,7 @@ mod tests {
         assert_eq!(
             thinking(&carried),
             None,
-            "a signature is carried for the provider, not shown to the King"
+            "a signature is carried for the provider, not shown to the user"
         );
 
         let thought = kingdom_core::Reasoning {
@@ -4539,11 +4329,11 @@ mod tests {
         assert_eq!(pictures, vec!["/plan/plan-1/artifact/shot.png"]);
 
         let Entry::Tool(ran) = call("bash", true) else {
-            panic!("a deed");
+            panic!("a tool call");
         };
         assert!(
             ran.artifacts().is_empty(),
-            "an ordinary command must not sprout a frame in the chamber"
+            "an ordinary command must not sprout a frame in the conversation"
         );
     }
 }

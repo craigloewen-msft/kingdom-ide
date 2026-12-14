@@ -28,7 +28,7 @@ pub fn ProposalDiff(
         return view! {
             <div class="proposal-diff">
                 <p class="diff-unchanged">
-                    "The court proposed this again unchanged."
+                    "The agent proposed this again unchanged."
                 </p>
             </div>
         }

@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Metrics · Factory mock</title>
+<link rel="stylesheet" href="assets/factory.css">
+<script src="assets/data.js"></script>
+<script src="assets/shell.js"></script>
+</head>
+<body>
+<main>
+  <div class="page-head">
+    <div>
+      <h1>Metrics</h1>
+      <p>A balanced scorecard: flow, quality, outcome and cost — by line, project and model. The question is not "how much did agents produce" but "how much verified value shipped, at what cost, and how much did it cost <i>you</i>".</p>
+    </div>
+    <div class="actions"><select class="input"><option>Last 30 days</option></select><select class="input"><option>All projects</option></select></div>
+  </div>
+
+  <div class="grid g4" style="grid-template-columns:repeat(6,minmax(0,1fr));margin-bottom:14px">
+    <div class="kpi"><div class="label">Shipped</div><div class="value">212</div><div class="delta up">▲ 18%</div></div>
+    <div class="kpi"><div class="label">Outcome verified</div><div class="value">171</div><div class="delta muted">watch closed green</div></div>
+    <div class="kpi"><div class="label">Lead time p50 / p90</div><div class="value">3.1h <span class="small muted">/ 19h</span></div><div class="delta up">▼ 22%</div></div>
+    <div class="kpi"><div class="label">Escapes</div><div class="value" style="color:var(--red)">4</div><div class="delta muted">1.9% of shipped</div></div>
+    <div class="kpi"><div class="label">Cost / verified outcome</div><div class="value">$5.12</div><div class="delta muted">models $3.80 · CI $0.44 · machines $0.88</div></div>
+    <div class="kpi"><div class="label">Your time</div><div class="value">6.2h</div><div class="delta muted">1.7 min per shipped unit</div></div>
+  </div>
+
+  <div class="grid g2">
+    <div class="card" id="yield-by-line">
+      <div class="row"><h2 style="margin:0">First-pass yield — Migration / chore line</h2><span class="pill red right">out of control</span></div>
+      <div class="small muted">Share of units accepted at QC without rework, per day. Dashed red = control limits from the previous 60 days.</div>
+      <div class="chart">
+        <div class="ucl" style="top:10%"></div><span class="ax" style="top:10%">95%</span>
+        <div class="mean" style="top:35%"></div><span class="ax" style="top:35%">78%</span>
+        <div class="lcl" style="top:60%"></div><span class="ax" style="top:60%">61%</span>
+        <svg viewBox="0 0 300 100" preserveAspectRatio="none">
+          <polyline fill="none" stroke="#f5b301" stroke-width="1.5" points="0,32 15,30 30,38 45,28 60,36 75,33 90,40 105,31 120,35 135,29 150,37 165,34 180,40 195,45 210,52 225,58 240,66 255,64 270,71 285,68 300,74"/>
+          <circle cx="240" cy="66" r="2.5" fill="#ef4f4f"/><circle cx="255" cy="64" r="2.5" fill="#ef4f4f"/><circle cx="270" cy="71" r="2.5" fill="#ef4f4f"/><circle cx="285" cy="68" r="2.5" fill="#ef4f4f"/><circle cx="300" cy="74" r="2.5" fill="#ef4f4f"/>
+        </svg>
+      </div>
+      <div class="callout red small" style="margin-top:10px;color:var(--text)">Drift since <b>Dec 6</b> — the day the line switched builder model to <span class="mono">sonnet-5.5</span>. Top rework reason: <i>"left moment.js import in test helpers"</i> (7×). <a href="standards.html" style="color:var(--amber)">Retro proposal K-1 →</a></div>
+    </div>
+    <div class="card">
+      <h2>By line</h2>
+      <table class="t">
+        <tbody id="byline"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="grid g3" style="margin-top:14px">
+    <div class="card">
+      <h2>Where time goes (value stream)</h2>
+      <div id="vs"></div>
+      <div class="tiny faint" style="margin-top:6px">49% of lead time is waiting on you. The bottleneck is review, not agents — that's why dispatch paces to your QC budget.</div>
+    </div>
+    <div class="card">
+      <h2>Models (on this factory's own work)</h2>
+      <table class="t small">
+        <tr><th>Role · model</th><th>Pass@QC</th><th>$/unit</th></tr>
+        <tr><td>Builder · sonnet-5.5</td><td>81%</td><td>$1.90</td></tr>
+        <tr><td>Builder · opus-5.5</td><td>88%</td><td>$4.70</td></tr>
+        <tr><td>Builder · gpt-6.2-sol</td><td>79%</td><td>$1.60</td></tr>
+        <tr><td>Reviewer · astra-6.3</td><td colspan="2">precision 0.86 · recall 0.71 <span class="faint">(vs your QC verdicts)</span></td></tr>
+      </table>
+      <div class="tiny faint" style="margin-top:6px">A/B a model on a line: "Dry-run on 20 past orders" replays them in the proving ground.</div>
+    </div>
+    <div class="card">
+      <h2>Scrap & rework reasons</h2>
+      <div id="scrap"></div>
+    </div>
+  </div>
+</main>
+<script>
+shell("metrics");
+document.getElementById("byline").innerHTML = `<tr><th>Line</th><th>Shipped</th><th>Yield</th><th>Rework</th><th>Escapes</th><th>$/unit</th><th>p50</th></tr>` +
+  Object.values(LINES).map(l => `<tr><td>${l.name}</td><td>${parseInt(l.throughput) * 4}</td><td>${Math.round(l.yield * 100)}%</td><td>${Math.round((1 - l.yield) * 100 * 0.8)}%</td><td style="color:${l.escapes ? "var(--red)" : "inherit"}">${l.escapes}</td><td>${l.cost}</td><td>${{ "Bug fix": "1.4h", "Feature (spec-first)": "11h", "PR review": "38m", "Fix PR findings": "2.2h", "Dependency bump": "52m", "Incident": "1.1h", "Migration / chore": "6h" }[l.name]}</td></tr>`).join("");
+document.getElementById("vs").innerHTML = [["Triage", 3, "green"], ["Waiting for spec gate", 22, "blue"], ["Spec", 8, "green"], ["Build", 18, "green"], ["Verify", 14, "green"], ["Waiting at QC", 27, "blue"], ["Ship (queue + CI)", 8, "green"]].map(([n, v, c]) => `<div class="meter"><span class="small">${n}</span><div class="bar ${c}"><i style="width:${v * 3}%"></i></div><span class="small">${v}%</span></div>`).join("");
+document.getElementById("scrap").innerHTML = [["Missed acceptance criterion", 14], ["Touched unrelated code", 9], ["Test weakened (caught)", 5], ["Wrong approach (spec)", 4], ["Flaky env", 4]].map(([n, v]) => `<div class="meter"><span class="small">${n}</span><div class="bar red"><i style="width:${v * 6}%"></i></div><span class="small">${v}</span></div>`).join("");
+</script>
+</body>
+</html>

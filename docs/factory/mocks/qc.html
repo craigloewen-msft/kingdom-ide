@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Quality control · Factory mock</title>
+<link rel="stylesheet" href="assets/factory.css">
+<script src="assets/data.js"></script>
+<script src="assets/shell.js"></script>
+</head>
+<body>
+<main>
+  <div class="page-head" style="margin-bottom:12px">
+    <div>
+      <h1>Quality control</h1>
+      <p>Finished work that a line's policy says you must judge — ranked by risk, then age. Each packet leads with intent vs. result and the evidence; the diff is there, last.</p>
+    </div>
+    <div class="actions">
+      <span class="small muted">Each packet says why it needs you</span>
+      <a class="btn" title="Accept every LOW-risk, all-green unit in one go">✓ Accept all LOW & green (3)</a>
+    </div>
+  </div>
+  <div class="inbox">
+    <div class="list" id="list"></div>
+    <div class="detail" id="detail"></div>
+  </div>
+</main>
+<script>
+shell("qc");
+
+const Q = [
+  { id: "WO-203", why: "Line policy: features always stop", intent: "Calendar owners can share a calendar with members as viewer / editor / admin.", result: "Sharing dialog, invitations by email, permission checks on 11 endpoints, migration adds calendar_members.", checks: [["✓", "CI 688/688"], ["✓", "Browser tour: invite, accept, edit as editor, blocked as viewer"], ["✓", "Holdouts 3/3"], ["!", "Judge: 'revoke while member is editing' not covered (0.71)"]], files: "31 files +1,904 −212", flags: ["DB migration", "auth paths"] },
+  { id: "WO-198", why: "PR review: you post", intent: "Review @mira's OAuth login PR.", result: "5 findings (1 high). Recommends Request changes.", checks: [["✓", "Branch runs; GitHub login works"], ["✕", "Forged state accepted"]], files: "PR: 14 files +612 −40", flags: ["external PR"] },
+  { id: "WO-199", why: "Incident line: always stops", intent: "/export 500s when account has no entries.", result: "Guard for empty ledger; returns header-only CSV.", checks: [["✓", "Replayed 214 failing Sentry events: 0 errors"], ["✓", "CI"]], files: "2 files +19 −3", flags: [] },
+  { id: "WO-212", why: "Sampled 1 in 5 (LOW risk, all green)", intent: "Saving a draft twice duplicates the post (agora#3412).", result: "Idempotency key per save + button disabled while saving. Repro test added.", checks: [["✓", "Repro red → green"], ["✓", "CI 412/412"], ["✓", "Browser check"], ["✓", "Holdouts 2/2"], ["✓", "Judge 0.95"]], files: "3 files +42 −7", flags: [] },
+  { id: "WO-201", why: "Batch approvable", intent: "Weekly patch bumps.", result: "7 packages, lockfile only; changelogs read — no breaking notes.", checks: [["✓", "CI"]], files: "1 file (lockfile)", flags: [], batch: true },
+  { id: "WO-197", why: "Line at 'Build to review'", intent: "Remove dead newEditor flag (100% on for 94 days).", result: "Flag + 3 dead branches removed.", checks: [["✓", "CI"], ["✓", "No references remain"]], files: "6 files +4 −188", flags: [], batch: true },
+];
+
+let sel = param("sel") || "WO-212";
+
+function render() {
+  document.getElementById("list").innerHTML = Q.map(q => {
+    const o = order(q.id);
+    return `<div class="item ${q.id === sel ? "sel" : ""}" id="qc-${q.id}" onclick="sel='${q.id}';render()">
+      <span class="dot blue" style="margin-top:6px"></span>
+      <div>
+        <div class="row small"><span class="mono faint">${o.id}</span>${typeTag(o.type)}<span class="risk ${o.risk}">${o.risk.toUpperCase()}</span><span class="right faint">${o.age}</span></div>
+        <div style="margin:3px 0"><b>${o.title}</b></div>
+        <div class="tiny faint">${PROJECTS[o.project].name} · ${q.why}${q.batch ? " · <span style='color:var(--green)'>batch ✓</span>" : ""}</div>
+      </div></div>`;
+  }).join("") + `<div class="small faint" style="padding:12px">Not shown: 26 units that shipped without stopping here today, under their lines' policies. <a href="ledger.html" style="color:var(--amber)">See the ledger</a>.</div>`;
+
+  const q = Q.find(x => x.id === sel);
+  const o = order(q.id);
+  document.getElementById("detail").innerHTML = `
+    <div class="card">
+      <div class="row"><span class="mono faint">${o.id}</span>${typeTag(o.type)}<span style="color:${PROJECTS[o.project].color}">● ${PROJECTS[o.project].name}</span><span class="risk ${o.risk}">${o.risk.toUpperCase()} RISK</span><span class="right small muted">$${o.cost.toFixed(2)} · ${o.age} in the factory</span></div>
+      <h2 style="margin:8px 0 12px;font-size:17px">${o.title}</h2>
+      <div class="grid g2">
+        <div><div class="tiny faint" style="text-transform:uppercase;letter-spacing:.6px">Asked for</div><div>${q.intent}</div></div>
+        <div><div class="tiny faint" style="text-transform:uppercase;letter-spacing:.6px">Delivered</div><div>${q.result}</div></div>
+      </div>
+      <hr>
+      <div class="grid g2">
+        <div>${q.checks.map(([s, t]) => `<div class="check"><span class="${s === "✓" ? "ok" : s === "✕" ? "no" : "wait"}">${s}</span>${t}</div>`).join("")}</div>
+        <div>
+          <div class="shot" style="height:120px"><div class="bar1"></div><div class="blk" style="left:12px;top:28px;width:55%;height:10px;background:#c9ced6"></div><div class="blk" style="left:12px;top:46px;width:80%;height:50px;background:#e6e9ee"></div></div>
+          <div class="tiny faint" style="margin-top:4px">${q.files}${q.flags.length ? " · flags: " + q.flags.map(f => `<span class="pill amber">${f}</span>`).join(" ") : ""}</div>
+        </div>
+      </div>
+      <hr>
+      <div class="composer"><textarea placeholder="Note for rework (goes back to the line with the packet)…"></textarea></div>
+      <div class="row" id="qc-actions" style="margin-top:10px">
+        <a class="btn good">✓ Accept & ship <span class="faint">A</span></a>
+        <a class="btn">↺ Rework <span class="faint">R</span></a>
+        <a class="btn">⇢ Split <span class="faint">S</span></a>
+        <a class="btn danger">✕ Scrap <span class="faint">X</span></a>
+        <a class="btn ghost right" href="order.html?id=${o.id}">Open traveler →</a>
+      </div>
+      <div class="tiny faint" style="margin-top:8px">Accept → opens PR & enters merge queue. Rework → back to Build with your note, counts against first-pass yield. Scrap → closed with a reason, feeds the line's defect Pareto.</div>
+    </div>
+    <div class="card">
+      <h2>Why this is here</h2>
+      <div class="small muted">${q.why}. Policy for the ${LINES[{bug:"bug",feat:"feature",review:"review",dep:"deps",incident:"incident",chore:"chore"}[o.type]].name} line: <a href="lines.html" style="color:var(--amber)">change it</a>.</div>
+    </div>`;
+}
+render();
+</script>
+</body>
+</html>

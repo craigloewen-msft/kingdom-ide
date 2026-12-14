@@ -24,12 +24,13 @@ use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
 
-/// The variable that overrides which `gh` is run.
+/// The setting (`FACTORY_GH`, or the older `KINGDOM_GH`) that overrides which
+/// `gh` is run.
 ///
-/// The sibling of `KINGDOM_CHROME_EXECUTABLE`: for a machine where `gh` is not
+/// The sibling of `FACTORY_CHROME_EXECUTABLE`: for a machine where `gh` is not
 /// on `PATH`, and for rehearsing this feature offline against a script that
 /// prints the JSON `gh` would.
-pub const GH_VAR: &str = "KINGDOM_GH";
+pub const GH_VAR: &str = "GH";
 
 /// How long one `gh` call may take before the King is told it did not answer.
 ///
@@ -340,8 +341,7 @@ async fn gh(cwd: &Path, args: &[&str]) -> Result<String, String> {
 async fn gh_with(cwd: &Path, args: &[&str], input: Option<&[u8]>) -> Result<String, String> {
     use tokio::io::AsyncWriteExt as _;
 
-    let program = std::env::var(GH_VAR)
-        .ok()
+    let program = crate::profile::env(GH_VAR)
         .filter(|p| !p.trim().is_empty())
         .unwrap_or_else(|| "gh".to_string());
 

@@ -441,7 +441,7 @@ impl MountPlan {
 /// made deep inside `MountPlan::built_in`, and threading a test-only argument
 /// through the whole mount set would put the fixture in the production shape.
 pub fn helper_binary() -> Option<PathBuf> {
-    if let Some(named) = std::env::var_os("KINGDOM_HELPER_BINARY") {
+    if let Some(named) = crate::profile::env("HELPER_BINARY") {
         let named = PathBuf::from(named);
         return named.is_file().then_some(named);
     }

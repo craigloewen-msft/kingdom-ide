@@ -55,7 +55,7 @@ pub fn PortsBadge(
                     class="ports-toggle"
                     class:open=move || open.get()
                     class:live=move || live.get()
-                    title="Ports this plan has open, and the services its project shares"
+                    title="Ports this work order has open, and the services its project shares"
                     on:click=move |_| set_open.update(|o| *o = !*o)
                 >
                     "\u{1F50C}"
@@ -118,7 +118,7 @@ pub fn PortsBadge(
                                                      every project you open",
                                                 kingdom_core::ServiceScope::City =>
                                                     "Declared by this project and shared with \
-                                                     every plan working on it",
+                                                     every work order on it",
                                             }
                                         >
                                             {match service.scope {
@@ -132,21 +132,21 @@ pub fn PortsBadge(
                                         // database.
                                         <span
                                             class="wells-drawers"
-                                            title="How many plans are using this right now"
+                                            title="How many work orders are using this right now"
                                         >
                                             {move || match service.users {
-                                                1 => "1 plan".to_string(),
-                                                n => format!("{n} plans"),
+                                                1 => "1 work order".to_string(),
+                                                n => format!("{n} work orders"),
                                             }}
                                         </span>
                                     </li>
                                 </For>
                             </ul>
                             <p class="ports-note">
-                                "One set of services, shared by every plan on this \
-                                 project \u{2014} started when the first plan needed \
+                                "One set of services, shared by every work order on this \
+                                 project \u{2014} started when the first one needed \
                                  them and stopped when the last one is done. The \
-                                 addresses above are the ones this plan reaches them \
+                                 addresses above are the ones this work order reaches them \
                                  at; with a network of its own that is `localhost`, \
                                  at each service's usual port."
                             </p>
@@ -161,12 +161,12 @@ pub fn PortsBadge(
                         </Show>
 
                         <Show when=move || isolated.get()>
-                            <p class="ports-section">"This plan's ports"</p>
+                            <p class="ports-section">"This work order's ports"</p>
                             <Show
                                 when=move || !ports.get().is_empty()
                                 fallback=|| view! {
                                     <p class="ports-empty">
-                                        "Nothing is listening yet. When this plan starts a \
+                                        "Nothing is listening yet. When this work order starts a \
                                          server, its port appears here with an address you \
                                          can open."
                                     </p>
@@ -200,9 +200,9 @@ pub fn PortsBadge(
                             </Show>
 
                             <p class="ports-note">
-                                "This plan has its own network, so these ports are its \
-                                 own -- they do not collide with yours or with another \
-                                 plan's. They stay open and clickable while it awaits \
+                                "This work order has its own network, so these ports are \
+                                 its own -- they do not collide with yours or with \
+                                 another's. They stay open and clickable while it awaits \
                                  your review, and close only when it is merged or \
                                  archived."
                             </p>

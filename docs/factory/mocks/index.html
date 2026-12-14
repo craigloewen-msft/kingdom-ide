@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Factory · mock hub</title>
+<link rel="stylesheet" href="assets/factory.css">
+<script src="assets/data.js"></script>
+<script src="assets/shell.js"></script>
+</head>
+<body>
+<main>
+  <div class="hub-hero">
+    <div class="row"><span class="pill amber">mock · not wired to anything</span><a class="pill" href="../SPEC.md">spec: docs/factory/SPEC.md</a><a class="pill" href="../research.md">research: docs/factory/research.md</a></div>
+    <h1 style="margin-top:10px">Kingdom IDE → a software factory</h1>
+    <p>Requests come in from everywhere. They get triaged and routed to a <b>line</b> — a recipe of stations staffed by agents. Units of work flow through build and verification on their own, and stop only where a line's policy says a human must judge: the <b>spec gate</b> and <b>quality control</b>. You run the plant: clear stops, judge output, tune the lines, and raise each line's autonomy as it earns it.</p>
+    <div class="row" style="margin-top:12px"><a class="btn primary" href="floor.html?tour=bug&step=2">▶ Start with the floor</a><a class="btn" href="intake.html?tour=bug&step=0">▶ Tour 1: a bug, end to end</a></div>
+  </div>
+
+  <h2 style="margin:6px 0 10px">Guided tours — click through each workflow</h2>
+  <div class="grid g2" id="tours" style="margin-bottom:22px"></div>
+
+  <h2 style="margin:6px 0 10px">Screens</h2>
+  <div class="grid g3" style="margin-bottom:22px">
+    <a class="screen-card" href="floor.html"><h3>▦ Floor</h3><p>The assembly line: every unit, every station, WIP limits, andon strip, KPIs, what needs your review and why.</p></a>
+    <a class="screen-card" href="intake.html"><h3>⇣ Intake</h3><p>Issues, PR review requests, Sentry, CI failures, Slack, schedules and typed orders in one queue; triage shows its reasoning.</p></a>
+    <a class="screen-card" href="intake.html?new=1"><h3>+ New work order</h3><p>Typing a request is still there — it just becomes a unit on a line instead of a chat.</p></a>
+    <a class="screen-card" href="qc.html"><h3>✓ Quality control</h3><p>Risk-ranked review inbox. Evidence-first packets, batch accept, rework with a note, scrap with a reason.</p></a>
+    <a class="screen-card" href="order.html?id=WO-212"><h3>☰ Work order: a bug</h3><p>The traveler — stations passed, who, time, cost — plus verification, evidence, diff summary and the agents' logbook.</p></a>
+    <a class="screen-card" href="order.html?id=WO-207"><h3>☰ Work order: spec gate</h3><p>Spec-first feature: acceptance criteria, sealed holdouts, margin notes, parallel task split.</p></a>
+    <a class="screen-card" href="order.html?id=WO-198"><h3>☰ Work order: PR review</h3><p>Today's review flow as a line: tick/edit findings, pick an outcome, post — or "Fix these findings".</p></a>
+    <a class="screen-card" href="andon.html"><h3>⚑ Andon</h3><p>Stops with the agent's diagnosis and one-click remedies: questions, collisions, flaky tests, budgets.</p></a>
+    <a class="screen-card" href="lines.html"><h3>⇉ Lines</h3><p>Recipes per kind of work: stations, models, remits, gates, budgets, repair limits — and earned autonomy.</p></a>
+    <a class="screen-card" href="plant.html"><h3>⚙ Plant & resources</h3><p>Machines, agent slots, leases on ports/services/caches/files, shared services, isolation tiers.</p></a>
+    <a class="screen-card" href="metrics.html"><h3>◔ Metrics</h3><p>Yield, rework, escapes, lead time, cost per verified outcome, your time; control charts that catch drift.</p></a>
+    <a class="screen-card" href="standards.html"><h3>§ Standards & kaizen</h3><p>AGENTS.md, skills, holdouts — and retro proposals that improve them, applied only with your OK.</p></a>
+    <a class="screen-card" href="ledger.html"><h3>≣ Shipped ledger</h3><p>What left the factory, how, and whether it actually worked. Escapes are marked and traced.</p></a>
+  </div>
+
+  <h2 style="margin:6px 0 10px">What happens to what exists today</h2>
+  <div class="card">
+    <table class="t">
+      <tr><th>Kingdom IDE today</th><th>In the factory</th><th>Status</th></tr>
+      <tr><td>Type a decree → plan drafts → "Start with this" → work → merge</td><td>Typed work order on the <b>Feature (spec-first)</b> line: Spec station + spec gate + Build + Verify + QC + Ship</td><td><span class="pill green">kept, reframed</span></td></tr>
+      <tr><td>Margin notes on a proposal, diff between revisions</td><td>Spec gate notes (same mechanism)</td><td><span class="pill green">kept</span></td></tr>
+      <tr><td>Pull requests screen → begin review → findings → File comments</td><td><b>PR review</b> line, fed automatically by review requests; findings at QC</td><td><span class="pill green">kept, automated intake</span></td></tr>
+      <tr><td>Fix these findings → push to PR</td><td><b>Fix PR findings</b> line; Ship station = push one commit, never forced</td><td><span class="pill green">kept</span></td></tr>
+      <tr><td>Subagents (errands), browser_test testers</td><td>Tester role at Verify; parallel Build tasks from a spec's task split</td><td><span class="pill green">kept, promoted</span></td></tr>
+      <tr><td>Isolation: this machine / own network / own machine</td><td>Per-line isolation tier; Plant screen</td><td><span class="pill green">kept</span></td></tr>
+      <tr><td>Shared resources (wells), port badge, collision red lines</td><td>Leases + andon "resource collision"; Plant screen</td><td><span class="pill green">kept, generalised</span></td></tr>
+      <tr><td>Chat / chamber as the main view</td><td>The logbook inside a work order; "Take over" opens it live with terminal & browser</td><td><span class="pill amber">demoted</span></td></tr>
+      <tr><td>City map, file tree, source view, kingdom/city/king metaphor</td><td>—</td><td><span class="pill red">removed</span></td></tr>
+      <tr><td>Proving grounds (realms), mock model</td><td>Simulation bench: dry-run a line on past orders before changing it</td><td><span class="pill green">kept, repurposed</span></td></tr>
+      <tr><td>—</td><td>Intake & triage, lines, gates & autonomy, verification with holdouts & judge, QC inbox, andon, metrics/SPC, kaizen, ledger & outcome watch</td><td><span class="pill blue">new</span></td></tr>
+    </table>
+  </div>
+</main>
+<script>
+shell("hub");
+document.getElementById("tours").innerHTML = Object.entries(TOURS).map(([k, t], i) => {
+  const s = t.steps[0];
+  const href = `${s.page}${s.page.includes("?") ? "&" : "?"}tour=${k}&step=0`;
+  return `<a class="tour-card" href="${href}"><span class="num">${i + 1}</span><span><b>${t.title}</b><div class="small muted">${t.steps.length} steps · ${[...new Set(t.steps.map(x => x.page.split("?")[0].replace(".html", "")))].join(" → ")}</div></span><span class="btn sm">Start ▶</span></a>`;
+}).join("");
+</script>
+</body>
+</html>

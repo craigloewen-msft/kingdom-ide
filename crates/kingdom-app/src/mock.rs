@@ -36,8 +36,8 @@ pub const MARKER: &str = ".kingdom-mock";
 /// tools; not under `target/`, so `cargo clean` cannot delete it mid-
 /// investigation.
 pub fn sandbox_root() -> PathBuf {
-    match std::env::var("KINGDOM_SANDBOX_ROOT") {
-        Ok(p) if !p.trim().is_empty() => PathBuf::from(p.trim()),
+    match crate::profile::env("SANDBOX_ROOT") {
+        Some(p) if !p.trim().is_empty() => PathBuf::from(p.trim()),
         _ => crate::profile::home().join("realms"),
     }
 }

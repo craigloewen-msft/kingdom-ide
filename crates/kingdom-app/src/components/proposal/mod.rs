@@ -123,7 +123,7 @@ pub fn ProposalCard(
             <div class="proposal-head">
                 <span class="proposal-mark">"\u{1F4DC}"</span>
                 <span class="proposal-who">
-                    {if revises { "The court proposes again" } else { "The court proposes" }}
+                    {if revises { "The agent proposes again" } else { "The agent proposes" }}
                 </span>
                 <span class="proposal-at">{clock(proposal.at)}</span>
 
@@ -183,7 +183,7 @@ pub fn ProposalCard(
             <div class="proposal-actions">
                 <button
                     class="proposal-accept"
-                    title="Let the court carry out this plan"
+                    title="Let the agent carry out this plan"
                     disabled=deciding
                     on:click=accept
                 >

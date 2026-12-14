@@ -1,7 +1,9 @@
 # AGENTS.md
 
-Guidance for any agent (or human) working on **Kingdom IDE**. Read this before
-writing code here. The references behind it live in [`docs/`](docs).
+Guidance for any agent (or human) working on **the Factory** (formerly Kingdom
+IDE). Read this before writing code here. The references behind it live in
+[`docs/`](docs); the factory's spec, mocks and dev plan are in
+[`docs/factory/`](docs/factory).
 
 > Keep this file well under **64 KB**. `MOST_GUIDANCE` in
 > `crates/kingdom-app/src/llm/system_prompt.rs` discards a guidance file that
@@ -9,85 +11,82 @@ writing code here. The references behind it live in [`docs/`](docs).
 
 ## 1. What this product is
 
-Kingdom IDE is **not** an editor that happens to have AI in it. It is a
-**command surface for coordinating many agents at once**, and it exists because
-of a concrete failure: when several agents work across several projects on one
-machine, they collide. Two bind port 3000. Two run `cargo build` against the
-same target directory. One rewrites a file another is halfway through reading.
-The work is individually fine and collectively broken.
+A **software factory**. Requests come in, each becomes a work order that agents
+build on a line, and the user does quality control. It is not an editor with AI
+in it and it does not show the user files: he steers with requests, review notes
+and standards, not by typing code.
+
+It exists because of a concrete failure: when several agents work across several
+projects on one machine, they collide. Two bind port 3000. Two run `cargo build`
+against the same target directory. One rewrites a file another is halfway
+through reading. The work is individually fine and collectively broken.
 
 It answers three questions, in priority order:
 
 1. **What is every agent doing right now?**
 2. **What shared resources are they holding, and who is blocked behind whom?**
-3. **What are they proposing that I need to decide on?**
+3. **What needs my judgement, and is the evidence good enough to trust it?**
 
-If a change does not serve one of those, it is probably not the most valuable
-thing to build next. The guiding test:
+The guiding test:
 
 > Does this make it easier for one person to know and steer what many agents
-> are doing?
+> are doing, and to trust what they ship?
 
-A beautiful file tree fails that test. A red line on the map between two
-projects fighting over a port passes it.
+A file tree fails that test. An andon that says "two work orders want port 3000;
+here is the one-click fix" passes it.
 
-The user is the King: a sovereign reviewing proposals, not a typing-assisted
-programmer. His scarce resource is *attention and judgement*, not keystrokes.
+The user's scarce resource is *judgement*, not keystrokes and not minutes. A
+work order needs him or it does not; how long his review takes is never a
+reason to skip it. Spend his attention only where a human decision changes the
+outcome, and make the evidence good enough that it can.
 
-## 2. Naming: metaphor in the UI, standard names in the code
+## 2. Naming: factory words in the UI, standard names in the code
 
-**The metaphor is presentation, not domain.** It belongs in everything the King
+**The metaphor is presentation, not domain.** It belongs in everything the user
 reads, and nowhere the compiler reads.
 
 | Layer | Vocabulary |
 |---|---|
-| UI copy — every string the King sees | **metaphor**: "The court sent an errand" |
-| CSS class names, `style/` | **metaphor**: `.deed-mark`, `.chamber-log` |
-| Type names, functions, variables, modules | **standard**: `ToolCall`, `Permissions` |
-| Doc comments and commit messages | **standard**: "the model", "a tool call" |
+| UI copy -- every string the user sees | **factory**: "Work order WO-212 stopped at verify" |
+| CSS class names, `style/` | **factory** or plain: `.station`, `.unit`, `.andon` |
+| Type names, functions, variables, modules | **standard**: `ToolCall`, `Permissions`, `Plan` |
+| Doc comments and commit messages | **standard**: "the model", "a tool call", "the user" |
 
 The reason is asymmetric cost. In the UI the metaphor is the product's voice and
 costs a reader nothing. In the code it is a second vocabulary every reader must
-learn before they can read a match arm — and one that no error message, crate
-doc or Stack Overflow answer will ever use back.
+learn before they can read a match arm.
 
-The translation, in full:
+The translation, in full (see `docs/factory/SPEC.md` section 3 for the types
+the factory adds):
 
 | Shown as | Called in code |
 |---|---|
-| a deed | `ToolCall`, `ToolOutcome`, `Entry::Tool` |
-| the Court | `Speaker::Assistant` |
-| the King | `Speaker::User`, "the user" |
-| an errand | a subagent — `Plan::spawned`, `SpawnedBy`, `subagents_of` |
-| a decree | a prompt — `slug_for_prompt`, `PromptBar` |
-| the chamber | the conversation — `Conversation`, `conversation.rs` |
-| the spyglass | the screencast — `screencast.rs`, `BrowserView` |
-| the herald | the event bus — `events::publish`, `events::subscribe` |
-| a remit | `Permissions::ReadOnly` / `Permissions::Full` |
-| a review, the court's findings | a pull-request review — `Permissions::Review`, `PullRequestReview`, `submit_review` |
-| the pull requests screen | `PullRequestsView`, `github.rs`, `begin_review` |
+| a work order (today, one per plan) | `Plan`, `PlanId` |
+| the floor | `components/factory/floor.rs` |
+| a project | `City`, `CityId` |
+| the opened folder | `Kingdom` |
+| an action, a tool call | `ToolCall`, `ToolOutcome`, `Entry::Tool` |
+| the agent | `Speaker::Assistant` |
+| you, the user | `Speaker::User` |
+| a helper agent, a sub-task | a subagent -- `Plan::spawned`, `SpawnedBy`, `subagents_of` |
+| a request (typed) | a prompt -- `slug_for_prompt`, `PromptBar` |
+| the work order's log | the conversation -- `Conversation`, `conversation.rs` |
+| the browser view | the screencast -- `screencast.rs`, `BrowserView` |
+| permissions, access | `Permissions::ReadOnly` / `Full` / `Review` |
+| a pull-request review | `Permissions::Review`, `PullRequestReview`, `submit_review` |
 | on this machine / a network of its own / a machine of its own | `Isolation::Shared` / `Isolated` / `Sealed` |
-| a workshop | `Sandbox` |
-| a well | a shared container — `ServiceSpec`, `RunningService`, `SharedService` |
-| what a well *is* | `ResourceKind` — today only `ResourceKind::Docker(DockerSpec)` |
-| a folder let in | `MountSpec`, `MountMode`, `namespaces::mount` |
-| shared resources (the screen) | `SharedResource`, `ResourceInventory`, `wells.rs` |
-| a realm (fixture) | `FixtureSpec`, `fixtures.rs` |
-| a ward | `Language` |
-| a district / building | `Folder` / `SourceFile` |
+| a sandbox | `Sandbox` |
+| a shared service | `ServiceSpec`, `RunningService`, `SharedService` |
+| plant & resources (the screen) | `SharedResource`, `ResourceInventory`, `wells.rs` |
+| a proving ground (fixture) | `FixtureSpec`, `fixtures.rs` |
+| a language | `Language` |
 
-`Kingdom`, `City` and `Plan` are deliberately **both** — crate names, routes and
-the `.kingdom/` directory, and also ordinary English for a folder, a project and
-a unit of proposed work. They need no translation.
-
-The one exception is `kingdom-citymap`, which keeps `Ward`, `Town`, `Road`,
-`Plaza` and `Holding`: that code draws a literal map of projects as settlements,
-so there the metaphor *is* the subject matter. **Beware the collision** — in
-that crate a `Ward` is a **folder**; everywhere else "a ward" is `Language`.
-Nothing outside `kingdom-citymap` names a `Ward`, and its `lib.rs` says so.
+`Kingdom`, `City` and the `kingdom-*` crate names are historical code names and
+stay until the crate rename (DEV-PLAN M0.7). Do not add new code named for the
+kingdom; do not show the user the words king, court, decree, chamber or realm.
 
 When you add a concept, name the type for what it is and let the view call it
-what the King calls it. If you find yourself writing a glossary comment to
+what the user calls it. If you find yourself writing a glossary comment to
 explain an identifier, that is the signal you named it for the UI.
 
 ## 3. Architecture
@@ -100,16 +99,16 @@ crates/kingdom-core     Domain model. No I/O, no framework deps.
 crates/kingdom-app      Axum server + Leptos UI in one crate, split by
                         feature flag. Server functions, the agent loop,
                         tools, LLM providers, components.
-crates/kingdom-citymap  The map: projects drawn as towns, in Bevy.
 crates/kingdom-browser  Headless Chrome over CDP (native only).
-style/main.scss         All styling.
+style/main.scss         All styling. `style/factory/` holds the shell and
+                        the primitives the factory screens share.
 ```
 
 Module-by-module detail is in [`docs/architecture.md`](docs/architecture.md).
 How the agent loop works is in [`docs/agent-loop.md`](docs/agent-loop.md); a
 plan can be given a network or a machine of its own
 ([`architecture.md`](docs/architecture.md#how-far-a-plan-is-walled-off)) and a
-project or the King can declare shared resources it reaches
+project or the user can declare shared resources it reaches
 ([`shared-resources.md`](docs/shared-resources.md)).
 
 **Why one crate builds two targets.** `kingdom-app` compiles twice: natively
@@ -124,14 +123,16 @@ failing at runtime in front of a user.
 `tokio`, no `std::fs`, no native-only crates. Server-only code goes in
 `kingdom-app` behind `#[cfg(feature = "ssr")]`.
 
-**Where state lives.** Everything Kingdom records about itself is in the King's
-own profile — `~/.kingdom/`, or wherever `KINGDOM_HOME` points — not inside the
-folder he opened:
+**Where state lives.** Everything the factory records about itself is in the
+user's own profile — `~/.factory/`, or wherever `FACTORY_HOME` points — not
+inside the folder he opened. A `~/.kingdom/` from before the pivot is moved
+there once, on first start (`profile::migrate_home`), and every `FACTORY_*`
+setting still reads its older `KINGDOM_*` name (`profile::env`):
 
 ```
-~/.kingdom/
-  settings.json                durable IDE settings: last kingdom, model, effort, isolation
-  services.toml                shared resources the King keeps for every project
+~/.factory/
+  settings.json                durable settings: last folder, model, effort, isolation, project filter
+  services.toml                shared resources the user keeps for every project
   kingdoms/<key>/
     kingdom.json               which root this folder is for
     plans/<plan-id>.json       one document per plan
@@ -140,7 +141,7 @@ folder he opened:
   realms/<name>/               the proving grounds
 ```
 
-Cities are **not** stored — they are rescanned every open, because disk is their
+Projects are **not** stored — they are rescanned every open, because disk is their
 source of truth. Plans are, because a plan owns a worktree and forgetting it
 orphans real work. `store.rs` is the seam. The full reasoning, including the
 `<city>/.kingdom/` division, is in
@@ -156,15 +157,16 @@ cargo leptos watch      # same, with rebuild on change
 **Rehearse against a proving ground, not your dev folder:**
 
 ```bash
-KINGDOM_REALM=kingdom-mirror KINGDOM_SANDBOX=1 cargo leptos watch
+FACTORY_REALM=kingdom-mirror FACTORY_SANDBOX=1 cargo leptos watch
 ```
 
-`KINGDOM_REALM` opens that realm at boot, so the server comes up on a populated
-map rather than whichever kingdom was last opened — which matters under `watch`,
+`FACTORY_REALM` opens that proving ground at boot, so the server comes up on a
+populated floor rather than whichever folder was last opened — which matters under `watch`,
 where every save restarts the server. It seeds on first use and is instant
-thereafter. `KINGDOM_SANDBOX=1` makes "I meant to open the fake one" a rule the
+thereafter. `FACTORY_SANDBOX=1` makes "I meant to open the fake one" a rule the
 server enforces: any folder outside the sandbox root is refused. Both belong in
-`.kingdom.env` (gitignored; copy `.kingdom.env.example`).
+`.factory.env` (gitignored; copy `.factory.env.example`). The older
+`KINGDOM_*` names and `.kingdom.env` still work.
 
 ```bash
 cargo run -p kingdom-app --bin kingdom-seed -- --list
@@ -172,7 +174,8 @@ cargo run -p kingdom-app --bin kingdom-seed -- kingdom-mirror [--force]
 ```
 
 To change the fake data, edit `crates/kingdom-core/src/mockdata/fixtures.rs` and
-re-seed with `--force` — an already-standing realm is deliberately left alone.
+re-seed with `--force` — an already-standing proving ground is deliberately
+left alone.
 It is plain Rust, so a mistyped fixture fails to compile rather than at seed
 time.
 
@@ -186,13 +189,9 @@ cargo test-all
 
 That alias (`.cargo/config.toml`) is
 `cargo test --workspace --no-default-features --features kingdom-app/ssr`, and
-it is the *whole* native suite in one invocation: `kingdom-app/ssr` forwards to
-`kingdom-citymap/ssr`, and workspace feature unification then gives every crate
-the features its tests need. Do not go back to running the crates one at a
-time — that is what this repository used to ask for, and because
-`kingdom-citymap`'s `build/` module is `ssr`-gated, a bare
-`cargo test -p kingdom-citymap` compiled 254 of its 343 tests and silently
-skipped the rest.
+it is the *whole* native suite in one invocation: workspace feature unification
+gives every crate the features its tests need, and `--no-default-features`
+keeps the wasm-only `hydrate` out of a native build.
 
 Three more lines round out the check, and each is the plain cargo command it
 looks like:
@@ -206,20 +205,19 @@ cargo check -p kingdom-app --target wasm32-unknown-unknown --features hydrate --
 
 No test launches a browser by default, so the suite needs nothing installed. The
 exception is opt-in: `cargo test -p kingdom-browser -- --ignored` launches a
-real Chrome. Kingdom finds Chrome itself at runtime — `PATH`, the usual install
+real Chrome. The factory finds Chrome itself at runtime — `PATH`, the usual install
 locations, or a Chromium that Playwright or Puppeteer already downloaded. Set
-`KINGDOM_CHROME_EXECUTABLE` only to override a wrong guess.
+`FACTORY_CHROME_EXECUTABLE` only to override a wrong guess.
 
 Two things that actually bite:
 
-- **`cargo fmt` is edition-sensitive, and this workspace is mixed.**
-  `kingdom-citymap` is edition 2024; everything else is 2021. `cargo fmt` picks
-  each crate's style edition from its own manifest, so a file formatted by a
-  bare `rustfmt` can come out dirty under `cargo fmt`. Always run
-  `cargo fmt --all`, never `rustfmt` on a single file.
+- **Always run `cargo fmt --all`, never `rustfmt` on a single file.**
+  `cargo fmt` picks each crate's style edition from its manifest; a bare
+  `rustfmt` does not, so a file it formats can come out dirty under the check.
 - **A test must not read the process environment.** `tools::child_environment`
-  pins `KINGDOM_MODEL=mock` for a plan working in a Kingdom checkout, so a test
-  that reads that variable passes on your machine and fails inside Kingdom.
+  pins `FACTORY_MODEL=mock` for a plan working in a checkout of this repository,
+  so a test that reads that variable passes on your machine and fails inside
+  the factory.
   `llm::catalogue::default_id` takes the preference as a parameter for exactly
   this reason; do the same rather than reaching for `std::env::var` in a
   decision you want to test.
@@ -233,28 +231,29 @@ is invisible until a plan is halfway through a job:
   On arm64, Google Chrome has no Linux build — Chromium is the native one.
 - **`taskset`**, to hold that browser to its CPU ceiling. Almost always present
   (`util-linux`); without it a browser still runs, simply unconfined.
-- **`slirp4netns`**, but only for a plan the King opens with a network of its
-  own. Without it such a plan has no DNS, no crates.io and no git, so Kingdom
+- **`slirp4netns`**, but only for a plan the user opens with a network of its
+  own. Without it such a plan has no DNS, no crates.io and no git, so the factory
   refuses to open one and names the package instead of degrading. Nothing else
   needs it, and the default plan does not.
 - **Docker**, but only for a project that declares shared services in
-  `<city>/.kingdom/services.toml`, or a King who keeps his own in
-  `~/.kingdom/services.toml`. Kingdom starts one container per service and hands
-  its address to every plan that can reach it. Without a daemon such a city
-  refuses to run rather than starting an agent that cannot reach its own
+  `<project>/.kingdom/services.toml`, or a user who keeps his own in
+  `~/.factory/services.toml`. The factory starts one container per service and
+  hands its address to every plan that can reach it. Without a daemon such a
+  project refuses to run rather than starting an agent that cannot reach its own
   database. Almost no project needs this and no test does.
 - **The GitHub CLI (`gh`), logged in**, but only for the pull requests screen.
-  Kingdom reads open pull requests through it and holds no token of its own;
-  without it the screen says how to install it. `KINGDOM_GH` overrides which
+  The factory reads open pull requests through it and holds no token of its own;
+  without it the screen says how to install it. `FACTORY_GH` overrides which
   `gh` runs. A review plan's own commands run with `gh` logged out and
   `git push` refused (see `tools::child_environment`), so no model ever writes
-  to GitHub. Kingdom writes twice, each only on the King's press: finishing a
+  to GitHub. The factory writes twice, each only on the user's press: finishing a
   plan that *fixes* a review's findings pushes one commit to the pull request's
   branch with plain `git push`, never forced (`worktree::push_fix`); and
   "File comments" → "Post" files the comments he ticked and edited as one
-  review -- a comment, an approval or a request for changes, as he picks -- through his `gh` (`github::post_review`).
-- **Whatever the city itself needs to run.** That is the *project's*
-  prerequisite, not Kingdom's, and Kingdom cannot install it.
+  review -- a comment, an approval or a request for changes, as he picks --
+  through his `gh` (`github::post_review`).
+- **Whatever the project itself needs to run.** That is the *project's*
+  prerequisite, not the factory's, and the factory cannot install it.
 
 None is checked up front on purpose — except `slirp4netns`, which *is* checked
 before the plan opens, because "you asked for isolation and silently did not get
@@ -263,5 +262,5 @@ none of them, and refusing to start without them would be worse than the
 diagnosis.
 
 The browser cannot hand a server a real filesystem path, so the opening screen
-asks the King to type one. A native folder picker would require shipping as a
+asks the user to type one. A native folder picker would require shipping as a
 desktop shell (Tauri) — a deliberate later decision, not an oversight.

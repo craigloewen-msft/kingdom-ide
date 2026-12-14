@@ -97,7 +97,7 @@ pub fn ReviewReport(
             <div class="proposal-head">
                 <span class="proposal-mark">"\u{1F50E}"</span>
                 <span class="proposal-who">
-                    {if revised { "The court's findings, revised" } else { "The court's findings" }}
+                    {if revised { "The agent's findings, revised" } else { "The agent's findings" }}
                 </span>
                 <span class=format!("report-verdict verdict-{}", recommendation.css_suffix())>
                     {recommendation.label()}
@@ -131,7 +131,7 @@ pub fn ReviewReport(
                     <div class="proposal-actions">
                         <button
                             class="proposal-accept report-fix"
-                            title="Open a new plan that proposes how to fix these findings. Once you \
+                            title="Open a new work order that proposes how to fix these findings. Once you \
                                    approve it and the work is done, finishing it pushes the fix to \
                                    the pull request's branch."
                             disabled=move || fixing.get()
@@ -149,7 +149,7 @@ pub fn ReviewReport(
                         <button
                             class="report-refresh"
                             title="Read the pull request's comments, threads and commits again. If \
-                                   anything is new, the court re-evaluates and revises its review."
+                                   anything is new, the agent re-evaluates and revises its review."
                             disabled=move || refreshing.get()
                             on:click=move |_| on_refresh.run(())
                         >
@@ -166,7 +166,7 @@ pub fn ReviewReport(
                         </a>
                         <span class="proposal-hint">
                             "Nothing has been posted to GitHub. Ask about any of it below, have \
-                             the court fix it, file its comments, or close the review with Done."
+                             the agent fix it, file its comments, or close the review with Done."
                         </span>
                     </div>
                 }

@@ -27,8 +27,8 @@ pub fn PromptBar() -> impl IntoView {
 
     let catalogue = Resource::new(|| (), |_| list_models());
 
-    // The prompt targets whichever city is selected, so choosing on the map and
-    // typing here are one continuous gesture.
+    // The prompt targets whichever project is selected, so picking a project
+    // and typing here are one continuous gesture.
     let target_name = Memo::new(move |_| {
         let id = state.selected.get()?;
         // `with`, not `get`: reading one name should not clone the kingdom.
@@ -110,7 +110,7 @@ pub fn PromptBar() -> impl IntoView {
                 <span class="decree-target" class:none={move || target_name.get().is_none()}>
                     {move || match target_name.get() {
                         Some(name) => format!("\u{2192} {name}"),
-                        None => "\u{2192} choose a city".to_string(),
+                        None => "\u{2192} choose a project".to_string(),
                     }}
                 </span>
 
@@ -122,7 +122,7 @@ pub fn PromptBar() -> impl IntoView {
                     rows="1"
                     placeholder=move || match target_name.get() {
                         Some(name) => format!("Describe the work for {name}\u{2026}"),
-                        None => "Choose a city on the map first\u{2026}".to_string(),
+                        None => "Choose a project first\u{2026}".to_string(),
                     }
                     prop:value=move || draft.get()
                     disabled={move || !ready.get()}
@@ -198,7 +198,7 @@ pub fn PromptBar() -> impl IntoView {
                 <button
                     class="isolation-chip"
                     class:isolated={move || state.isolation.get().is_isolated()}
-                    title="Choose how far this plan is walled off"
+                    title="Choose how far this work order is walled off"
                     on:click=move |_| {
                         set_showing_models.set(false);
                         set_showing_workspace.set(false);
@@ -524,7 +524,7 @@ KINGDOM_MODEL=copilot/claude-opus-5";
                 {move || match catalogue.get() {
                     Some(Ok(c)) => c.detail,
                     Some(Err(e)) => e.to_string(),
-                    None => "Asking the court what it can think with\u{2026}".to_string(),
+                    None => "Asking which models the agent can use\u{2026}".to_string(),
                 }}
             </p>
 
@@ -975,7 +975,7 @@ fn NetworkChoices(refusal: Signal<Option<String>>, barred: Signal<bool>) -> impl
                     <span class="workspace-name">"Host network"</span>
                     <span class="workspace-detail">
                         "Your ports, shared with everything else on this \
-                         machine: two plans that both want :3000 will collide."
+                         machine: two work orders that both want :3000 will collide."
                     </span>
                 </button>
             </li>
@@ -1003,7 +1003,7 @@ fn NetworkChoices(refusal: Signal<Option<String>>, barred: Signal<bool>) -> impl
 
             <Show when=move || held_by_files.get()>
                 <p class="iso-note">
-                    "A plan with a file system of its own always has its own \
+                    "A work order with a file system of its own always has its own \
                      network too. Set Files back to the host machine to share \
                      yours."
                 </p>
@@ -1244,7 +1244,7 @@ fn MountChecklist(
                         return view! {
                             <p class="quick-add-empty">
                                 "Nothing to add: every tool on your PATH is already \
-                                 part of the read-only system a sealed plan gets."
+                                 part of the read-only system a sealed work order gets."
                             </p>
                         }
                             .into_any();
@@ -1416,7 +1416,7 @@ fn CustomMount(
                         }
                     }
                 />
-                <label class="custom-mount-rw" title="Let the plan write there">
+                <label class="custom-mount-rw" title="Let the agent write there">
                     <input
                         type="checkbox"
                         prop:checked=move || writable.get()

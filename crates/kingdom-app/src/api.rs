@@ -39,7 +39,7 @@ mod state {
 pub(crate) fn lock() -> Result<std::sync::MutexGuard<'static, Kingdom>, ServerFnError> {
     state::get()
         .lock()
-        .map_err(|e| ServerFnError::new(format!("kingdom state poisoned: {e}")))
+        .map_err(|e| ServerFnError::new(format!("factory state poisoned: {e}")))
 }
 
 #[cfg(feature = "ssr")]
@@ -182,7 +182,7 @@ pub(crate) fn remember(root: &std::path::Path, plan: &mut Plan) {
         plan.note(
             NoteKind::Failed,
             format!(
-                "Could not record this plan under {}: {e}. \
+                "Could not record this work order under {}: {e}. \
                  It will be forgotten when the server restarts.",
                 root.display()
             ),
@@ -278,7 +278,7 @@ pub fn open_fixture(name: &str) -> Result<Kingdom, String> {
 
     let spec = mockdata::fixture(name).ok_or_else(|| {
         format!(
-            "No such realm: {name}. Known realms: {}.",
+            "No such sample factory: {name}. Known samples: {}.",
             mockdata::fixture_names().join(", ")
         )
     })?;
@@ -289,7 +289,7 @@ pub fn open_fixture(name: &str) -> Result<Kingdom, String> {
     // does not silently discard a fixture the user has been poking at.
     if !crate::mock::is_proving_ground(&root) {
         crate::mock::seed(&spec, &root)
-            .map_err(|e| format!("Could not raise the proving grounds: {e}"))?;
+            .map_err(|e| format!("Could not create the sample factory: {e}"))?;
     }
 
     let root = root
@@ -320,7 +320,7 @@ pub fn open_last_kingdom() -> Result<Option<Kingdom>, String> {
 
     if !root.is_dir() {
         return Err(format!(
-            "{} is no longer a folder. Choose a kingdom again.",
+            "{} is no longer a folder. Choose a workspace folder again.",
             root.display()
         ));
     }
@@ -401,7 +401,7 @@ pub(crate) fn assemble(
     // than seating a second one over the top of the first.
     if seeding_starter_plans && !plans.is_empty() {
         if let Err(e) = crate::store::save_all(root, &plans) {
-            leptos::logging::warn!("could not record the opening court: {e}");
+            leptos::logging::warn!("could not record the starter work orders: {e}");
         }
     }
 
@@ -416,7 +416,7 @@ pub(crate) fn assemble(
         name: root
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("Kingdom")
+            .unwrap_or("Factory")
             .to_string(),
         root: root.to_string_lossy().to_string(),
         cities,
@@ -487,8 +487,8 @@ pub(crate) fn reconcile_wells(kingdom: &Kingdom) {
 ///
 /// - **`is_live`** -- a settled plan's worktree is gone and it is history. A
 ///   merged plan left holding a database would pin it open for the life of the
-///   process. `Failed` still counts, agreeing with [`kingdom_network`] and
-///   [`kingdom_changes`]: it can be retried and its workspace is still there.
+///   process. `Failed` still counts: it can be retried and its workspace is still
+///   there.
 /// - **`!is_subagent`** -- this one is not tidiness. A subagent works in its
 ///   parent's worktree and reaches the well through the parent's claim, and
 ///   [`finish_plan`] *refuses* to finish one. So a subagent recorded as a drawer
@@ -560,7 +560,7 @@ fn within_sandbox(sandbox: &std::path::Path, requested: &std::path::Path) -> Res
     let allowed = sandbox.canonicalize().map_err(|e| {
         format!(
             "KINGDOM_SANDBOX is set but the sandbox root {} is unusable: {e}. \
-             Seed a realm first.",
+             Seed a sample factory first.",
             sandbox.display()
         )
     })?;
@@ -583,7 +583,7 @@ fn within_sandbox(sandbox: &std::path::Path, requested: &std::path::Path) -> Res
 #[cfg(feature = "ssr")]
 fn sandbox_enforced() -> bool {
     matches!(
-        std::env::var("KINGDOM_SANDBOX")
+        crate::profile::env("SANDBOX")
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase()
@@ -615,7 +615,7 @@ pub async fn begin_plan(
 
     let prompt = prompt.trim().to_string();
     if prompt.is_empty() {
-        return Err(ServerFnError::new("A decree cannot be empty."));
+        return Err(ServerFnError::new("A request cannot be empty."));
     }
     // A pull request is reviewed, never worked on: it opens through
     // `begin_review`, which settles the remit that keeps it read-only. Letting
@@ -635,7 +635,7 @@ pub async fn begin_plan(
     }
 
     let city_id = CityId::new(
-        city.ok_or_else(|| ServerFnError::new("Choose a city before issuing a decree."))?,
+        city.ok_or_else(|| ServerFnError::new("Choose a project before sending a request."))?,
     );
     let mode = workspace.unwrap_or_default();
 
@@ -652,7 +652,7 @@ pub async fn begin_plan(
     let city_root = {
         let kingdom = lock()?;
         let Some(city) = kingdom.city(&city_id) else {
-            return Err(ServerFnError::new("No such city in this kingdom."));
+            return Err(ServerFnError::new("No such project in this factory."));
         };
         std::path::Path::new(&kingdom.root).join(&city.path)
     };
@@ -717,7 +717,7 @@ fn open_plan(
         match (&workspace.branch, workspace.mode.pull_request()) {
             (Some(branch), Some(pr)) => format!(
                 "Checked out pull request #{} at {} in {} on {branch}. This checkout \
-                 cannot push, and nothing the court finds is posted to GitHub.",
+                 cannot push, and nothing the agent finds is posted to GitHub.",
                 pr.number,
                 pr.short_sha(),
                 workspace.path
@@ -726,7 +726,7 @@ fn open_plan(
                 let pr = workspace.mode.fixing().expect("matched above");
                 format!(
                     "Checked out pull request #{} at {} in {} on {branch}, to fix what its \
-                     review found. Finishing this plan pushes the work to `{}` on GitHub.",
+                     review found. Finishing this work order pushes the work to `{}` on GitHub.",
                     pr.number,
                     pr.short_sha(),
                     workspace.path,
@@ -746,8 +746,8 @@ fn open_plan(
         kingdom_core::Isolation::Shared => {}
         kingdom_core::Isolation::Isolated => plan.note(
             NoteKind::Workspace,
-            "On a network of its own: ports it opens belong to this plan alone, \
-             and are forwarded to the host on ports shown in the chamber."
+            "On a network of its own: ports it opens belong to this work order alone, \
+             and are forwarded to the host on ports shown in the log."
                 .to_string(),
         ),
         kingdom_core::Isolation::Sealed => plan.note(
@@ -789,7 +789,7 @@ pub async fn list_pull_requests(
         let kingdom = lock()?;
         let Some(city) = kingdom.city(&city_id) else {
             return Ok(kingdom_core::PullRequestList::Unavailable(
-                "That project is no longer in this kingdom.".to_string(),
+                "That project is no longer in this factory.".to_string(),
             ));
         };
         std::path::Path::new(&kingdom.root).join(&city.path)
@@ -826,7 +826,7 @@ pub async fn begin_review(
     let city_root = {
         let kingdom = lock()?;
         let Some(city) = kingdom.city(&city_id) else {
-            return Err(ServerFnError::new("No such city in this kingdom."));
+            return Err(ServerFnError::new("No such project in this factory."));
         };
         std::path::Path::new(&kingdom.root).join(&city.path)
     };
@@ -925,11 +925,11 @@ pub async fn begin_fix(review: String) -> Result<Plan, ServerFnError> {
         };
         let Some(findings) = reviewing.pr_review.clone() else {
             return Err(ServerFnError::new(
-                "This review has no findings yet. Wait for the court to hand them back.",
+                "This review has no findings yet. Wait for the agent to hand them back.",
             ));
         };
         let Some(city) = kingdom.city(&reviewing.city) else {
-            return Err(ServerFnError::new("That review's city is gone."));
+            return Err(ServerFnError::new("That review's project is gone."));
         };
         (
             // The whole plan, because its conversation is what the fix
@@ -1059,7 +1059,7 @@ pub async fn post_review_comments(
             ));
         }
         let Some(city) = kingdom.city(&reviewing.city) else {
-            return Err(ServerFnError::new("That review's city is gone."));
+            return Err(ServerFnError::new("That review's project is gone."));
         };
         (
             std::path::Path::new(&kingdom.root).join(&city.path),
@@ -1125,148 +1125,6 @@ pub async fn list_branches(city: String) -> Result<Vec<String>, ServerFnError> {
     Ok(crate::worktree::branches(&root).await)
 }
 
-/// One directory of a plan's workspace, listed on demand for the files rail.
-///
-/// `path` is relative to the workspace root; empty lists the root itself.
-/// Returns directories first, then files, each case-insensitively by name -- the
-/// order a person expects to read a tree in, which the map's own tree
-/// deliberately does not use (it sorts by size, because a skyline is drawn
-/// largest-first).
-///
-/// # Why the plan's workspace and not the city's checkout
-///
-/// This panel lives inside a plan's chamber, and an isolated plan works in a
-/// **worktree**. Keyed on the city, the rail listed one copy of the project
-/// while the court edited another -- tolerable while the tree was read-only
-/// decoration, and not tolerable now that the King can write "line 34 is wrong"
-/// against it. Line 34 of the city's checkout and line 34 of the plan's
-/// worktree are different lines, so the model would be sent an objection about
-/// code it cannot see. That is the same class of silent wrongness the merge-base
-/// decision in [`crate::review`] exists to prevent, and it is answered the same
-/// way: read the workspace the work is actually happening in.
-///
-/// The workspace goes through [`grounded`] first, because the *placeholder*
-/// plans a kingdom opens with carry a path relative to the kingdom root.
-///
-/// # Why this exists rather than reading [`kingdom_core::City::structure`]
-///
-/// The city already carries a [`kingdom_core::Folder`] tree, and reusing it
-/// would cost nothing -- but it is the *map's* tree. [`crate::scan`] keeps only
-/// the largest `FILES_PER_DISTRICT` files per folder, sorted by byte size, to a
-/// bounded depth, and drops empty folders. That is right for a skyline, where
-/// the remainder is still weighed in `extra_files`, and wrong for a panel whose
-/// whole promise is "these are the files": a tree silently missing `main.rs`
-/// because it is small is worse than no tree. Listing one directory at a time
-/// also means nothing walks a monorepo until the King opens the folder.
-///
-/// # The boundary
-///
-/// This is the second place in Kingdom where an outsider names a path and the
-/// server opens it, so it is held to the same rule as the first: the path is
-/// resolved through a [`crate::tools::Sandbox`] rooted at the workspace, exactly
-/// as [`crate::artifact`] does, so `a/../../etc` is refused lexically before the
-/// filesystem sees it. It lists **names only** and reads no file contents; what
-/// reads one is [`plan_source`], which has its own guards.
-#[server(ListDirectory, "/api")]
-pub async fn list_directory(
-    plan: String,
-    path: String,
-) -> Result<Vec<kingdom_core::DirEntry>, ServerFnError> {
-    let plan_id = PlanId::new(plan);
-    let root = {
-        let kingdom = lock()?;
-        let Some(plan) = kingdom.plan(&plan_id) else {
-            // A plan Kingdom does not know has no directory to read. An empty
-            // listing rather than an error: the rail asks about whatever
-            // chamber is open, and a plan that has gone from the records while
-            // a tab sat on it is ordinary.
-            return Ok(Vec::new());
-        };
-        std::path::PathBuf::from(grounded(&kingdom.root, &plan.workspace).path)
-    };
-
-    read_directory(&root, &path).map_err(ServerFnError::new)
-}
-
-/// Everything [`list_directory`] decides once the workspace root is known.
-///
-/// Split out so the boundary and the ordering can be tested against a real
-/// directory without a kingdom in global state -- the same split, for the same
-/// reason, as `artifact::from_workspace`.
-#[cfg(feature = "ssr")]
-fn read_directory(
-    workspace_root: &std::path::Path,
-    path: &str,
-) -> Result<Vec<kingdom_core::DirEntry>, String> {
-    use kingdom_core::{DirEntry, Language, Workspace};
-
-    let shop = crate::tools::Sandbox::new(Workspace::in_place(workspace_root.to_string_lossy()));
-    let dir = shop
-        .resolve(path)
-        .map_err(|_| format!("{path} is outside this plan's workspace."))?;
-
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        // A folder that cannot be read is an empty one as far as the rail is
-        // concerned: a permission-denied subdirectory should not fail the whole
-        // listing the King asked for.
-        return Ok(Vec::new());
-    };
-
-    let mut listed = Vec::new();
-
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-
-        // `file_type` avoids the second stat `is_dir()` would cost. An entry
-        // whose type cannot be read is skipped rather than guessed at.
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        let is_dir = file_type.is_dir();
-
-        if !is_dir && !file_type.is_file() {
-            continue;
-        }
-
-        // Build detritus only. Dotfiles are otherwise *shown*: `scan.rs` hides
-        // them because a skyline of `.venv` is noise, but a source tree that
-        // hides `.github` and `.gitignore` is not the repository the King is
-        // looking at.
-        if is_dir && crate::scan::SKIP_DIRS.contains(&name.as_str()) {
-            continue;
-        }
-
-        let child = if path.is_empty() {
-            name.clone()
-        } else {
-            format!("{}/{}", path.trim_end_matches('/'), name)
-        };
-
-        listed.push(DirEntry {
-            language: if is_dir {
-                Language::Other
-            } else {
-                Language::from_path(&child)
-            },
-            name,
-            path: child,
-            is_dir,
-        });
-    }
-
-    // Directories first, then by name ignoring case. `read_dir` yields in
-    // whatever order the filesystem holds, which differs between machines, so
-    // sorting here is what makes the rail the same tree everywhere.
-    listed.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-
-    Ok(listed)
-}
-
 /// What one plan has changed against its city's default branch.
 ///
 /// Keyed on the **plan** rather than the city, because the comparison is of the
@@ -1285,7 +1143,9 @@ pub async fn plan_changes(plan: String) -> Result<kingdom_core::ChangeSummary, S
     let workspace = {
         let kingdom = lock()?;
         let Some(plan) = kingdom.plan(&plan_id) else {
-            return Err(ServerFnError::new("That plan is no longer in the records."));
+            return Err(ServerFnError::new(
+                "That work order is no longer in the records.",
+            ));
         };
         grounded(&kingdom.root, &plan.workspace)
     };
@@ -1293,307 +1153,13 @@ pub async fn plan_changes(plan: String) -> Result<kingdom_core::ChangeSummary, S
     Ok(crate::review::changes(&workspace).await)
 }
 
-/// What **every live agent in the kingdom** has changed, as one answer.
-///
-/// The plural of [`plan_changes`], and it exists because the map's question
-/// changed twice. "What did my agent do?" is answered by one plan's summary;
-/// "who is touching this file?" cannot be, however many times it is asked. And
-/// "what is every agent doing right now?" -- the first of the three questions in
-/// `AGENTS.md` -- cannot be answered by *one city's* agents either, which is
-/// what this used to take.
-///
-/// # Why it is no longer given a city
-///
-/// It was, and a city nobody had selected therefore drew nothing: the browser
-/// blanked the works whenever the selection was empty, so the map answered
-/// "what is every agent doing" with a picture of at most one project. The
-/// selection is a statement about *where the King is looking*, and what his
-/// agents are doing is true whether he is looking or not.
-///
-/// # Which plans
-///
-/// Live, non-subagent plans, anywhere in the kingdom. The subagent exclusion is
-/// [`Kingdom::plans_in`]'s and is kept for its reason: a subagent works inside
-/// the worktree of the plan that sent it, so counting it would draw one piece of
-/// work several times over. Settled plans are excluded because their worktrees
-/// are gone -- there is nothing on disk to diff.
-///
-/// # Why the reads are concurrent
-///
-/// Each summary is a few `git` invocations against a different worktree, and
-/// they share nothing. Run in sequence, a kingdom with six agents would cost six
-/// times one plan's latency on every refetch; spawned together, it costs the
-/// slowest one. That bargain is what makes the wider question affordable at all.
-/// The kingdom lock is released before any of them start, which matters more
-/// than the concurrency: `review::changes` shells out, and holding the mutex
-/// across that would park every other request behind the slowest git in the
-/// kingdom.
-///
-/// # Why one bad plan does not fail the request
-///
-/// [`crate::review::changes`] never errors for an ordinary absence -- a
-/// disposed worktree, a project without git -- it answers with an empty summary
-/// carrying a note. A plan whose read panics its task is dropped from the
-/// answer rather than blanking the map for every other agent, which is the same
-/// judgement `plan_changes` makes when it refuses to blank a list the King is
-/// reading.
-///
-/// Sorted by plan id, and that is load-bearing rather than tidiness:
-/// `kingdom_core::palette::assign_banners` resolves a colour collision by
-/// position, so an unstable order here would let two agents swap colours
-/// between refetches. It matters more now than it did: the banners are assigned
-/// across the whole kingdom, so the set being ordered is every live plan rather
-/// than one city's.
-#[server(KingdomChanges, "/api")]
-pub async fn kingdom_changes() -> Result<Vec<kingdom_core::PlanChanges>, ServerFnError> {
-    // The lock is taken only to decide *what* to read, never across the reads
-    // themselves.
-    let workspaces: Vec<(
-        kingdom_core::PlanId,
-        kingdom_core::CityId,
-        kingdom_core::Workspace,
-    )> = {
-        let kingdom = lock()?;
-        let root = &kingdom.root;
-        let mut found: Vec<_> = kingdom
-            .plans
-            .iter()
-            .filter(|plan| plan.is_live() && !plan.is_subagent())
-            .map(|plan| {
-                (
-                    plan.id.clone(),
-                    plan.city.clone(),
-                    grounded(root, &plan.workspace),
-                )
-            })
-            .collect();
-        found.sort_by(|a, b| a.0.cmp(&b.0));
-        found
-    };
-
-    let reads: Vec<_> = workspaces
-        .into_iter()
-        .map(|(plan, city, workspace)| {
-            tokio::spawn(async move {
-                kingdom_core::PlanChanges {
-                    plan,
-                    city,
-                    changes: crate::review::changes(&workspace).await,
-                }
-            })
-        })
-        .collect();
-
-    let mut answered = Vec::with_capacity(reads.len());
-    for read in reads {
-        // A task that failed is dropped rather than failing the whole answer:
-        // one unreadable worktree must not blank the map for every other agent.
-        if let Ok(one) = read.await {
-            answered.push(one);
-        }
-    }
-
-    Ok(answered)
-}
-
-/// One live agent, as the network feed collects it under the kingdom lock.
-///
-/// A named type because the tuple it replaces was complex enough for clippy to
-/// object, and because naming it is what makes the collecting pass in
-/// [`kingdom_network`] readable: it is deliberately *everything from the
-/// kingdom* that the readers outside the lock will need.
-#[cfg(feature = "ssr")]
-type LiveAgent = (
-    kingdom_core::PlanId,
-    // The plan's title: the map paints it on a plaque over the agent's marker,
-    // and it is read here because only the kingdom knows it.
-    String,
-    kingdom_core::CityId,
-    kingdom_core::Isolation,
-);
-
-/// A city with live agents in it, and where its project sits on disk.
-#[cfg(feature = "ssr")]
-type CityRoot = (kingdom_core::CityId, std::path::PathBuf);
-
-/// What every agent in the kingdom is plugged into, and what its cities share.
-///
-/// The sibling of [`kingdom_changes`], and the map draws its wells, its host
-/// ring and its agent markers from this. Where that one answers *what is each
-/// agent changing*, this answers *what is each agent connected to* -- the
-/// second of the three questions in `AGENTS.md`.
-///
-/// # The lock discipline, which is the whole of the danger here
-///
-/// The kingdom's mutex is a plain [`std::sync::Mutex`] and is **not**
-/// reentrant. Everything below reads runtime state that lives *outside* the
-/// kingdom -- `services::` for the wells, `netns::` for the forwards -- and the
-/// mapping from a plan to its city root lives *inside* it. So the guard is
-/// taken **once**, everything that needs it is collected in one pass, and it is
-/// dropped before a single service or namespace is asked anything.
-///
-/// That is not a preference. `api::update` publishes with the guard in hand,
-/// and a lookup from inside that path once deadlocked the whole server --
-/// holding the lock, so every later request hung behind it. `city_root_in`
-/// exists precisely so a caller that already holds the kingdom can resolve a
-/// city without asking for it again, and this uses it for that reason.
-///
-/// # Why a city with nothing standing is left out
-///
-/// Because that is nearly every project. A well is a container a *declared*
-/// service is running in, so a city with no `.kingdom/services.toml` has none
-/// and is simply absent -- the same judgement `Kingdom::activity` makes about a
-/// town with nothing running, and for the same reason: the common answer on a
-/// real dev folder is an empty list.
-#[server(KingdomNetworkFeed, "/api")]
-pub async fn kingdom_network() -> Result<kingdom_core::KingdomNetwork, ServerFnError> {
-    // One pass, one guard. Everything the readers below need is taken here and
-    // the lock is dropped at the end of the block -- see the note above on why
-    // that boundary is load-bearing rather than tidy.
-    let (agents, city_roots): (Vec<LiveAgent>, Vec<CityRoot>) = {
-        let kingdom = lock()?;
-
-        // Subagents are excluded to agree with `kingdom_changes` and with
-        // `Kingdom::plans_in`: a subagent works in its parent's worktree and on
-        // its parent's network, so a marker of its own would draw one agent
-        // twice.
-        let mut agents: Vec<_> = kingdom
-            .plans
-            .iter()
-            .filter(|plan| plan.is_live() && !plan.is_subagent())
-            .map(|plan| {
-                (
-                    plan.id.clone(),
-                    plan.title.clone(),
-                    plan.city.clone(),
-                    plan.isolation,
-                )
-            })
-            .collect();
-        // Sorted for `assign_banners`, which resolves a colour collision by
-        // position: an unstable order would swap two agents' colours between
-        // refetches. The same reason `kingdom_changes` sorts.
-        agents.sort_by(|a, b| a.0.cmp(&b.0));
-
-        // Every city that has at least one live agent in it. Keyed by city so a
-        // project with five plans is resolved once rather than five times, and
-        // resolved through `city_root_in` because the guard is already held.
-        let mut roots: Vec<CityRoot> = Vec::new();
-        for (plan, _, city, _) in &agents {
-            if roots.iter().any(|(known, _)| known == city) {
-                continue;
-            }
-            if let Some(root) = city_root_in(&kingdom, plan) {
-                roots.push((city.clone(), root));
-            }
-        }
-        (agents, roots)
-    };
-
-    // From here on nothing touches the kingdom.
-    let wells: Vec<kingdom_core::CityWells> = city_roots
-        .iter()
-        .filter_map(|(city, root)| {
-            let standing: Vec<kingdom_core::SharedService> = crate::services::running_in(root)
-                .into_iter()
-                // City scope only. `running_in` also answers with the King's
-                // own wells, because a plan working here can reach those too --
-                // but a `CityWells` puts a wellhead on a *town's square*, and a
-                // host well belongs to no town. Passed through, one Redis would
-                // be drawn once in every city with an agent in it: the same
-                // container claimed by three projects that do not own it.
-                //
-                // So the map does not show host wells yet. Its rim already
-                // draws the King's machine as a ring, which is where one
-                // belongs; putting it there is its own piece of work rather
-                // than something to approximate here.
-                .filter(|service| service.scope == kingdom_core::ServiceScope::City)
-                .map(|service| kingdom_core::SharedService {
-                    address: service.address(),
-                    // By the service's own registry key rather than by city
-                    // root. Identical for a city well, and the form that stays
-                    // correct if a host well is ever drawn here.
-                    users: crate::services::users_of_key(&service.key, &service.name),
-                    manifest_path: crate::services::Scope::City(root.clone())
-                        .manifest_path()
-                        .to_string_lossy()
-                        .to_string(),
-                    scope: service.scope,
-                    name: service.name,
-                    what: service.what,
-                })
-                .collect();
-            // Absent rather than empty: see the doc above.
-            (!standing.is_empty()).then(|| kingdom_core::CityWells {
-                city: city.clone(),
-                wells: standing,
-            })
-        })
-        .collect();
-
-    let agents = agents
-        .into_iter()
-        .map(|(plan, title, city, network)| {
-            // Only an isolated plan has forwards, and asking about a plan that
-            // has none is answered with an empty list anyway -- the guard is
-            // here to say so rather than to avoid a fault.
-            let ports = if network.is_isolated() {
-                crate::namespaces::net::forwards_of(&plan)
-                    .into_iter()
-                    .map(|(guest, host)| kingdom_core::PortForward { guest, host })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-
-            // Which of its city's wells this plan is actually registered as
-            // drawing from -- not merely which its city has. See
-            // `AgentNetwork::drawing_from`.
-            //
-            // Filtered to city scope to match `wells` above: these names are
-            // looked up against the wellheads drawn on that town's square, and
-            // a channel to a well the map does not draw would join an agent to
-            // nothing.
-            let drawing_from = city_roots
-                .iter()
-                .find(|(known, _)| known == &city)
-                .map(|(_, root)| {
-                    crate::services::running_in(root)
-                        .into_iter()
-                        .filter(|service| service.scope == kingdom_core::ServiceScope::City)
-                        // By the service's own key: a well is filed under the
-                        // scope that declared it, and asking by city root would
-                        // answer "nobody" for anything that is not a city's.
-                        .filter(|service| {
-                            crate::services::draws_from(&service.key, &service.name, &plan)
-                        })
-                        .map(|service| service.name)
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            kingdom_core::AgentNetwork {
-                plan,
-                title,
-                city,
-                network,
-                ports,
-                drawing_from,
-            }
-        })
-        .collect();
-
-    Ok(kingdom_core::KingdomNetwork { wells, agents })
-}
-
 /// One changed file, as a side-by-side diff against the same base.
 ///
 /// # The boundary
 ///
-/// This is the third place in Kingdom where an outsider names a path and the
-/// server opens it, and it is held to the rule the first two set: the path is
-/// resolved through a [`crate::tools::Sandbox`] rooted at the plan's workspace
-/// -- exactly as [`list_directory`] and [`crate::artifact`] do -- so
+/// This is a place where an outsider names a path and the server opens it, so
+/// the path is resolved through a [`crate::tools::Sandbox`] rooted at the
+/// plan's workspace -- exactly as [`crate::artifact`] does -- so
 /// `a/../../etc/passwd` is refused lexically, before git or the filesystem sees
 /// it. What goes on to git is the *workspace-relative* form the sandbox agreed
 /// to, never the string as it arrived.
@@ -1606,7 +1172,9 @@ pub async fn plan_diff(
     let workspace = {
         let kingdom = lock()?;
         let Some(plan) = kingdom.plan(&plan_id) else {
-            return Err(ServerFnError::new("That plan is no longer in the records."));
+            return Err(ServerFnError::new(
+                "That work order is no longer in the records.",
+            ));
         };
         grounded(&kingdom.root, &plan.workspace)
     };
@@ -1652,7 +1220,9 @@ pub async fn plan_diff_context(
     let workspace = {
         let kingdom = lock()?;
         let Some(plan) = kingdom.plan(&plan_id) else {
-            return Err(ServerFnError::new("That plan is no longer in the records."));
+            return Err(ServerFnError::new(
+                "That work order is no longer in the records.",
+            ));
         };
         grounded(&kingdom.root, &plan.workspace)
     };
@@ -1668,191 +1238,6 @@ pub async fn plan_diff_context(
     crate::review::context(&workspace, &inside, gap)
         .await
         .map_err(ServerFnError::new)
-}
-
-/// One file of a plan's workspace, as it stands, for the King to read and write
-/// against.
-///
-/// The sibling of [`plan_diff`] and the answer to a different question: that one
-/// shows what *changed*, and this shows what *is*. Most files in a project have
-/// no diff at all, and the files tree offers all of them.
-///
-/// # The boundary
-///
-/// The fourth place in Kingdom where an outsider names a path and the server
-/// opens it, held to the same rule as the other three: resolved through
-/// [`within_workspace`], so `a/../../etc/passwd` is refused lexically before the
-/// filesystem sees it, and what reaches [`crate::review::source`] is the
-/// workspace-relative form the sandbox agreed to rather than the string as it
-/// arrived.
-///
-/// Unlike [`crate::artifact`] it does **not** narrow by media type, and the
-/// difference is deliberate: this is a source view for the King's own eyes, and
-/// a project's files are exactly what it is for. What keeps it from being a
-/// general file server is the sandbox and the size and binary guards in
-/// `review::source`, not a list of extensions.
-#[server(PlanSource, "/api")]
-pub async fn plan_source(
-    plan: String,
-    path: String,
-) -> Result<kingdom_core::SourceText, ServerFnError> {
-    let plan_id = PlanId::new(plan);
-    let workspace = {
-        let kingdom = lock()?;
-        let Some(plan) = kingdom.plan(&plan_id) else {
-            return Err(ServerFnError::new("That plan is no longer in the records."));
-        };
-        grounded(&kingdom.root, &plan.workspace)
-    };
-
-    let inside = within_workspace(&workspace, &path).map_err(ServerFnError::new)?;
-
-    Ok(crate::review::source(&workspace, &inside).await)
-}
-
-// -- The King's own edits -----------------------------------------------------
-//
-// Three functions rather than one, because reading, writing and deleting fail
-// differently and a caller that cannot tell them apart cannot report them. The
-// reasoning for all three -- why the text is fetched whole rather than rebuilt
-// from the rendered lines, and what the stamp is defending against -- is in
-// [`crate::edit`], which is where it stays true if these move.
-
-/// One file of a plan's workspace, whole and byte-exact, for the King to edit.
-///
-/// The sibling of [`plan_source`], and deliberately not the same call: that one
-/// answers "what does this file look like?" with numbered, truncatable lines,
-/// and this answers "what is in this file?" with the bytes. Saving a buffer
-/// rebuilt from the first would rewrite every CRLF file as LF -- see
-/// [`kingdom_core::FileText`].
-///
-/// Held to the same wall as its four siblings: the path goes through
-/// [`within_workspace`] before anything opens it.
-#[server(PlanFileText, "/api")]
-pub async fn plan_file_text(
-    plan: String,
-    path: String,
-) -> Result<kingdom_core::FileText, ServerFnError> {
-    let plan_id = PlanId::new(plan);
-    let workspace = {
-        let kingdom = lock()?;
-        let Some(plan) = kingdom.plan(&plan_id) else {
-            return Err(ServerFnError::new("That plan is no longer in the records."));
-        };
-        grounded(&kingdom.root, &plan.workspace)
-    };
-
-    let inside = within_workspace(&workspace, &path).map_err(ServerFnError::new)?;
-
-    Ok(crate::edit::text(&workspace, &inside).await)
-}
-
-/// The King saves an edit of his own.
-///
-/// # Why this does not consult [`kingdom_core::Permissions`]
-///
-/// Permissions bound what the **court** may do -- `Propose` withholds an
-/// unrestricted `patch` precisely so a model cannot change the project before
-/// its plan is accepted. None of that is about the King, who owns the workspace
-/// and may edit a file in it whenever he likes. Gating this on the plan's
-/// permissions would mean the man reviewing a proposal cannot fix the typo he
-/// just found in it.
-///
-/// What it *does* refuse is a **settled** plan, exactly as [`annotate_file`]
-/// does and for its reason: the worktree has been disposed of, so there is no
-/// file there to write.
-///
-/// A successful save appends a [`kingdom_core::NoteKind::Workspace`] note. Two
-/// things follow from that, both wanted: the King can see in the transcript that
-/// he edited a file himself, in order among the court's deeds, and the note
-/// lengthens the transcript -- which is the change signal the review drawer and
-/// the source panel already refetch on, so his own edit refreshes the drawer's
-/// counts by the same route the court's edits do.
-///
-/// The **model** is not told. Notes are excluded from `Plan::turns` by design,
-/// and the court finds out the honest way: `tools/patch.rs` reads a file fresh
-/// on every call and refuses an anchor that is no longer there, which is a
-/// louder signal than a sentence it might have skimmed.
-#[server(PlanWriteFile, "/api")]
-pub async fn plan_write_file(
-    plan: String,
-    path: String,
-    content: String,
-    stamp: kingdom_core::FileStamp,
-) -> Result<kingdom_core::FileText, ServerFnError> {
-    let plan_id = PlanId::new(plan);
-    let workspace = writable_workspace(&plan_id)?;
-    let inside = within_workspace(&workspace, &path).map_err(ServerFnError::new)?;
-
-    let written = crate::edit::write(&workspace, &inside, &content, stamp)
-        .await
-        .map_err(ServerFnError::new)?;
-
-    // After the write, not before: a note saying a file was saved must not
-    // stand in front of a save that failed.
-    let mut kingdom = lock()?;
-    update(&mut kingdom, &plan_id, |p| {
-        p.note(
-            kingdom_core::NoteKind::Workspace,
-            format!("You edited {inside} yourself."),
-        );
-    });
-
-    Ok(written)
-}
-
-/// The King deletes a file himself.
-///
-/// The sibling of [`plan_write_file`] in every respect -- the same settled-plan
-/// guard, the same stamp, the same note -- and it is separate because it fails
-/// differently and because the panel does a different thing afterwards: there is
-/// no file left to show, so it closes.
-#[server(PlanDeleteFile, "/api")]
-pub async fn plan_delete_file(
-    plan: String,
-    path: String,
-    stamp: kingdom_core::FileStamp,
-) -> Result<Plan, ServerFnError> {
-    let plan_id = PlanId::new(plan);
-    let workspace = writable_workspace(&plan_id)?;
-    let inside = within_workspace(&workspace, &path).map_err(ServerFnError::new)?;
-
-    crate::edit::remove(&workspace, &inside, stamp)
-        .await
-        .map_err(ServerFnError::new)?;
-
-    let mut kingdom = lock()?;
-    update(&mut kingdom, &plan_id, |p| {
-        p.note(
-            kingdom_core::NoteKind::Workspace,
-            format!("You deleted {inside} yourself."),
-        );
-    })
-    .ok_or_else(|| ServerFnError::new("That plan is no longer in the records."))
-}
-
-/// The workspace of a plan the King may still change files in.
-///
-/// Shared by the write and the delete so the refusal is worded once. A settled
-/// plan's worktree has been removed from disk, so the honest answer is not "that
-/// failed" but "there is nothing there any more" -- the same distinction
-/// [`send_file_notes`] draws.
-#[cfg(feature = "ssr")]
-fn writable_workspace(plan_id: &PlanId) -> Result<kingdom_core::Workspace, ServerFnError> {
-    let kingdom = lock()?;
-    let Some(plan) = kingdom.plan(plan_id) else {
-        return Err(ServerFnError::new("That plan is no longer in the records."));
-    };
-
-    if plan.status.is_settled() {
-        return Err(ServerFnError::new(format!(
-            "That plan is {} and its workspace has been cleared, so there is no \
-             longer a file here to change.",
-            plan.status.label().to_lowercase()
-        )));
-    }
-
-    Ok(grounded(&kingdom.root, &plan.workspace))
 }
 
 /// Puts a workspace on the actual disk, when its path does not already say
@@ -1886,8 +1271,8 @@ fn grounded(root: &str, workspace: &kingdom_core::Workspace) -> kingdom_core::Wo
 /// refuses it.
 ///
 /// Split out from [`plan_diff`] so the refusal can be tested without a kingdom
-/// in global state -- the same split, for the same reason, as [`read_directory`]
-/// and `artifact::from_workspace`.
+/// in global state -- the same split, for the same reason, as
+/// `artifact::from_workspace`.
 #[cfg(feature = "ssr")]
 fn within_workspace(
     workspace: &kingdom_core::Workspace,
@@ -1896,11 +1281,11 @@ fn within_workspace(
     let shop = crate::tools::Sandbox::new(workspace.clone());
     let resolved = shop
         .resolve(requested)
-        .map_err(|_| format!("{requested} is outside this plan's workspace."))?;
+        .map_err(|_| format!("{requested} is outside this work order's workspace."))?;
 
     shop.relative(&resolved)
         .filter(|inside| !inside.is_empty())
-        .ok_or_else(|| format!("{requested} is outside this plan's workspace."))
+        .ok_or_else(|| format!("{requested} is outside this work order's workspace."))
 }
 
 /// Reads a review's pull request again -- its comments, its threads and its
@@ -1941,7 +1326,7 @@ pub async fn refresh_discussion(plan: String) -> Result<(Plan, bool), ServerFnEr
             ));
         }
         let Some(city) = kingdom.city(&p.city) else {
-            return Err(ServerFnError::new("That review's city is gone."));
+            return Err(ServerFnError::new("That review's project is gone."));
         };
         (
             std::path::Path::new(&kingdom.root).join(&city.path),
@@ -2032,7 +1417,7 @@ pub async fn refresh_discussion(plan: String) -> Result<(Plan, bool), ServerFnEr
 pub async fn say(plan: String, prompt: String) -> Result<Plan, ServerFnError> {
     let prompt = prompt.trim().to_string();
     if prompt.is_empty() {
-        return Err(ServerFnError::new("A decree cannot be empty."));
+        return Err(ServerFnError::new("A request cannot be empty."));
     }
 
     let plan_id = PlanId::new(plan);
@@ -2044,8 +1429,8 @@ pub async fn say(plan: String, prompt: String) -> Result<Plan, ServerFnError> {
     if let Some(existing) = kingdom.plan(&plan_id) {
         if existing.status.is_settled() {
             return Err(ServerFnError::new(format!(
-                "That plan is {} and its workspace has been cleared. \
-                 Start a new decree to carry the work on.",
+                "That work order is {} and its workspace has been cleared. \
+                 Start a new work order to carry the work on.",
                 existing.status.label().to_lowercase()
             )));
         }
@@ -2058,8 +1443,8 @@ pub async fn say(plan: String, prompt: String) -> Result<Plan, ServerFnError> {
         // changed underneath it.
         if existing.is_subagent() {
             return Err(ServerFnError::new(
-                "This is an errand the court sent, not a plan you decreed. \
-                 Say what you want in the plan that sent it.",
+                "This is a sub-task the agent started, not a work order you opened. \
+                 Say what you want in the work order that started it.",
             ));
         }
     }
@@ -2079,7 +1464,7 @@ pub async fn say(plan: String, prompt: String) -> Result<Plan, ServerFnError> {
         receive(p, prompt, running);
     })
     .map(|p| to_browser_in(&kingdom, p))
-    .ok_or_else(|| ServerFnError::new("That plan is no longer in the records."))
+    .ok_or_else(|| ServerFnError::new("That work order is no longer in the records."))
 }
 
 /// Puts the user's words either in the queue or straight into the log.
@@ -2143,11 +1528,11 @@ pub async fn unqueue(plan: String, queued_id: String) -> Result<Plan, ServerFnEr
     let updated = update(&mut kingdom, &plan_id, |p| {
         withdrawn = p.unqueue(&queued_id);
     })
-    .ok_or_else(|| ServerFnError::new("That plan is no longer in the records."))?;
+    .ok_or_else(|| ServerFnError::new("That work order is no longer in the records."))?;
 
     if !withdrawn {
         return Err(ServerFnError::new(
-            "The court has already heard that. It is in the chamber's log now.",
+            "The agent has already read that. It is in the log now.",
         ));
     }
 
@@ -2219,7 +1604,7 @@ pub async fn stop_plan(plan: String) -> Result<Plan, ServerFnError> {
         // the plan as it stands keeps this caller honest about what it knows.
         return snapshot(&plan_id)
             .map(to_browser)
-            .ok_or_else(|| ServerFnError::new("That plan is no longer in the records."));
+            .ok_or_else(|| ServerFnError::new("That work order is no longer in the records."));
     }
 
     let mut kingdom = lock()?;
@@ -2234,13 +1619,13 @@ pub async fn stop_plan(plan: String) -> Result<Plan, ServerFnError> {
         p.status = PlanStatus::AwaitingReview;
         p.note(
             NoteKind::Stopped,
-            "This plan was marked as working, but no turn was running -- most \
-             likely the server stopped while it was mid-decree. It has been \
-             set right. Say something to send the court round again.",
+            "This work order was marked as working, but no turn was running -- most \
+             likely the server stopped while it was mid-request. It has been \
+             set right. Say something to send the agent round again.",
         );
     })
     .map(|p| to_browser_in(&kingdom, p))
-    .ok_or_else(|| ServerFnError::new("That plan is no longer in the records."))
+    .ok_or_else(|| ServerFnError::new("That work order is no longer in the records."))
 }
 
 /// Draws up the plan: marks it busy, then takes turns with the model until it
@@ -2262,7 +1647,9 @@ pub async fn draft_plan(plan: String) -> Result<Plan, ServerFnError> {
         let mut kingdom = lock()?;
 
         let Some(existing) = kingdom.plan(&plan_id).cloned() else {
-            return Err(ServerFnError::new("That plan is no longer in the records."));
+            return Err(ServerFnError::new(
+                "That work order is no longer in the records.",
+            ));
         };
 
         // A plan already busy means a turn is in flight: the conversation view
@@ -2290,7 +1677,7 @@ pub async fn draft_plan(plan: String) -> Result<Plan, ServerFnError> {
         }
 
         let Some(city) = kingdom.city(&existing.city).cloned() else {
-            return Err(ServerFnError::new("That plan's city is gone."));
+            return Err(ServerFnError::new("That work order's project is gone."));
         };
         // Briefed on the workspace it actually holds, not the project it was cut
         // from: an isolated plan naming files in somebody else's checkout would
@@ -2364,7 +1751,7 @@ pub async fn draft_plan(plan: String) -> Result<Plan, ServerFnError> {
         .plan(&plan_id)
         .cloned()
         .map(|p| to_browser_in(&kingdom, p))
-        .ok_or_else(|| ServerFnError::new("That plan is no longer in the records."))
+        .ok_or_else(|| ServerFnError::new("That work order is no longer in the records."))
 }
 
 /// Clears the busy mark a panicked turn left behind and says so on the plan.
@@ -2377,7 +1764,7 @@ fn repair_after_panic(plan_id: &PlanId) {
         p.summary = "The turn stopped unexpectedly.".to_string();
         p.note(
             NoteKind::Failed,
-            "This plan's turn stopped unexpectedly. Anything it had already done is \
+            "This work order's turn stopped unexpectedly. Anything it had already done is \
              still in its workspace. Say something to set it going again.",
         );
     });
@@ -2413,7 +1800,7 @@ pub async fn answer_question(
 
     snapshot(&plan_id)
         .map(to_browser)
-        .ok_or_else(|| ServerFnError::new("That plan is no longer in the records."))
+        .ok_or_else(|| ServerFnError::new("That work order is no longer in the records."))
 }
 
 /// The King accepts the standing proposal, and the court gains its hands.
@@ -2439,11 +1826,15 @@ pub async fn approve_plan(plan: String) -> Result<Plan, ServerFnError> {
     // open, revised it in another tab, and came back to press a button that no
     // longer refers to anything.
     match kingdom.plan(&plan_id) {
-        None => return Err(ServerFnError::new("That plan is no longer in the records.")),
+        None => {
+            return Err(ServerFnError::new(
+                "That work order is no longer in the records.",
+            ))
+        }
         Some(existing) if existing.standing_proposal().is_none() => {
             return Err(ServerFnError::new(
-                "There is no plan awaiting your word here. It may have been accepted in \
-                 another tab, or the court may have revised it since.",
+                "There is no plan awaiting your approval here. It may have been accepted in \
+                 another tab, or the agent may have revised it since.",
             ))
         }
         Some(_) => {}
@@ -2481,7 +1872,7 @@ pub async fn approve_plan(plan: String) -> Result<Plan, ServerFnError> {
                 p.note(
                     NoteKind::Workspace,
                     format!(
-                        "Approved. The court may now change the project. \
+                        "Approved. The agent may now change the project. \
                          Filed at {}.",
                         path.display()
                     ),
@@ -2495,7 +1886,7 @@ pub async fn approve_plan(plan: String) -> Result<Plan, ServerFnError> {
             Err(e) => {
                 p.note(
                     NoteKind::Workspace,
-                    "Approved. The court may now change the project.",
+                    "Approved. The agent may now change the project.",
                 );
                 p.note(
                     NoteKind::Failed,
@@ -2515,7 +1906,7 @@ pub async fn approve_plan(plan: String) -> Result<Plan, ServerFnError> {
         p.status = PlanStatus::Drafting;
     })
     .map(|p| to_browser_in(&kingdom, p))
-    .ok_or_else(|| ServerFnError::new("That plan vanished as it was being approved."))
+    .ok_or_else(|| ServerFnError::new("That work order vanished as it was being approved."))
 }
 
 /// The King sets aside a proposal without accepting it.
@@ -2532,7 +1923,7 @@ pub async fn set_aside_plan(plan: String) -> Result<Plan, ServerFnError> {
 
     update(&mut kingdom, &plan_id, |p| p.set_aside_proposal())
         .map(|p| to_browser_in(&kingdom, p))
-        .ok_or_else(|| ServerFnError::new("That plan is no longer in the records."))
+        .ok_or_else(|| ServerFnError::new("That work order is no longer in the records."))
 }
 
 /// The King writes a note against one part of a standing proposal.
@@ -2566,7 +1957,7 @@ pub async fn annotate_proposal(
     let updated = update(&mut kingdom, &plan_id, |p| {
         written = p.annotate(line, quote, note).is_some();
     })
-    .ok_or_else(|| ServerFnError::new("That plan is no longer in the records."))?;
+    .ok_or_else(|| ServerFnError::new("That work order is no longer in the records."))?;
 
     // The ordinary case here is a stale tab: the King left a card open and the
     // court revised it, or he accepted it elsewhere. Reported rather than
@@ -2574,7 +1965,7 @@ pub async fn annotate_proposal(
     // believes he has made.
     if !written {
         return Err(ServerFnError::new(
-            "There is no plan awaiting your word here. The court may have revised it \
+            "There is no plan awaiting your approval here. The agent may have revised it \
              since, or it may have been accepted in another tab.",
         ));
     }
@@ -2603,7 +1994,7 @@ pub async fn delete_entry(plan: String, index: usize) -> Result<Plan, ServerFnEr
     if let Some(existing) = kingdom.plan(&plan_id) {
         if existing.status.is_settled() {
             return Err(ServerFnError::new(format!(
-                "That plan is {} and its record is closed.",
+                "That work order is {} and its record is closed.",
                 existing.status.label().to_lowercase()
             )));
         }
@@ -2613,7 +2004,7 @@ pub async fn delete_entry(plan: String, index: usize) -> Result<Plan, ServerFnEr
     let updated = update(&mut kingdom, &plan_id, |p| {
         outcome = p.delete_entry(index);
     })
-    .ok_or_else(|| ServerFnError::new("That plan is no longer in the records."))?;
+    .ok_or_else(|| ServerFnError::new("That work order is no longer in the records."))?;
 
     outcome.map_err(ServerFnError::new)?;
     Ok(to_browser_in(&kingdom, updated))
@@ -2634,11 +2025,11 @@ pub async fn withdraw_note(plan: String, note_id: String) -> Result<Plan, Server
     let updated = update(&mut kingdom, &plan_id, |p| {
         withdrawn = p.unannotate(&note_id);
     })
-    .ok_or_else(|| ServerFnError::new("That plan is no longer in the records."))?;
+    .ok_or_else(|| ServerFnError::new("That work order is no longer in the records."))?;
 
     if !withdrawn {
         return Err(ServerFnError::new(
-            "That note is no longer in the margin. It may already have gone to the court.",
+            "That note is no longer in the margin. It may already have gone to the agent.",
         ));
     }
 
@@ -2670,7 +2061,11 @@ pub async fn send_notes(plan: String) -> Result<Plan, ServerFnError> {
     // Checked before the drain rather than inside it, so a refusal can say why
     // and the notes are still there to try again with.
     match kingdom.plan(&plan_id) {
-        None => return Err(ServerFnError::new("That plan is no longer in the records.")),
+        None => {
+            return Err(ServerFnError::new(
+                "That work order is no longer in the records.",
+            ))
+        }
         Some(existing) if existing.notes().is_empty() => {
             return Err(ServerFnError::new(
                 "There are no notes to send. Write against a part of the plan first.",
@@ -2691,7 +2086,7 @@ pub async fn send_notes(plan: String) -> Result<Plan, ServerFnError> {
         receive(p, notes_as_decree(&notes), running);
     })
     .map(|p| to_browser_in(&kingdom, p))
-    .ok_or_else(|| ServerFnError::new("That plan vanished as its notes were sent."))
+    .ok_or_else(|| ServerFnError::new("That work order vanished as its notes were sent."))
 }
 
 /// The King's marginal notes as one thing he said.
@@ -2774,7 +2169,7 @@ pub async fn annotate_file(
     let updated = update(&mut kingdom, &plan_id, |p| {
         written = p.annotate_file(path, line, side, quote, note).is_some();
     })
-    .ok_or_else(|| ServerFnError::new("That plan is no longer in the records."))?;
+    .ok_or_else(|| ServerFnError::new("That work order is no longer in the records."))?;
 
     // The only way to fail here is a plan that has been settled since the panel
     // was opened -- its workspace is gone, so the file the note names is gone
@@ -2782,7 +2177,7 @@ pub async fn annotate_file(
     // nothing is one the King believes he has made.
     if !written {
         return Err(ServerFnError::new(
-            "This plan has been closed and its workspace cleared, so there is no \
+            "This work order has been closed and its workspace cleared, so there is no \
              longer a file here to write against.",
         ));
     }
@@ -2805,11 +2200,11 @@ pub async fn withdraw_file_note(plan: String, note_id: String) -> Result<Plan, S
     let updated = update(&mut kingdom, &plan_id, |p| {
         withdrawn = p.unannotate_file(&note_id);
     })
-    .ok_or_else(|| ServerFnError::new("That plan is no longer in the records."))?;
+    .ok_or_else(|| ServerFnError::new("That work order is no longer in the records."))?;
 
     if !withdrawn {
         return Err(ServerFnError::new(
-            "That note is no longer in the review. It may already have gone to the court.",
+            "That note is no longer in the review. It may already have gone to the agent.",
         ));
     }
 
@@ -2840,7 +2235,11 @@ pub async fn send_file_notes(plan: String) -> Result<Plan, ServerFnError> {
     // Checked before the drain rather than inside it, so a refusal can say why
     // and the notes are still there to try again with.
     match kingdom.plan(&plan_id) {
-        None => return Err(ServerFnError::new("That plan is no longer in the records.")),
+        None => {
+            return Err(ServerFnError::new(
+                "That work order is no longer in the records.",
+            ))
+        }
         Some(existing) if existing.review_notes().is_empty() => {
             return Err(ServerFnError::new(
                 "There is nothing to send. Write against a line of a file first.",
@@ -2852,8 +2251,8 @@ pub async fn send_file_notes(plan: String) -> Result<Plan, ServerFnError> {
         // into a refusal.
         Some(existing) if existing.status.is_settled() => {
             return Err(ServerFnError::new(format!(
-                "That plan is {} and its workspace has been cleared, so there is \
-                 nothing left to change. Start a new decree to carry the work on.",
+                "That work order is {} and its workspace has been cleared, so there is \
+                 nothing left to change. Start a new work order to carry the work on.",
                 existing.status.label().to_lowercase()
             )))
         }
@@ -2871,7 +2270,7 @@ pub async fn send_file_notes(plan: String) -> Result<Plan, ServerFnError> {
         let running = crate::turns::is_running(&plan_id);
         receive(p, file_notes_as_decree(&notes), running);
     })
-    .ok_or_else(|| ServerFnError::new("That plan vanished as its review was sent."))
+    .ok_or_else(|| ServerFnError::new("That work order vanished as its review was sent."))
 }
 
 /// The King's line notes as one thing he said.
@@ -2979,14 +2378,16 @@ pub async fn finish_plan(plan: String, how: Disposition) -> Result<Plan, ServerF
     let (workspace, city_root, root, message) = {
         let kingdom = lock()?;
         let Some(existing) = kingdom.plan(&plan_id) else {
-            return Err(ServerFnError::new("That plan is no longer in the records."));
+            return Err(ServerFnError::new(
+                "That work order is no longer in the records.",
+            ));
         };
 
         // A draft in flight is mid-write: merging under it would land half a
         // thought, and removing its worktree would pull the floor out.
         if existing.is_busy() {
             return Err(ServerFnError::new(
-                "This plan is still being drafted. Wait for it to finish.",
+                "This work order's plan is still being drafted. Wait for it to finish.",
             ));
         }
 
@@ -3006,14 +2407,14 @@ pub async fn finish_plan(plan: String, how: Disposition) -> Result<Plan, ServerF
         // the user's actual work, so the guard is here rather than in the UI.
         if existing.is_subagent() {
             return Err(ServerFnError::new(
-                "This is an errand, and it works in the worktree of the plan that \
-                 sent it -- it has nothing of its own to merge or archive. \
-                 Finish the plan that sent it instead.",
+                "This is a sub-task, and it works in the worktree of the work order \
+                 that started it -- it has nothing of its own to merge or archive. \
+                 Finish the work order that started it instead.",
             ));
         }
 
         let Some(city) = kingdom.city(&existing.city) else {
-            return Err(ServerFnError::new("That plan's city is gone."));
+            return Err(ServerFnError::new("That work order's project is gone."));
         };
 
         (
@@ -3134,7 +2535,7 @@ pub async fn finish_plan(plan: String, how: Disposition) -> Result<Plan, ServerF
         // the kind -- see `NoteKind::MergeConflict`.
         Finish::Diverged(why) => p.note(NoteKind::MergeConflict, why),
     })
-    .ok_or_else(|| ServerFnError::new("That plan vanished mid-decree."))?;
+    .ok_or_else(|| ServerFnError::new("That work order vanished mid-request."))?;
 
     // A plan working *in place* has no worktree to tear down, so nothing has
     // removed its draft -- it would be left sitting in the user's own project
@@ -3435,6 +2836,10 @@ pub struct Preferences {
     /// Effort by wire name; `None` is the model's own default.
     pub effort: Option<String>,
     pub isolation: Option<kingdom_core::Isolation>,
+    /// The project filter. `None` is "not said"; an empty string is every
+    /// project.
+    #[serde(default)]
+    pub project: Option<String>,
 }
 
 impl Preferences {
@@ -3503,10 +2908,12 @@ pub async fn plan_briefing(plan: String) -> Result<String, ServerFnError> {
     let kingdom = lock()?;
 
     let Some(plan) = kingdom.plan(&plan_id) else {
-        return Err(ServerFnError::new("That plan is no longer in the records."));
+        return Err(ServerFnError::new(
+            "That work order is no longer in the records.",
+        ));
     };
     let Some(city) = kingdom.city(&plan.city) else {
-        return Err(ServerFnError::new("That plan's city is gone."));
+        return Err(ServerFnError::new("That work order's project is gone."));
     };
 
     // Briefed on the workspace the plan actually holds, exactly as `draft_plan`
@@ -3626,9 +3033,8 @@ pub(crate) mod tests {
     /// own, because it works in its parent's worktree and reaches the well
     /// through the parent's.
     ///
-    /// `Failed` deliberately counts as live, agreeing with `kingdom_network`
-    /// and `kingdom_changes`: it can be retried and its workspace is still
-    /// there.
+    /// `Failed` deliberately counts as live: it can be retried and its
+    /// workspace is still there.
     #[test]
     fn only_live_agents_are_counted_as_drawing_from_a_well() {
         use kingdom_core::{
@@ -3795,21 +3201,15 @@ pub(crate) mod tests {
         );
     }
 
-    /// The review drawer's diff and the source view are the third and fourth
-    /// places an outsider names a path and the server opens it, so both are held
-    /// to the same wall as the first two.
-    ///
-    /// The King's own editing added three more -- `plan_file_text`,
-    /// `plan_write_file` and `plan_delete_file` -- and they raise the stakes:
-    /// the earlier four only *read* a file the King should not see, and these
-    /// would overwrite or delete one. Every one of the seven calls
-    /// `within_workspace` and none has a resolver of its own, which is the
-    /// property this pins.
+    /// The review drawer's diff routes are places an outsider names a path and
+    /// the server opens it, so they are held to the same wall as the artifact
+    /// route. Every one calls `within_workspace` and none has a resolver of its
+    /// own, which is the property this pins.
     ///
     /// The refusal is what matters: a path that walks out of the workspace must
     /// be turned away *before* git or the filesystem is reached, because
-    /// `git show`, `std::fs::read` and `std::fs::remove_file` will each happily
-    /// take a file the King never meant to name. Tested through the predicate
+    /// `git show` and `std::fs::read` will each happily take a file the user
+    /// never meant to name. Tested through the predicate
     /// rather than through the server functions, which need a scanned kingdom
     /// and the process-global lock to reach -- the same split the sandbox test
     /// above uses.
@@ -3856,21 +3256,11 @@ pub(crate) mod tests {
     /// decides it privately. It is a source check rather than a behavioural one
     /// because the failure it guards against is a future route resolving a path
     /// itself -- which no amount of exercising the existing routes would catch.
-    /// The three writing routes are the ones worth being loud about: a read
-    /// outside the workspace exposes a file, and a write outside it destroys
-    /// one.
     #[test]
     fn every_route_that_opens_a_named_file_resolves_it_through_one_predicate() {
         let source = include_str!("api.rs");
 
-        for route in [
-            "pub async fn plan_diff(",
-            "pub async fn plan_diff_context(",
-            "pub async fn plan_source(",
-            "pub async fn plan_file_text(",
-            "pub async fn plan_write_file(",
-            "pub async fn plan_delete_file(",
-        ] {
+        for route in ["pub async fn plan_diff(", "pub async fn plan_diff_context("] {
             let start = source
                 .find(route)
                 .unwrap_or_else(|| panic!("{route} has been renamed; this test must follow it"));
@@ -4069,92 +3459,6 @@ pub(crate) mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// The order the files rail draws, and the two things it hides.
-    ///
-    /// Directories before files and case-insensitive by name is what makes the
-    /// rail readable; it is deliberately *not* the map's order, which is by
-    /// byte size. `read_dir` yields in whatever order the filesystem holds, so
-    /// without the sort here the rail would differ between machines.
-    #[test]
-    fn a_listing_is_ordered_for_reading_and_hides_only_detritus() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::create_dir_all(root.join(".github")).unwrap();
-        std::fs::create_dir_all(root.join("target")).unwrap();
-        std::fs::create_dir_all(root.join("node_modules")).unwrap();
-        // A city's own worktree folder: entire further copies of the project,
-        // which is noise on the map and actively confusing in a rail whose
-        // whole job is showing the King the workspace he is working in.
-        std::fs::create_dir_all(root.join(".kingdom/worktrees")).unwrap();
-        std::fs::write(root.join("Cargo.toml"), "").unwrap();
-        std::fs::write(root.join("README.md"), "").unwrap();
-        std::fs::write(root.join(".gitignore"), "").unwrap();
-
-        let listed = read_directory(root, "").unwrap();
-        let names: Vec<&str> = listed.iter().map(|e| e.name.as_str()).collect();
-
-        assert_eq!(
-            names,
-            vec![".github", "src", ".gitignore", "Cargo.toml", "README.md"],
-            "directories first, then files, each case-insensitively by name"
-        );
-
-        // The whole reason this is not the map's tree: build output is noise in
-        // both, but a dotfile is noise only on a skyline. A source tree that
-        // hides `.github` and `.gitignore` is not the repository the King is
-        // looking at.
-        assert!(
-            !names.contains(&"target")
-                && !names.contains(&"node_modules")
-                && !names.contains(&".kingdom"),
-            "build detritus and Kingdom's own worktrees are hidden: {names:?}"
-        );
-
-        let github = listed.iter().find(|e| e.name == ".github").unwrap();
-        assert!(github.is_dir, "a directory must be marked as one");
-
-        let readme = listed.iter().find(|e| e.name == "README.md").unwrap();
-        assert!(!readme.is_dir);
-        assert_eq!(
-            readme.language,
-            kingdom_core::Language::Docs,
-            "a file carries the same language the map would tint it with"
-        );
-    }
-
-    /// Paths in a listing are relative to the workspace root, so the entry the
-    /// King clicks is the one that can be listed a level down -- or read whole
-    /// by `plan_source` -- without the browser ever knowing an absolute path.
-    #[test]
-    fn a_nested_listing_names_its_entries_from_the_workspace_root() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("src/inner")).unwrap();
-        std::fs::write(dir.path().join("src/main.rs"), "").unwrap();
-
-        let listed = read_directory(dir.path(), "src").unwrap();
-        let paths: Vec<&str> = listed.iter().map(|e| e.path.as_str()).collect();
-
-        assert_eq!(paths, vec!["src/inner", "src/main.rs"]);
-    }
-
-    /// The second place in Kingdom where an outsider names a path and the server
-    /// opens it, so it is pinned here as it is in `artifact.rs`: `..` must be
-    /// refused lexically, not prefix-matched and then handed to the filesystem.
-    #[test]
-    fn a_path_that_leaves_the_workspace_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("src")).unwrap();
-
-        for escape in ["../..", "src/../../etc", "/etc"] {
-            assert!(
-                read_directory(dir.path(), escape).is_err(),
-                "{escape} leaves the workspace and must be refused"
-            );
-        }
     }
 
     /// A kingdom is opened many times; its model is fabricated once.

@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Plant · Factory mock</title>
+<link rel="stylesheet" href="assets/factory.css">
+<script src="assets/data.js"></script>
+<script src="assets/shell.js"></script>
+</head>
+<body>
+<main>
+  <div class="page-head">
+    <div>
+      <h1>Plant & resources</h1>
+      <p>The machines the factory runs on and everything agents share: CPU and memory, sandboxes, ports, Docker services, build caches, browser seats. Anything two units could fight over is <b>leased</b> — so a collision is a queue, not a mystery.</p>
+    </div>
+    <div class="actions"><a class="btn">+ Machine</a><a class="btn">+ Shared service</a></div>
+  </div>
+
+  <div class="grid g2">
+    <div class="card">
+      <div class="row"><h2 style="margin:0">craigwork</h2><span class="pill green">local</span><span class="small faint right">32 cores · 64 GB · Linux</span></div>
+      <div style="margin-top:8px">
+        <div class="meter"><span class="small">CPU</span><div class="bar"><i style="width:72%"></i></div><span class="small">72%</span></div>
+        <div class="meter"><span class="small">Memory</span><div class="bar"><i style="width:58%"></i></div><span class="small">37 / 64 GB</span></div>
+        <div class="meter"><span class="small">Disk (worktrees)</span><div class="bar green"><i style="width:31%"></i></div><span class="small">88 GB</span></div>
+        <div class="meter"><span class="small">Agent slots</span><div class="bar"><i style="width:83%"></i></div><span class="small">10 / 12</span></div>
+      </div>
+      <div class="row wrap" style="margin-top:8px"><span id="slots1" style="display:contents"></span></div>
+    </div>
+    <div class="card">
+      <div class="row"><h2 style="margin:0">devbox-2</h2><span class="pill">remote · ssh</span><span class="small faint right">16 cores · 32 GB · prewarmed images</span></div>
+      <div style="margin-top:8px">
+        <div class="meter"><span class="small">CPU</span><div class="bar green"><i style="width:34%"></i></div><span class="small">34%</span></div>
+        <div class="meter"><span class="small">Memory</span><div class="bar green"><i style="width:22%"></i></div><span class="small">7 / 32 GB</span></div>
+        <div class="meter"><span class="small">Agent slots</span><div class="bar green"><i style="width:50%"></i></div><span class="small">4 / 8</span></div>
+      </div>
+      <div class="row wrap" style="margin-top:8px"><span id="slots2" style="display:contents"></span></div>
+      <div class="tiny faint" style="margin-top:6px">Overflow goes here when craigwork is above 80% CPU. Sealed ("machine of its own") units prefer it.</div>
+    </div>
+  </div>
+
+  <div class="card" id="leases">
+    <div class="row"><h2 style="margin:0">Leases</h2><span class="small faint">who holds what, and who is queued behind whom</span></div>
+    <table class="t" style="margin-top:8px">
+      <tr><th>Resource</th><th>Kind</th><th>Held by</th><th>Since</th><th>Queue</th><th>Policy</th></tr>
+      <tr><td class="mono">tcp:3000 (host)</td><td>port</td><td><span class="slot busy">206</span> next dev</td><td>41m</td><td><span class="slot blocked">211</span> <span style="color:var(--red)">stopped</span></td><td class="small faint">exclusive · prefer own-network</td></tr>
+      <tr><td class="mono">agora-db</td><td>Docker · mongo:7</td><td><span class="slot busy">212</span><span class="slot busy">205</span><span class="slot busy">200</span></td><td>2h</td><td>—</td><td class="small faint">shared · per-unit database name</td></tr>
+      <tr><td class="mono">ledger-pg</td><td>Docker · postgres:17</td><td><span class="slot busy">210</span><span class="slot busy">206</span></td><td>1h 40m</td><td>—</td><td class="small faint">shared · schema per unit</td></tr>
+      <tr><td class="mono">target/ (ledger-api)</td><td>build cache</td><td><span class="slot busy">206</span></td><td>3m</td><td><span class="slot wait">210</span></td><td class="small faint">exclusive writer · readers share sccache</td></tr>
+      <tr><td class="mono">browser seats</td><td>Chromium ×4</td><td><span class="slot busy">204</span><span class="slot busy">200</span><span class="slot busy">216</span></td><td>—</td><td>—</td><td class="small faint">1 per unit · CPU-pinned via taskset</td></tr>
+      <tr><td class="mono">merge queue: ledger-api</td><td>queue</td><td><span class="slot busy">195</span></td><td>4m</td><td><span class="slot wait">196</span></td><td class="small faint">serialised · rebase + CI each</td></tr>
+      <tr><td class="mono">src/settings/** (agora)</td><td>file ownership</td><td><span class="slot busy">205</span></td><td>2h</td><td>—</td><td class="small faint">declared by planner · others re-routed</td></tr>
+    </table>
+  </div>
+
+  <div class="grid g2">
+    <div class="card">
+      <h2>Shared services</h2>
+      <div class="small muted" style="margin-bottom:8px">Started when the first unit needs them, stopped after the last. Declared in <span class="mono">&lt;project&gt;/.factory/services.toml</span> or your own <span class="mono">~/.factory/services.toml</span>.</div>
+      <div class="check"><span class="dot green"></span><b>agora-db</b><span class="mono small faint">mongo:7 · localhost:27017</span><span class="right small">3 units</span></div>
+      <div class="check"><span class="dot green"></span><b>ledger-pg</b><span class="mono small faint">postgres:17 · localhost:5432</span><span class="right small">2 units</span></div>
+      <div class="check"><span class="dot grey"></span><b>calendar-pg</b><span class="mono small faint">postgres:17</span><span class="right small faint">idle</span></div>
+      <div class="check"><span class="dot green"></span><b>stripe-twin</b><span class="mono small faint">digital twin of the Stripe API · :12111</span><span class="right small">1 unit</span></div>
+    </div>
+    <div class="card">
+      <h2>Isolation tiers</h2>
+      <table class="t small">
+        <tr><th>Tier</th><th>What it gets</th><th>Used by</th></tr>
+        <tr><td>This machine</td><td>own worktree; host network</td><td>PR review (read-only)</td></tr>
+        <tr><td>Own network</td><td>+ own loopback, ports can't collide, services relayed in</td><td>Bug fix, Feature, Deps</td></tr>
+        <tr><td>Own machine</td><td>+ own mount namespace; only declared folders let in</td><td>Incident, untrusted input</td></tr>
+      </table>
+    </div>
+  </div>
+</main>
+<script>
+shell("plant");
+document.getElementById("slots1").outerHTML = [...Array(12)].map((_, i) => `<span class="slot ${i < 8 ? "busy" : i === 8 ? "blocked" : i === 9 ? "wait" : ""}">${["215","216","214","205","210","206","204","200","211","213","",""][i]}</span>`).join("");
+document.getElementById("slots2").outerHTML = [...Array(8)].map((_, i) => `<span class="slot ${i < 4 ? "busy" : ""}">${["205.1","205.2","205.3","195","","","",""][i]}</span>`).join("");
+</script>
+</body>
+</html>

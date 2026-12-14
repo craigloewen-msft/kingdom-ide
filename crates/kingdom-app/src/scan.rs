@@ -7,16 +7,13 @@ use std::path::Path;
 
 /// Directories that are never projects and are expensive to walk.
 ///
-/// Shared with `api::list_directory`, which hides the same build detritus from
-/// the files rail. One list rather than two, so a folder the map ignores and a
-/// folder the rail hides cannot drift apart.
 pub(crate) const SKIP_DIRS: &[&str] = &[
     "node_modules",
     "target",
     ".git",
     // A city's own `.kingdom/` holds the worktrees plans are cut into, which
-    // are entire further copies of the project. Expensive to walk on the map,
-    // and on the rail actively confusing: a plan browsing its own workspace
+    // are entire further copies of the project. Expensive to walk, and on
+    // the rail actively confusing: a plan browsing its own workspace
     // would be offered every *other* plan's checkout beneath it.
     ".kingdom",
     ".svn",

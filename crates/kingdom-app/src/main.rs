@@ -62,13 +62,24 @@ async fn main() {
     // and the server must not outlive whoever started it.
     die_when_the_parent_does();
 
-    // Model configuration lives in an optional, gitignored `.kingdom.env` so a
+    // Model configuration lives in an optional, gitignored `.factory.env` so a
     // credential or provider choice survives restarts without being committed.
-    // Real environment variables win, which keeps one-off overrides easy.
-    match dotenvy::from_filename(".kingdom.env") {
-        Ok(_) => println!("  Read model configuration from .kingdom.env"),
-        Err(e) if e.not_found() => {}
-        Err(e) => eprintln!("  Could not read .kingdom.env: {e}"),
+    // Real environment variables win, which keeps one-off overrides easy. The
+    // older `.kingdom.env` is still read, after it, so the new file wins.
+    for file in [".factory.env", ".kingdom.env"] {
+        match dotenvy::from_filename(file) {
+            Ok(_) => println!("  Read model configuration from {file}"),
+            Err(e) if e.not_found() => {}
+            Err(e) => eprintln!("  Could not read {file}: {e}"),
+        }
+    }
+
+    // Before anything reads the profile: a `~/.kingdom` from before the
+    // factory moves to `~/.factory` once, unless the user chose a location.
+    if !kingdom_app::profile::home_is_overridden() {
+        if let Some(line) = kingdom_app::profile::migrate_home(&kingdom_app::profile::user_home()) {
+            println!("  {line}");
+        }
     }
 
     let conf = get_configuration(None).expect("failed to read Leptos configuration");
@@ -135,24 +146,6 @@ async fn main() {
             kingdom_app::artifact::ROUTE,
             axum::routing::get(kingdom_app::artifact::serve),
         )
-        // The map's manifest. Not a Leptos route either, and ahead of them for
-        // the same reason as the rest: the SSR fallback would answer it with
-        // the app shell instead of the geometry.
-        .route(
-            kingdom_citymap::ROUTE,
-            // Gzipped, and this is the one route that needs it. The manifest
-            // for a real dev folder is 11.5 MB of JSON made almost entirely of
-            // repeated numeric arrays -- the kind of thing gzip is best at --
-            // and it is the single largest thing the server ever sends.
-            //
-            // On this route rather than on the whole router on purpose: the
-            // sockets above carry small, latency-sensitive messages that
-            // compression would only add work to, and the static bundle is
-            // served by the fallback, which has its own opinions about
-            // encoding. One large body, one layer.
-            axum::routing::get(kingdom_app::citymap::serve)
-                .layer(tower_http::compression::CompressionLayer::new().gzip(true)),
-        )
         .leptos_routes(&leptos_options, routes, {
             let opts = leptos_options.clone();
             move || shell(opts.clone())
@@ -160,7 +153,7 @@ async fn main() {
         .fallback(leptos_axum::file_and_error_handler(shell))
         .with_state(leptos_options);
 
-    println!("\n  \u{265a}  Kingdom IDE \u{2014} the throne room awaits at http://{addr}");
+    println!("\n  \u{2699}  Factory \u{2014} the floor is open at http://{addr}");
 
     let catalogue = kingdom_app::llm::catalogue::catalogue().await;
     println!(
@@ -198,7 +191,7 @@ async fn main() {
             served.expect("server error");
         }
         _ = told_to_stand_down() => {
-            println!("\n  Kingdom IDE is standing down.");
+            println!("\n  The factory is shutting down.");
         }
     }
 
@@ -236,7 +229,7 @@ async fn told_to_stand_down() {
 /// the chance: a closed terminal (SIGHUP, which it does not handle), a
 /// `kill -9`, a panic. The server is then reparented to init and holds port
 /// 3000 for the rest of the session, and the next `cargo leptos serve` meets
-/// the `AddrInUse` message below instead of a throne room.
+/// the `AddrInUse` message below instead of a running factory.
 ///
 /// `PR_SET_PDEATHSIG` closes that hole in the one place that cannot be
 /// bypassed: the kernel sends the signal on parent death regardless of *how*
@@ -306,7 +299,7 @@ fn stop_the_household() {
 fn bind_failure(addr: &std::net::SocketAddr, error: &std::io::Error) -> String {
     if error.kind() == std::io::ErrorKind::AddrInUse {
         return format!(
-            "\n  Kingdom IDE could not start: something already holds {addr}.\n\n  \
+            "\n  The factory could not start: something already holds {addr}.\n\n  \
              Almost always that is another Kingdom server, still running in a \
              terminal you have lost track of. Ask who has it:\n\n      \
              ss -tlnp 'sport = :{port}'\n\n  \
@@ -317,7 +310,7 @@ fn bind_failure(addr: &std::net::SocketAddr, error: &std::io::Error) -> String {
         );
     }
 
-    format!("\n  Kingdom IDE could not listen on {addr}: {error}\n")
+    format!("\n  The factory could not listen on {addr}: {error}\n")
 }
 
 /// failing that the kingdom the King last chose.
@@ -338,8 +331,7 @@ fn bind_failure(addr: &std::net::SocketAddr, error: &std::io::Error) -> String {
 /// Returns the banner line to print, so the startup output stays in one block.
 #[cfg(feature = "ssr")]
 fn opening_realm() -> Option<String> {
-    if let Some(name) = std::env::var("KINGDOM_REALM")
-        .ok()
+    if let Some(name) = kingdom_app::profile::env("REALM")
         .map(|n| n.trim().to_string())
         .filter(|n| !n.is_empty())
     {

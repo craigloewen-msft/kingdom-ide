@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Intake · Factory mock</title>
+<link rel="stylesheet" href="assets/factory.css">
+<script src="assets/data.js"></script>
+<script src="assets/shell.js"></script>
+</head>
+<body>
+<main>
+  <div class="page-head">
+    <div>
+      <h1>Intake</h1>
+      <p>Every signal that might become work, from every source, in one queue. A triage agent classifies, de-duplicates, sizes and routes each one to a line. Confident calls dispatch themselves; doubtful ones wait here for you.</p>
+    </div>
+    <div class="actions"><a class="btn primary" href="intake.html?new=1">+ Work order</a></div>
+  </div>
+
+  <div id="new-order-slot"></div>
+
+  <div class="card" style="margin-bottom:14px">
+    <div class="row" style="margin-bottom:8px"><h2 style="margin:0">Sources</h2><span class="faint small">— where work comes from. Each source has a default line and a trust level.</span><a class="btn sm right" href="#">+ Connect source</a></div>
+    <div class="row wrap" id="sources"></div>
+  </div>
+
+  <div class="grid g-main-side" style="grid-template-columns: minmax(0,1fr) 420px">
+    <div>
+      <div class="tabs">
+        <a class="active">All <span class="count">9</span></a>
+        <a>Needs you <span class="count">2</span></a>
+        <a>Triaging <span class="count">2</span></a>
+        <a>Dispatched <span class="count">4</span></a>
+        <a>Duplicates <span class="count">1</span></a>
+        <a>Declined <span class="count">1</span></a>
+      </div>
+      <table class="t" id="reqs"></table>
+    </div>
+
+    <div class="card" id="triage-panel">
+      <div class="row"><span class="mono faint">agora#3412</span><span class="pill green">dispatched → WO-212</span></div>
+      <h2 style="margin:6px 0 2px">Saving a draft twice duplicates the post</h2>
+      <div class="muted small">opened by @lena-k · 48m ago · 3 👍</div>
+      <div class="callout" style="margin:10px 0;font-size:12.5px;color:var(--text)">
+        "If I hit Save draft, then Save draft again before the toast goes away, I get two drafts with the same content. Happens every time on Chrome."
+      </div>
+      <h3 style="margin:12px 0 6px">Triage <span class="faint small">· ${avatar} Triager · 41s · $0.02</span></h3>
+      <dl class="kv">
+        <dt>Kind</dt><dd>${typeTag} Bug — user-visible data duplication</dd>
+        <dt>Confidence</dt><dd><div class="row"><div class="bar green" style="width:120px"><i style="width:94%"></i></div> 0.94</div></dd>
+        <dt>Duplicates</dt><dd>None open. Similar: <span class="mono">agora#3102</span> (closed, autosave race, fixed in v2.3)</dd>
+        <dt>Size</dt><dd><b>S</b> — 1 component (<span class="mono">DraftEditor.tsx</span>), 1 API route</dd>
+        <dt>Risk</dt><dd><span class="risk low">LOW</span> no auth/payment/data-migration paths touched</dd>
+        <dt>Repro</dt><dd><span style="color:var(--green)">✓ reproduced</span> in browser: 2 POSTs to <span class="mono">/api/drafts</span> 180 ms apart</dd>
+        <dt>Route</dt><dd><b>Bug fix</b> line → autonomy "Ship with sampling"</dd>
+        <dt>Priority</dt><dd>P2 · affects all editors · no workaround besides waiting</dd>
+      </dl>
+      <hr>
+      <div class="small muted" style="margin-bottom:8px">Why it didn't ask you: confidence ≥ 0.85, size ≤ M, risk LOW, line allows auto-dispatch, QC has capacity.</div>
+      <div class="row wrap">
+        <a class="btn" href="order.html?id=WO-212">Open WO-212 →</a>
+        <a class="btn ghost">Change line</a>
+        <a class="btn ghost">Re-prioritise</a>
+        <a class="btn ghost">Recall</a>
+      </div>
+      <hr>
+      <h3 style="margin-bottom:6px">Reply posted to the issue</h3>
+      <div class="small muted">"Thanks — reproduced. A fix is being worked on (WO-212); this issue will be updated when it ships." <span class="faint">— posted by Factory, per the GitHub source's reply policy</span></div>
+    </div>
+  </div>
+</main>
+
+<script>
+shell("intake");
+
+// inline-template the two helpers used in the static panel above
+const tp = document.getElementById("triage-panel");
+tp.innerHTML = tp.innerHTML.replace("${avatar}", avatar("triage")).replace("${typeTag}", typeTag("bug"));
+
+document.getElementById("sources").innerHTML = [
+  ["◉", "GitHub issues", "4 repos · label:any", "Bug fix / Feature", "green", "trusted"],
+  ["⇄", "PR review requests", "review requested from you", "PR review", "green", "trusted"],
+  ["▲", "Sentry", "new issues ≥ 10 events/h", "Incident", "green", "trusted"],
+  ["✕", "CI failures", "main branch only", "Bug fix (held)", "green", "trusted"],
+  ["#", "Slack", "#ledger #agora-dev, @factory", "Triage decides", "green", "untrusted → you confirm"],
+  ["⟳", "Schedules", "4 automations", "Dependency / chore", "green", "trusted"],
+  ["✉", "Email", "not connected", "", "grey", ""],
+].map(([i, n, f, l, c, t]) => `<div class="card" style="padding:8px 12px;margin:0;min-width:0;flex:1 1 0">
+  <div class="row"><b>${i} ${n}</b><span class="dot ${c} right"></span></div>
+  <div class="tiny muted">${f}</div>
+  ${l ? `<div class="tiny faint">→ ${l} · ${t}</div>` : `<div class="tiny"><a class="btn sm" style="margin-top:3px">Connect</a></div>`}
+</div>`).join("");
+
+const stateMap = {
+  dispatched: (r) => `<span class="pill green">→ ${r.order}</span>`,
+  triaging: (r) => `<span class="pill amber"><span class="dot amber pulse"></span> triaging</span>`,
+  duplicate: (r) => `<span class="pill">dup of ${r.dupOf}</span>`,
+  held: () => `<span class="pill blue">needs you</span>`,
+  declined: () => `<span class="pill blue">needs you · decline?</span>`,
+};
+document.getElementById("reqs").innerHTML = `<tr><th></th><th>Request</th><th>Triage</th><th>Line</th><th>State</th></tr>` +
+  INTAKE.map(r => `<tr id="${r.id}" class="${r.id === "req-3412" ? "sel" : ""}">
+    <td style="width:22px;font-size:15px" title="${r.src}">${r.srcIco}</td>
+    <td><div><b>${r.title}</b></div><div class="small faint"><span class="mono">${r.ref}</span> · ${r.src} · ${r.who} · ${r.age}</div>
+      ${r.hold ? `<div class="small" style="color:var(--blue);margin-top:3px">◆ ${r.hold}</div>` : ""}</td>
+    <td class="small">${typeTag(r.type)} <span class="muted">size</span> ${r.size} ${r.risk !== "?" ? `<span class="risk ${r.risk}">${r.risk.toUpperCase()}</span>` : ""}<div class="faint">conf ${r.conf.toFixed(2)}</div></td>
+    <td class="small">${r.line}</td>
+    <td>${stateMap[r.state](r)}</td>
+  </tr>`).join("");
+
+if (param("new")) {
+  document.getElementById("new-order-slot").innerHTML = `
+  <div class="card" id="new-order" style="margin-bottom:14px;border-color:var(--amber)">
+    <h2>New work order</h2>
+    <div class="composer"><textarea>Add recurring events to the calendar: daily, weekly on chosen days, and custom RRULEs. Editing one occurrence should ask "this event / all future events". Must round-trip with Google Calendar .ics.</textarea></div>
+    <div class="row wrap" style="margin-top:10px">
+      <span class="small muted">Project</span><select class="input"><option>autotaskcalendar</option></select>
+      <span class="small muted">Line</span><select class="input"><option>Feature (spec-first) — suggested</option><option>Bug fix</option><option>Migration / chore</option></select>
+      <span class="small muted">Priority</span><select class="input"><option>P2</option></select>
+      <span class="small muted">Budget</span><select class="input"><option>$15 (line default)</option></select>
+      <span class="small muted">Isolation</span><select class="input"><option>Own network (line default)</option><option>This machine</option><option>Own machine</option></select>
+      <a class="btn ghost">📎 Attach</a>
+      <span class="right"></span>
+      <a class="btn">Save as draft</a>
+      <a class="btn primary" href="order.html?id=WO-207">Send to the line</a>
+    </div>
+    <div class="small faint" style="margin-top:8px">Triage still runs on typed orders — it may suggest a split, a different line, or point out WO-189 touched the same code last week.</div>
+  </div>`;
+}
+</script>
+</body>
+</html>

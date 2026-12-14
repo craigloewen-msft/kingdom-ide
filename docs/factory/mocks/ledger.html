@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Shipped ledger · Factory mock</title>
+<link rel="stylesheet" href="assets/factory.css">
+<script src="assets/data.js"></script>
+<script src="assets/shell.js"></script>
+</head>
+<body>
+<main>
+  <div class="page-head">
+    <div>
+      <h1>Shipped ledger</h1>
+      <p>Everything that left the factory, with its full trail. Merged isn't done: each unit stays under watch until its outcome is confirmed — issue stays closed, error rate stays down, no revert. A regression traced back to a unit marks it as an <b>escape</b>.</p>
+    </div>
+    <div class="actions"><select class="input"><option>Today + yesterday</option></select><a class="btn">Export</a></div>
+  </div>
+  <table class="t">
+    <tr><th>Unit</th><th>Line</th><th>How it shipped</th><th>QC</th><th>Cost</th><th>Lead time</th><th>Outcome</th></tr>
+    <tbody id="rows"></tbody>
+  </table>
+</main>
+<script>
+shell("ledger");
+const L = [
+  ["WO-209", "Autosave fires while typing in IME composition", "bug", "agora", "Bug fix", "auto-merged · agora#3425", "skipped (not sampled)", 0.83, "1h 20m", "watch", "no regressions · closes in 4h"],
+  ["WO-190", "500 on /export for archived accounts", "incident", "ledger", "Incident", "merged · ledger-api#562", "you · accepted", 0.92, "54m", "watch", "Sentry 41/h → 0/h"],
+  ["WO-191", "Calendar week view off-by-one on Sundays", "bug", "calendar", "Bug fix", "merged · calendar#1210", "you · accepted after 1 rework", 1.10, "3h 02m", "watch", "asked reporter to confirm"],
+  ["WO-194", "Upgrade Next 16.1 → 16.2", "dep", "agora", "Dependency bump", "auto-merged", "you · accepted", 0.61, "1h 10m", "ok", "verified"],
+  ["WO-189", "Archive button has no confirm", "bug", "agora", "Bug fix", "auto-merged", "skipped (not sampled)", 0.44, "48m", "ok", "issue stayed closed 48h"],
+  ["WO-186", "Paginate the activity feed", "feat", "agora", "Feature (spec-first)", "merged · agora#3399", "you · accepted", 8.20, "14h", "escape", "broke infinite scroll on mobile → reverted, WO-193 opened"],
+  ["WO-188", "Remove moment from calendar tests", "chore", "calendar", "Migration / chore", "merged", "you · accepted after 2 reworks", 4.10, "7h", "ok", "verified"],
+  ["WO-185", "Review PR #84 — 'Webhooks retry'", "review", "agora", "PR review", "posted: Request changes (4)", "you · edited 2 comments", 1.20, "41m", "ok", "→ WO-196 fixing"],
+];
+document.getElementById("rows").innerHTML = L.map(([id, t, ty, pr, ln, how, qc, c, lt, st, out]) => `
+  <tr id="ledger-${id}">
+    <td><span class="mono faint">${id}</span> ${typeTag(ty)}<div><b>${t}</b></div><div class="tiny" style="color:${PROJECTS[pr].color}">● ${PROJECTS[pr].name}</div></td>
+    <td class="small">${ln}</td><td class="small">${how}</td><td class="small muted">${qc}</td><td>$${c.toFixed(2)}</td><td>${lt}</td>
+    <td>${st === "watch" ? `<span class="pill amber">watching</span>` : st === "ok" ? `<span class="pill green">✓ outcome</span>` : `<span class="pill red">escape</span>`}<div class="tiny muted">${out}</div></td>
+  </tr>`).join("");
+</script>
+</body>
+</html>

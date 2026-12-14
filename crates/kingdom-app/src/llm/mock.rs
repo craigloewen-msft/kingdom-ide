@@ -215,7 +215,7 @@ impl MockModel {
         };
 
         if scenario == Scenario::Slow {
-            // Long enough for the drafting state to be visible on the map, short
+            // Long enough for the drafting state to be visible on the floor, short
             // enough not to make testing tedious.
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         }

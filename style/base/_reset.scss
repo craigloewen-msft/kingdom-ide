@@ -8,6 +8,9 @@
   @each $name, $value in t.$palette {
     --#{$name}: #{$value};
   }
+  --mono: #{t.$font-mono};
+  --sans: #{t.$font-sans};
+  --radius: 8px;
 }
 
 * { box-sizing: border-box; }

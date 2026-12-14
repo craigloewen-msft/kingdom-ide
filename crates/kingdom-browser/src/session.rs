@@ -62,9 +62,17 @@ const REAP_INTERVAL: Duration = Duration::from_secs(60);
 /// next one.
 const DEFAULT_VIEWPORT: (u32, u32) = (1440, 900);
 
+/// Reads a `FACTORY_*` setting, falling back to its older `KINGDOM_*` name.
+fn setting(name: &str) -> Result<String, std::env::VarError> {
+    std::env::var(name).or_else(|_| {
+        let legacy = name.replacen("FACTORY_", "KINGDOM_", 1);
+        std::env::var(legacy)
+    })
+}
+
 /// Overrides [`DEFAULT_VIEWPORT`], as `WIDTHxHEIGHT` -- for deliberately
 /// testing a narrow layout, which is the one case the default is wrong for.
-pub const VIEWPORT_VAR: &str = "KINGDOM_BROWSER_VIEWPORT";
+pub const VIEWPORT_VAR: &str = "FACTORY_BROWSER_VIEWPORT";
 
 /// Takes WebGL *away* from a plan's browser, for a machine that wants it back.
 ///
@@ -79,24 +87,20 @@ pub const VIEWPORT_VAR: &str = "KINGDOM_BROWSER_VIEWPORT";
 /// measured on one full-viewport WebGL page at 1440x900: 5.46 cores uncapped,
 /// 1.04 at ten frames a second, 0.20 at two.
 ///
-/// Kingdom's own map made the point sharply. Forty cities, headless, rasteriser
-/// on: **9.50 cores** on the map's own screen, and **0.00** in the rail beside
-/// a conversation -- the same scene drawn just as completely, differing only in
-/// how often. The engine now holds itself to `engine::AUTOMATED_WAKE` whenever
-/// `navigator.webdriver` is set (see `kingdom_citymap::mode`), so the expensive
-/// case is gone at its source and the rasteriser is affordable to leave on.
+/// The app's former map made the point sharply: 9.50 cores on its own screen
+/// and 0.00 when the same scene was drawn less often. Pace, not WebGL, is the
+/// cost.
 ///
 /// # What turning it off still buys
 ///
-/// The cap is Kingdom's own, and reaches only Kingdom's own map. A plan sent to
-/// *someone else's* WebGL page -- a globe, a game, a three.js demo -- meets
-/// whatever frame rate that page asks for, and pays the uncapped price for it.
-/// `KINGDOM_BROWSER_WEBGL=off` is the blunt instrument for that, and for any
+/// A plan sent to *someone else's* WebGL page -- a globe, a game, a three.js
+/// demo -- meets whatever frame rate that page asks for, and pays the uncapped
+/// price for it. `FACTORY_BROWSER_WEBGL=off` is the blunt instrument for that, and for any
 /// machine where a plan has no business rendering at all.
 ///
 /// [`crate::session::CPUS_VAR`] is the gentler answer to the same worry: it
 /// bounds what any page can take without taking WebGL from all of them.
-pub const WEBGL_VAR: &str = "KINGDOM_BROWSER_WEBGL";
+pub const WEBGL_VAR: &str = "FACTORY_BROWSER_WEBGL";
 
 /// How many CPUs a plan's browser may spread itself across.
 ///
@@ -128,7 +132,7 @@ pub const WEBGL_VAR: &str = "KINGDOM_BROWSER_WEBGL";
 /// A count, not a mask: the CPUs chosen are this process's own, so a Kingdom
 /// already confined to some cores hands out a subset of those rather than
 /// escaping onto cores it was denied.
-pub const CPUS_VAR: &str = "KINGDOM_BROWSER_CPUS";
+pub const CPUS_VAR: &str = "FACTORY_BROWSER_CPUS";
 
 /// How many CPUs a browser gets unless [`CPUS_VAR`] says otherwise.
 ///
@@ -143,7 +147,7 @@ const DEFAULT_BROWSER_CPUS: usize = 4;
 /// How long a browser may sit untouched before it is closed, as a duration.
 ///
 /// See [`idle_timeout`] for the default and the reasoning.
-pub const IDLE_VAR: &str = "KINGDOM_BROWSER_IDLE";
+pub const IDLE_VAR: &str = "FACTORY_BROWSER_IDLE";
 
 /// How long the pointer rests on a target before the button goes down.
 ///
@@ -162,7 +166,7 @@ const HOVER_SETTLE: Duration = Duration::from_millis(120);
 /// typo'd size is worth ignoring; it is not worth leaving a plan with no
 /// browser at all, and the fallback is a working viewport rather than a guess.
 fn configured_viewport() -> (u32, u32) {
-    let Ok(raw) = std::env::var(VIEWPORT_VAR) else {
+    let Ok(raw) = setting(VIEWPORT_VAR) else {
         return DEFAULT_VIEWPORT;
     };
     parse_viewport(&raw).unwrap_or(DEFAULT_VIEWPORT)
@@ -182,7 +186,7 @@ fn parse_viewport(raw: &str) -> Option<(u32, u32)> {
 /// than a silently crippled one, which is the right way round for a setting
 /// whose failure mode used to be "the map never appears and nobody knows why".
 fn webgl_wanted() -> bool {
-    !std::env::var(WEBGL_VAR).is_ok_and(|raw| reads_as_no(&raw))
+    !setting(WEBGL_VAR).is_ok_and(|raw| reads_as_no(&raw))
 }
 
 /// Whether a setting's value is an explicit no.
@@ -206,7 +210,7 @@ fn reads_as_no(raw: &str) -> bool {
 /// back to [`DEFAULT_BROWSER_CPUS`] rather than to no limit, because a typo
 /// should not quietly hand a browser the whole machine.
 fn configured_cpus() -> Option<usize> {
-    let Ok(raw) = std::env::var(CPUS_VAR) else {
+    let Ok(raw) = setting(CPUS_VAR) else {
         return Some(DEFAULT_BROWSER_CPUS);
     };
     parse_cpus(&raw)
@@ -241,7 +245,7 @@ fn parse_cpus(raw: &str) -> Option<usize> {
 /// `0` disables the reaper, for anyone who would rather keep every browser.
 fn idle_timeout() -> Option<Duration> {
     const DEFAULT: Duration = Duration::from_secs(15 * 60);
-    let Ok(raw) = std::env::var(IDLE_VAR) else {
+    let Ok(raw) = setting(IDLE_VAR) else {
         return Some(DEFAULT);
     };
     match parse_idle(&raw) {
@@ -273,7 +277,7 @@ fn parse_idle(raw: &str) -> Option<Duration> {
 
 #[derive(Debug, Error)]
 pub enum BrowserError {
-    #[error("Chrome is not available. Install Google Chrome or Chromium, or set KINGDOM_CHROME_EXECUTABLE to its executable path. Details: {0}")]
+    #[error("Chrome is not available. Install Google Chrome or Chromium, or set FACTORY_CHROME_EXECUTABLE to its executable path. Details: {0}")]
     ChromeUnavailable(String),
     #[error("browser operation failed: {0}")]
     Operation(String),
@@ -1299,11 +1303,11 @@ fn cpu_shim(_profile: &Path) -> Option<PathBuf> {
 /// a machine that demonstrably *can* run a browser, and the user is told to go
 /// and install something he already has.
 fn chrome_executable() -> Result<Option<PathBuf>, BrowserError> {
-    if let Ok(executable) = std::env::var("KINGDOM_CHROME_EXECUTABLE") {
+    if let Ok(executable) = setting("FACTORY_CHROME_EXECUTABLE") {
         let path = PathBuf::from(&executable);
         if !path.is_file() {
             return Err(BrowserError::ChromeUnavailable(format!(
-                "KINGDOM_CHROME_EXECUTABLE points to {}, which is not a file",
+                "FACTORY_CHROME_EXECUTABLE points to {}, which is not a file",
                 path.display()
             )));
         }

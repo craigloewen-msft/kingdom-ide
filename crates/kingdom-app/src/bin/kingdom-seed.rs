@@ -69,8 +69,8 @@ fn main() -> std::process::ExitCode {
         Ok(report) => {
             println!("{report}");
             match root.canonicalize() {
-                Ok(abs) => println!("\n  Open this in Kingdom IDE:\n    {}", abs.display()),
-                Err(_) => println!("\n  Open this in Kingdom IDE:\n    {}", root.display()),
+                Ok(abs) => println!("\n  Open this in the factory:\n    {}", abs.display()),
+                Err(_) => println!("\n  Open this in the factory:\n    {}", root.display()),
             }
             std::process::ExitCode::SUCCESS
         }

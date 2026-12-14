@@ -239,8 +239,7 @@
   &.untracked { color: t.$review; }
 }
 
-// The same language colours the skyline tints a building with, so a `.rs` file
-// reads the same here as it does in the tree above it and on the map.
+// One colour per language, so a `.rs` file reads the same in every list.
 .review-dot {
   flex-shrink: 0;
   width: 6px;

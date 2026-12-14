@@ -1,17 +1,13 @@
-//! A drag handle that sets the size of the panel beside it.
+//! A drag handle that sets the width of the panel beside it.
 //!
-//! Four panels want this: the left rail, which grows as the pointer moves
-//! right; the chamber's focused panel, which grows as it moves left; the files
-//! rail's split, where the tree above grows as the pointer moves *down*; and
-//! the cities rail's split, where the map pane below grows as it moves *up*.
-//! They are one component rather than four because the fiddly parts are not the
-//! arithmetic -- they are the three details below, and each one is a bug that
-//! would otherwise have to be found and fixed four times.
+//! Two panels want this: the changes rail beside a work order's logbook, which
+//! grows as the pointer moves right, and the logbook's focused panel, which
+//! grows as it moves left. They share one component because the fiddly parts
+//! are not the arithmetic but the details below.
 //!
 //! - **The move and release listeners are on the window, not the handle.** The
 //!   handle is a few pixels wide and the pointer leaves it immediately. Worse,
-//!   what it leaves it *for* has handlers of its own -- the map pans on
-//!   `mousemove` -- so an element-level listener does not merely stop tracking,
+//!   what it leaves it *for* may have handlers of its own, so an element-level listener does not merely stop tracking,
 //!   it hands the drag to something else.
 //! - **`body.resizing` for the duration.** Without it the drag smears a text
 //!   selection across whatever the pointer crosses.
@@ -23,44 +19,22 @@ use leptos::prelude::*;
 
 /// Which way the panel grows as the pointer moves.
 ///
-/// The whole difference between the callers, and the one thing a caller can get
-/// backwards -- so it is named rather than passed as a sign. It also carries
-/// which *axis* is being dragged, because a handle that read the wrong
-/// coordinate would still move, just never in step with the pointer.
+/// Named rather than passed as a sign, because it is the one thing a caller
+/// can get backwards.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Grows {
-    /// The panel is left of the handle: dragging right widens it. The rail.
+    /// The panel is left of the handle: dragging right widens it.
     Rightwards,
-    /// The panel is right of the handle: dragging right narrows it. The
-    /// chamber's focused panel.
+    /// The panel is right of the handle: dragging right narrows it.
     Leftwards,
-    /// The panel is above the handle: dragging down makes it taller. The files
-    /// rail's split, where the tree sits over the review drawer.
-    Downwards,
-    /// The panel is *below* the handle: dragging down makes it shorter. The
-    /// cities rail's split, where the map pane sits under the registry.
-    ///
-    /// The mirror of [`Grows::Downwards`], and the two are not
-    /// interchangeable. Which pane carries the measured size decides which one
-    /// absorbs a change in window height: in the files rail the tree is
-    /// measured and the drawer takes the remainder, and in the cities rail it
-    /// has to be the other way round -- the registry should grow with the
-    /// window and the map should keep the height it was given.
-    Upwards,
 }
 
 impl Grows {
-    /// Whether this handle follows the pointer's vertical travel.
-    fn vertical(self) -> bool {
-        matches!(self, Grows::Downwards | Grows::Upwards)
-    }
-
-    /// How much a pointer that has travelled `delta` along this handle's axis
-    /// (right, or down) should add.
+    /// How much a pointer that has travelled `delta` to the right should add.
     fn apply(self, delta: f64) -> f64 {
         match self {
-            Grows::Rightwards | Grows::Downwards => delta,
-            Grows::Leftwards | Grows::Upwards => -delta,
+            Grows::Rightwards => delta,
+            Grows::Leftwards => -delta,
         }
     }
 }
@@ -81,8 +55,7 @@ pub struct Bounds {
 /// not to this component.
 #[component]
 pub fn Resizer(
-    /// The panel's size in pixels -- width, or height for a vertical handle.
-    /// Driven live during the drag.
+    /// The panel's width in pixels. Driven live during the drag.
     width: RwSignal<f64>,
     grows: Grows,
     bounds: Bounds,
@@ -90,20 +63,13 @@ pub fn Resizer(
     storage_key: &'static str,
     class: &'static str,
 ) -> impl IntoView {
-    // Drag origin: pointer position along the dragged axis, and panel size, both
+    // Drag origin: pointer position and panel width, both
     // at mousedown. Both are needed -- accumulating per-move deltas drifts,
     // because the size is clamped and a clamped step silently loses the
     // remainder.
     let drag = RwSignal::new(Option::<(f64, f64)>::None);
 
-    // One accessor for both axes, so nothing below has to branch on direction.
-    let along = move |ev: &ev::MouseEvent| {
-        if grows.vertical() {
-            ev.client_y() as f64
-        } else {
-            ev.client_x() as f64
-        }
-    };
+    let along = move |ev: &ev::MouseEvent| ev.client_x() as f64;
 
     let on_mouse_down = move |ev: ev::MouseEvent| {
         ev.prevent_default();
@@ -248,32 +214,9 @@ mod tests {
     use super::*;
 
     /// The one thing a caller of this component can get backwards.
-    ///
-    /// The two vertical directions are mirrors and are *not* interchangeable:
-    /// which pane carries the measured size decides which one absorbs a change
-    /// in window height. The files rail measures the tree above its handle, and
-    /// the cities rail measures the map below its own -- so the registry grows
-    /// with the window and the map keeps the height the King gave it. Swapping
-    /// them still drags, just never in step with the pointer.
     #[test]
     fn a_handle_moves_the_panel_that_is_actually_beside_it() {
-        // Dragging down: the pane above the handle gets taller, the pane below
-        // it gets shorter.
-        assert_eq!(Grows::Downwards.apply(30.0), 30.0);
-        assert_eq!(Grows::Upwards.apply(30.0), -30.0);
-
-        // And dragging up does the reverse of each.
-        assert_eq!(Grows::Downwards.apply(-30.0), -30.0);
-        assert_eq!(Grows::Upwards.apply(-30.0), 30.0);
-    }
-
-    /// A handle that read the wrong coordinate would still move, which is why
-    /// the axis travels with the direction rather than being passed separately.
-    #[test]
-    fn both_vertical_directions_follow_the_pointer_downwards() {
-        assert!(Grows::Downwards.vertical());
-        assert!(Grows::Upwards.vertical());
-        assert!(!Grows::Rightwards.vertical());
-        assert!(!Grows::Leftwards.vertical());
+        assert_eq!(Grows::Rightwards.apply(30.0), 30.0);
+        assert_eq!(Grows::Leftwards.apply(30.0), -30.0);
     }
 }

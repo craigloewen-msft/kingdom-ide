@@ -596,8 +596,7 @@ pub fn providers() -> Vec<Box<dyn Provider>> {
 /// `None` means "take the best the catalogue offers" -- resolved in
 /// [`catalogue`], which is the only place the available options are known.
 pub fn preferred_model_id() -> Option<String> {
-    std::env::var("KINGDOM_MODEL")
-        .ok()
+    crate::profile::env("MODEL")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }

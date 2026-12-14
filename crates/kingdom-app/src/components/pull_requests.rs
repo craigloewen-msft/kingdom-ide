@@ -61,10 +61,10 @@ pub fn PullRequestsView() -> impl IntoView {
         })
     });
 
-    // Which project is being listed: the one selected on the map if it can
-    // have pull requests, otherwise the first that can. Following the map's
-    // selection is what lets "choose a city, then look at its PRs" be one
-    // gesture, the way it is for a decree.
+    // Which project is being listed: the selected one if it can have pull
+    // requests, otherwise the first that can. Following the selection is what
+    // lets "choose a project, then look at its PRs" be one gesture, the way it
+    // is for a prompt.
     let chosen = RwSignal::new(Option::<CityId>::None);
     let city = Memo::new(move |_| {
         let offered = cities.get();
@@ -109,14 +109,14 @@ pub fn PullRequestsView() -> impl IntoView {
                 <div class="wells-heading">
                     <h1>"Pull requests"</h1>
                     <p class="wells-sub">
-                        "Choose one, or tick several, to have the court check it out, try it in a browser, \
+                        "Choose one, or tick several, to have an agent check it out, try it in a browser, \
                          read the code, and report back to you. Nothing is posted to \
                          GitHub \u{2014} the findings are yours to act on."
                     </p>
                 </div>
                 <div class="wells-actions">
-                    <a class="wells-back" href="/" title="Back to the realm">
-                        "\u{2190} Realm"
+                    <a class="wells-back" href="/" title="Back to the floor">
+                        "\u{2190} Floor"
                     </a>
                     <button
                         class="wells-new"
@@ -132,7 +132,7 @@ pub fn PullRequestsView() -> impl IntoView {
                 when=move || !cities.get().is_empty()
                 fallback=|| view! {
                     <p class="wells-nothing">
-                        "No project in this kingdom is a git repository, so there are no \
+                        "No project in this factory is a git repository, so there are no \
                          pull requests to review."
                     </p>
                 }
@@ -241,7 +241,7 @@ fn PullRow(
     let choice = resolved_choice(state, catalogue);
 
     // The project being reviewed, for the isolation panel's Files tab -- which
-    // need not be the one selected on the map.
+    // need not be the one selected.
     let reviewed = Signal::stored(city.clone());
 
     let start = Action::new(move |notes: &String| {
@@ -351,7 +351,7 @@ fn PullRow(
                     <textarea
                         class="pull-notes"
                         rows="3"
-                        placeholder="What should the court look at? (optional) \u{2014} e.g. \
+                        placeholder="What should the agent look at? (optional) \u{2014} e.g. \
                                      check the login flow at phone width, and whether the \
                                      migration is reversible"
                         prop:value=move || notes.get()
@@ -495,7 +495,7 @@ fn BatchReview(
             <textarea
                 class="pull-notes"
                 rows="2"
-                placeholder="What should the court look at in each? (optional)"
+                placeholder="What should the agent look at in each? (optional)"
                 prop:value=move || notes.get()
                 on:input=move |ev| notes.set(event_target_value(&ev))
             />

@@ -71,7 +71,7 @@ pub fn NoteMargin(
 
                 <button
                     class="note-send"
-                    title="Send these notes back for the court to answer"
+                    title="Send these notes back for the agent to answer"
                     disabled=move || sending.get()
                     on:click=move |_| on_send.run(())
                 >

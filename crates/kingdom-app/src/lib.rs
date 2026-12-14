@@ -23,10 +23,6 @@ pub mod turn;
 pub mod artifact;
 
 #[cfg(feature = "ssr")]
-pub mod citymap;
-#[cfg(feature = "ssr")]
-pub mod edit;
-#[cfg(feature = "ssr")]
 pub mod events;
 // Pull requests, read through `gh`. Server-only: it spawns a process.
 #[cfg(feature = "ssr")]
@@ -35,7 +31,6 @@ pub mod github;
 // the lines go over the wire is what keeps a regex engine and 213 syntax
 // definitions out of the wasm bundle. See the module's own note.
 #[cfg(feature = "ssr")]
-pub mod highlight;
 #[cfg(feature = "ssr")]
 pub mod llm;
 #[cfg(feature = "ssr")]

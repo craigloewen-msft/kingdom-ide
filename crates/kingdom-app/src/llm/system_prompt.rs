@@ -210,15 +210,17 @@ impl SystemPrompt {
     }
 }
 
-/// Phoenix's base prompt, verbatim.
-const BASE: &str = "You are a helpful AI assistant with access to tools for executing code, \
-     editing files, and searching codebases. Use tools when appropriate to accomplish tasks.\n\n\
+/// Phoenix's base prompt, with its opening saying where the agent works and
+/// for whom.
+const BASE: &str = "You are an agent on a software factory line, working for the user on \
+     one work order at a time. You have tools for executing code, editing files, and \
+     searching codebases. Use tools when appropriate to accomplish tasks.\n\n\
      Be concise in your responses. When using tools, explain what you're doing briefly.";
 
 /// That diagrams are drawn, and how to keep a label from breaking one.
 ///
 /// Phoenix's sentence, worded for Kingdom's surface: Phoenix says "Phoenix
-/// renders", and here the reader is the chamber and the proposal card.
+/// renders", and here the reader is the conversation and the proposal card.
 ///
 /// This one string has a history worth knowing before touching it. Kingdom
 /// shipped the claim once while nothing rendered anything, and it cost a real
@@ -235,7 +237,7 @@ const BASE: &str = "You are a helpful AI assistant with access to tools for exec
 /// The parenthetical about quoting labels is Phoenix's too and is the half that
 /// earns its keep -- an unquoted label containing brackets is the single most
 /// common way a model's diagram fails to parse.
-const MERMAID: &str = "The chamber renders Markdown mermaid code fences as diagrams -- \
+const MERMAID: &str = "The factory renders Markdown mermaid code fences as diagrams -- \
      in the conversation and in a proposal's body alike; prefer them for diagrams when \
      useful. When a node label contains parentheses, quotes, or other punctuation, wrap \
      the label text in double quotes (e.g. `A[\"svc.Get(\\\"x\\\")\"]`) so Mermaid does not \
@@ -311,7 +313,7 @@ fn shared_machine_block(isolation: kingdom_core::Isolation) -> String {
             .to_string()
     } else {
         "On ports and long-running processes. This machine is shared -- the \
-         user's own Kingdom server and other plans may be running alongside \
+         user's own factory server and other plans may be running alongside \
          you. Never kill a process you did not start, and stop what you start. \
          If a port you need is already taken, say so rather than working \
          around it."
@@ -377,7 +379,7 @@ fn workspace_block(
                 "This is an isolated worktree holding pull request #{} (\"{}\") at commit {}, \
                  on a branch {branch} of its own. You are fixing what a review of it found. \
                  Diff against {} to see your own changes so far. When the user finishes this \
-                 plan, Kingdom commits your work and pushes it to `{}`, the pull request's \
+                 plan, the factory commits your work and pushes it to `{}`, the pull request's \
                  branch, for them: do not push, open pull requests or post to GitHub \
                  yourself. The user's own checkout is elsewhere and is not affected by what \
                  you do here.",
@@ -540,7 +542,7 @@ fn services_block(plan: &kingdom_core::PlanId, city_root: &Path) -> String {
     if everything_local {
         out.push_str(
             "\nThese are on **your own loopback**: this plan has a network of its \
-             own, and Kingdom has put each service on `localhost` at its usual \
+             own, and the factory has put each service on `localhost` at its usual \
              port inside it. So connect the ordinary way -- \
              `mongodb://localhost:27017`, `postgres://localhost:5432` -- and it \
              works. There is nothing to set up, no environment variable to read, \
@@ -1002,7 +1004,7 @@ mod tests {
 
             assert!(
                 rendered.trim_end().ends_with(prompt.permissions.trim()),
-                "{permissions:?}: the remit must be last, not followed by guidance or \
+                "{permissions:?}: the permissions block must be last, not followed by guidance or \
                  skills. Ends with: {:?}",
                 &rendered[rendered.len().saturating_sub(200)..]
             );
@@ -1080,7 +1082,7 @@ mod tests {
 
         assert!(
             rendered.to_lowercase().contains("mermaid"),
-            "the chamber renders markdown and diagrams (components/markdown.rs); \
+            "the conversation renders markdown and diagrams (components/markdown.rs); \
              a model that is not told will not draw one: {rendered}"
         );
         // The half that prevents actually broken diagrams.
@@ -1128,7 +1130,7 @@ mod tests {
             );
             assert!(
                 !rendered.contains("Never kill a process you did not start"),
-                "{isolation:?} shares no process table with the King"
+                "{isolation:?} shares no process table with the user"
             );
         }
     }
@@ -1166,10 +1168,10 @@ mod tests {
         let batching = rendered.find("independent calls").expect("just asserted");
         let remit = rendered
             .find("You are in Work mode")
-            .expect("the remit renders for Full");
+            .expect("the permissions block renders for Full");
         assert!(
             batching < remit,
-            "the remit is last; this must not be appended after it"
+            "the permissions block is last; this must not be appended after it"
         );
     }
 

@@ -24,7 +24,6 @@ pub mod ids;
 pub mod mockdata;
 pub mod model;
 pub mod naming;
-pub mod palette;
 pub mod permissions;
 pub mod proposal;
 pub mod pull_request;
@@ -37,7 +36,6 @@ pub use discussion::{
 };
 pub use ids::*;
 pub use model::*;
-pub use palette::{assign_banners, AgentPalette, BANNERS};
 pub use permissions::*;
 pub use pull_request::{
     comments_to_file, PullRequest, PullRequestList, PullRequestRef, PullRequestReview,

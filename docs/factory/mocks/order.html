@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Work order · Factory mock</title>
+<link rel="stylesheet" href="assets/factory.css">
+<script src="assets/data.js"></script>
+<script src="assets/shell.js"></script>
+</head>
+<body>
+<main id="m"></main>
+
+<script>
+shell("floor");
+const id = param("id") || "WO-212";
+const o = order(id) || order("WO-212");
+const p = PROJECTS[o.project];
+const lineKey = { bug: "bug", feat: "feature", review: "review", dep: "deps", incident: "incident", chore: "chore" }[o.type];
+const ln = LINES[lineKey];
+
+// Where on its line this order stands, for the stepper.
+const at = {
+  "WO-212": 4, "WO-207": 2, "WO-198": 3, "WO-203": 6, "WO-201": 3, "WO-199": 4, "WO-197": 4,
+}[o.id] ?? Math.max(0, ln.stations.findIndex(s =>
+  // Lines name some stations their own way: a bump is the deps line's build.
+  ({ triage: ["triage", "schedule", "intake"], spec: ["spec", "sample"], build: ["build", "bump", "sweep", "review"], ship: ["ship", "post"] }[o.station] ?? [o.station])
+    .some(n => s.n.toLowerCase().startsWith(n))));
+const steps = ln.stations.map((s, i) => `<div class="st ${i < at ? "done" : i === at ? "now" : ""} ${s.gate ? "gate" : ""}">${s.n}</div>`).join("");
+
+const SPECIAL = {
+  "WO-212": bugOrder, "WO-207": specOrder, "WO-198": reviewOrder,
+};
+
+document.getElementById("m").innerHTML = `
+  <div class="row small faint" style="margin-bottom:6px"><a href="floor.html">Floor</a> / <span class="mono">${o.id}</span></div>
+  <div class="page-head" style="margin-bottom:8px">
+    <div>
+      <div class="row">${typeTag(o.type)}<span style="color:${p.color}">● ${p.name}</span><span class="faint">·</span><span class="muted">${ln.name} line</span>${o.risk ? `<span class="risk ${o.risk}">${o.risk.toUpperCase()} RISK</span>` : ""}</div>
+      <h1 style="margin-top:6px">${o.title}</h1>
+      <p>From ${o.src} · opened ${o.age} ago · spent <b>$${o.cost.toFixed(2)}</b> of $${o.type === "feat" ? "15" : "4"} budget · branch <span class="mono">wo/${o.id.toLowerCase()}-${o.title.toLowerCase().replace(/[^a-z0-9]+/g,"-").slice(0,28)}</span></p>
+    </div>
+    <div class="actions">
+      <a class="btn" title="Open a shell in this order's worktree and network">▸_ Terminal</a>
+      <a class="btn" title="Watch or drive the agent's browser">◎ Browser</a>
+      <a class="btn" title="Pause the agent and take the wheel">✋ Take over</a>
+      <a class="btn danger">Scrap</a>
+    </div>
+  </div>
+  <div class="stepper">${steps}</div>
+  ${(SPECIAL[o.id] || genericOrder)()}
+`;
+
+// ------------------------------------------------------------------ bug
+
+function bugOrder() {
+  return `
+  <div class="callout blue row" id="gate-bar" style="margin-bottom:14px">
+    <span><b>◆ Waiting in quality control.</b> Sampled for review (1 in 5 on this line). All checks are green; if you accept, it opens a PR and merges via the queue.</span>
+    <span class="right row"><a class="btn good">✓ Accept & ship</a><a class="btn">↺ Rework…</a></span>
+  </div>
+  <div class="grid g-main-side" style="grid-template-columns:minmax(0,1fr) 380px">
+    <div>
+      <div class="card" id="traveler">
+        <h2>Traveler</h2>
+        <table class="t">
+          <tr><th>Station</th><th>Who</th><th>Time</th><th>Cost</th><th>Result</th></tr>
+          <tr><td>Intake</td><td class="small">GitHub source</td><td>—</td><td>—</td><td>agora#3412 by @lena-k</td></tr>
+          <tr><td>Triage</td><td>${avatar("triage")} <span class="agent-chip">haiku-5.5</span></td><td>41s</td><td>$0.02</td><td>Bug · S · LOW · reproduced in browser · no duplicate</td></tr>
+          <tr><td>Reproduce</td><td>${avatar("builder")} <span class="agent-chip">sonnet-5.5</span></td><td>3m 10s</td><td>$0.11</td><td>Failing test <span class="mono">drafts.test.ts › double save creates one draft</span> <span class="pill red">fails ✓</span></td></tr>
+          <tr><td>Build</td><td>${avatar("builder")} <span class="agent-chip">sonnet-5.5</span></td><td>9m 02s</td><td>$0.48</td><td>Idempotency key on <span class="mono">POST /api/drafts</span>, button disabled while saving · 3 files <span style="color:var(--green)">+42</span> <span style="color:var(--red)">−7</span></td></tr>
+          <tr><td>Verify</td><td>${avatar("tester")} <span class="agent-chip">gpt-6.2-sol</span></td><td>6m 40s</td><td>$0.31</td><td>All green · 0 of 2 repair loops used</td></tr>
+          <tr><td>Review (AI)</td><td>${avatar("reviewer")} <span class="agent-chip">gpt-6.3-astra</span></td><td>1m 12s</td><td>$0.04</td><td>No findings above "nit". Different model family from the builder, on purpose.</td></tr>
+          <tr class="sel"><td><b>QC</b></td><td><span style="color:var(--blue)">You</span></td><td>12m so far</td><td>—</td><td>Sampled · waiting</td></tr>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="row"><h2 style="margin:0">What changed</h2><span class="small faint">3 files · the summary first, the diff below</span><a class="btn sm right">Open full diff ↗</a></div>
+        <ul class="small" style="margin:8px 0 10px;padding-left:18px">
+          <li>The editor sends an <span class="mono">Idempotency-Key</span> per save intent; the API returns the existing draft for a repeated key.</li>
+          <li>The Save button is disabled while a save is in flight.</li>
+          <li>New test covers the double-submit; the old autosave test (#3102) still passes.</li>
+        </ul>
+        <div class="diff">
+          <div class="fh">src/app/api/drafts/route.ts <span class="right" style="color:var(--green)">+18 −2</span></div>
+          <div class="l"><span class="n">21</span> export async function POST(req: Request) {</div>
+          <div class="l add"><span class="n">22</span>+  const key = req.headers.get("Idempotency-Key");</div>
+          <div class="l add"><span class="n">23</span>+  if (key) {</div>
+          <div class="l add"><span class="n">24</span>+    const prior = await drafts.findByIdempotencyKey(key);</div>
+          <div class="l add"><span class="n">25</span>+    if (prior) return Response.json(prior, { status: 200 });</div>
+          <div class="l add"><span class="n">26</span>+  }</div>
+          <div class="l del"><span class="n">27</span>-  const draft = await drafts.create(await req.json());</div>
+          <div class="l add"><span class="n">27</span>+  const draft = await drafts.create({ ...(await req.json()), idempotencyKey: key });</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row"><h2 style="margin:0">Logbook</h2><span class="small faint">the agents' own conversation, condensed — every tool call kept</span><a class="btn sm right">Show full conversation</a></div>
+        <div class="log" style="margin-top:8px">
+          <div class="ev"><span class="t">19:02</span><span class="who">Tr triage</span><span class="what">Read issue + 2 comments. Searched for duplicates (5 candidates, none open).</span></div>
+          <div class="ev tool"><span class="t">19:02</span><span class="who">  browser</span><span class="what">open /editor → click Save draft ×2 → 2 POST /api/drafts (180 ms apart)</span></div>
+          <div class="ev"><span class="t">19:05</span><span class="who">Bu builder</span><span class="what">Wrote failing test first. Ran it: fails as expected (2 drafts).</span></div>
+          <div class="ev tool"><span class="t">19:06</span><span class="who">  bash</span><span class="what">npm test -- drafts.test.ts   ✗ 1 failed</span></div>
+          <div class="ev"><span class="t">19:14</span><span class="who">Bu builder</span><span class="what">Patched route.ts, DraftEditor.tsx, drafts.repo.ts. Test passes.</span></div>
+          <div class="ev"><span class="t">19:15</span><span class="who">Te tester</span><span class="what">Took over in a fresh checkout of the branch (no builder context).</span></div>
+          <div class="ev tool"><span class="t">19:21</span><span class="who">  bash</span><span class="what">npm run ci   ✓ 412 passed</span></div>
+          <div class="ev gate"><span class="t">19:29</span><span class="who">◆ gate</span><span class="what">Policy: LOW risk & green → ship, but sampled (1 in 5) → QC</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      ${verifyCard()}
+      <div class="card">
+        <h2>Evidence</h2>
+        <div class="shot"><div class="bar1"></div>
+          <div class="blk" style="left:14px;top:30px;width:60%;height:12px;background:#c9ced6"></div>
+          <div class="blk" style="left:14px;top:52px;width:85%;height:60px;background:#e6e9ee;border:1px solid #d4d8de"></div>
+          <div class="blk" style="left:14px;top:120px;width:70px;height:18px;background:#8aa4c7"></div>
+          <div class="blk" style="right:14px;top:30px;width:110px;height:22px;background:#2fbf71;opacity:.8"></div>
+        </div>
+        <div class="tiny faint" style="margin-top:4px">after.png — double-click Save: one draft, toast "Saved"</div>
+        <div class="row" style="margin-top:8px"><a class="btn sm">before.png</a><a class="btn sm">repro.webm (12s)</a><a class="btn sm">network.har</a></div>
+      </div>
+      <div class="card">
+        <h2>Footprint</h2>
+        <dl class="kv small">
+          <dt>Isolation</dt><dd>Own network (slirp4netns)</dd>
+          <dt>Leases held</dt><dd>mongo <span class="mono">agora-db</span> (shared) · browser seat 1 (released)</dd>
+          <dt>Model calls</dt><dd>38 · 412k in / 19k out</dd>
+          <dt>Wall time</dt><dd>20m 45s active · 12m waiting on you</dd>
+        </dl>
+      </div>
+    </div>
+  </div>`;
+}
+
+function verifyCard() {
+  return `<div class="card" id="verify-card">
+    <div class="row"><h2 style="margin:0">Verification</h2><span class="pill green right">all green</span></div>
+    <div style="margin-top:8px">
+      <div class="check"><span class="ok">✓</span>Repro test fails before, passes after<span class="right faint small">red → green</span></div>
+      <div class="check"><span class="ok">✓</span>CI <span class="mono small">npm run ci</span><span class="right faint small">412 / 412 · 3m 41s</span></div>
+      <div class="check"><span class="ok">✓</span>Related suites (editor, drafts)<span class="right faint small">58 / 58</span></div>
+      <div class="check"><span class="ok">✓</span>Browser check: save twice, reload, count drafts<span class="right faint small">1 draft</span></div>
+      <div class="check"><span class="ok">✓</span>Holdout scenario: <i>"offline save then reconnect"</i><span class="right faint small">builder never saw it</span></div>
+      <div class="check"><span class="ok">✓</span>Holdout scenario: <i>"two tabs, same draft"</i><span class="right faint small">pass</span></div>
+      <div class="check"><span class="ok">✓</span>No test deleted, skipped or weakened<span class="right faint small">poka-yoke</span></div>
+      <div class="check"><span class="ok">✓</span>Lint · typecheck · secrets scan</div>
+    </div>
+    <hr>
+    <div class="small muted" style="margin-bottom:4px">Judge (different model) vs the issue's intent</div>
+    <div class="score"><span class="small">Fixes the report</span><div class="bar green"><i style="width:95%"></i></div><span class="small">0.95</span></div>
+    <div class="score"><span class="small">No collateral change</span><div class="bar green"><i style="width:90%"></i></div><span class="small">0.90</span></div>
+    <div class="score"><span class="small">Matches conventions</span><div class="bar green"><i style="width:88%"></i></div><span class="small">0.88</span></div>
+  </div>`;
+}
+
+// ------------------------------------------------------------------ feature at spec gate
+
+function specOrder() {
+  return `
+  <div class="callout blue row" id="gate-bar" style="margin-bottom:14px">
+    <span><b>◆ Spec gate.</b> The planner proposes 4 tasks that can build in parallel (est. 55 min, ~$11). Nothing has been built yet.</span>
+    <span class="right row"><a class="btn">Send 1 note back</a><a class="btn primary">Approve spec → build 4 tasks</a></span>
+  </div>
+  <div class="grid g-main-side" style="grid-template-columns:minmax(0,1fr) 360px">
+    <div class="card" id="spec">
+      <div class="row"><h2 style="margin:0">Spec · revision 2</h2><span class="pill">diff vs rev 1</span><span class="small faint right">written by ${avatar("planner")} Planner · opus-5.5</span></div>
+      <div class="spec" style="margin-top:10px">
+        <div class="blk"><h3>Intent</h3>Users can create events that repeat daily, weekly on chosen days, monthly, or by a custom RRULE, and edit one occurrence or all future ones.</div>
+        <div class="blk"><h3>Acceptance criteria</h3><ul>
+          <li>Creating a weekly Mon/Wed/Fri event shows it on those days for the next 52 weeks.</li>
+          <li>Editing one occurrence asks "This event / All future events"; "This event" creates an exception, others unchanged.</li>
+          <li>Deleting "all future" ends the series the day before the selected occurrence.</li>
+          <li>Export and import of a recurring series round-trips through <code>.ics</code> with Google Calendar.</li></ul></div>
+        <div class="blk noted" id="spec-notes"><h3>Storage</h3>Store the RRULE string and expand occurrences on read, caching the next 90 days per calendar in <code>occurrence_cache</code>.</div>
+        <div class="note">✎ <b>Your note:</b> Don't add a cache table yet — expand on read and measure first. We can add caching as its own order if p95 suffers.</div>
+        <div class="blk"><h3>Non-goals</h3><ul><li>Time-zone-floating events (separate order).</li><li>Reminders per occurrence.</li></ul></div>
+        <div class="blk"><h3>Holdout scenarios (the builders won't see these)</h3>3 scenarios written by the planner and sealed: DST boundary week; RRULE with COUNT; exception then "all future" edit.</div>
+        <div class="blk"><h3>Risks</h3>Touches the event schema (migration). Marked HIGH: always stops at QC.</div>
+      </div>
+    </div>
+    <div>
+      <div class="card">
+        <h2>Task split</h2>
+        ${[
+          ["T1", "Schema + RRULE expansion", "builder", "~15m", "none"],
+          ["T2", "Create/edit dialog UI", "builder", "~20m", "T1 interface only"],
+          ["T3", "Exceptions & 'all future' edits", "builder", "~15m", "T1"],
+          ["T4", ".ics import/export", "builder", "~15m", "T1"],
+        ].map(([n, t, a, e, d]) => `<div class="check"><span class="mono faint">${n}</span><span>${t}<div class="tiny faint">${e} · depends: ${d}</div></span><span class="right">${avatar(a)}</span></div>`).join("")}
+        <div class="tiny faint" style="margin-top:6px">Each task gets its own worktree. Files each may touch are declared up front so two builders never own the same file; the Integrator merges them.</div>
+      </div>
+      <div class="card">
+        <h2>Context the planner used</h2>
+        <div class="small muted">AGENTS.md · <span class="mono">docs/data-model.md</span> · 2 similar shipped orders (WO-141, WO-163) · Google Calendar RRULE docs · Standards: "migrations must be reversible"</div>
+      </div>
+      <div class="card">
+        <h2>Ask the planner</h2>
+        <div class="composer"><textarea placeholder="Questions or instructions go to the planner, not the builders…"></textarea></div>
+      </div>
+    </div>
+  </div>`;
+}
+
+// ------------------------------------------------------------------ PR review
+
+function reviewOrder() {
+  const F = [
+    ["high", "src/auth/oauth.ts:88", "State parameter is generated but never checked on callback — CSRF on login.", true],
+    ["med", "src/auth/oauth.ts:131", "Access token logged at debug level.", true],
+    ["med", "src/app/login/page.tsx:40", "Google button renders even when GOOGLE_CLIENT_ID is unset; clicking it 500s (tried it in the browser).", true],
+    ["low", "src/auth/session.ts:12", "Session TTL hard-coded to 30 days; config has SESSION_TTL.", false],
+    ["nit", "README.md:77", "Setup steps mention `npm run auth:seed`, which doesn't exist.", false],
+  ];
+  return `
+  <div class="callout blue row" id="gate-bar" style="margin-bottom:14px">
+    <span><b>◆ Findings ready.</b> Tick the ones to file, edit their wording, pick an outcome. Nothing reaches GitHub until you press Post.</span>
+    <span class="right row">
+      <select class="input"><option>Request changes</option><option>Comment</option><option>Approve</option></select>
+      <a class="btn primary">Post 3 comments to #88</a>
+      <a class="btn" title="Opens a child order on the Fix-PR line that inherits this review's logbook">⚒ Fix these findings</a>
+      <a class="btn ghost">Close review</a>
+    </span>
+  </div>
+  <div class="grid g-main-side" style="grid-template-columns:minmax(0,1fr) 360px">
+    <div class="card" id="findings">
+      <div class="row"><h2 style="margin:0">Findings</h2><span class="small faint">${avatar("reviewer")} Reviewer · ran the branch, logged in with both providers in its browser</span></div>
+      <div style="margin-top:10px">${F.map(([sev, loc, text, on]) => `
+        <div class="check" style="align-items:flex-start">
+          <span class="toggle ${on ? "on" : ""}" style="margin-top:3px"></span>
+          <span class="risk ${sev === "high" ? "high" : sev === "med" ? "med" : "low"}" style="margin-top:2px">${sev.toUpperCase()}</span>
+          <span style="flex:1"><span class="mono small muted">${loc}</span><div>${text}</div></span>
+          <a class="btn sm ghost">Edit</a>
+        </div>`).join("")}</div>
+      <hr>
+      <h3>Summary (goes in the review body)</h3>
+      <div class="small muted" style="margin-top:4px">OAuth works end to end for GitHub. Blocking: the callback doesn't verify <code>state</code>. Two smaller issues around secrets and an unset provider.</div>
+    </div>
+    <div>
+      <div class="card"><h2>The pull request</h2>
+        <dl class="kv small"><dt>PR</dt><dd>agora#88 · @mira · 14 files +612 −40</dd><dt>CI</dt><dd><span style="color:var(--green)">✓ passing</span></dd><dt>Discussion</dt><dd>6 comments read (re-read on demand)</dd><dt>Workspace</dt><dd>Read-only worktree · <span class="mono">gh</span> logged out · push refused</dd></dl>
+      </div>
+      ${verifyCardReview()}
+    </div>
+  </div>`;
+}
+
+function verifyCardReview() {
+  return `<div class="card" id="verify-card"><h2>What the reviewer ran</h2>
+    <div class="check"><span class="ok">✓</span>npm run ci <span class="right faint small">pass</span></div>
+    <div class="check"><span class="ok">✓</span>Login with GitHub (browser) <span class="right faint small">works</span></div>
+    <div class="check"><span class="no">✕</span>Login with Google, no client id <span class="right faint small">500</span></div>
+    <div class="check"><span class="no">✕</span>Forged callback with wrong state <span class="right faint small">accepted</span></div>
+  </div>`;
+}
+
+// ------------------------------------------------------------------ anything else
+
+function genericOrder() {
+  const s = STATIONS.find(x => x.key === o.station);
+  return `
+  <div class="grid g-main-side">
+    <div class="card" id="traveler">
+      <h2>Traveler</h2>
+      <div class="muted">Currently at <b>${s.name}</b>${o.state === "running" ? ` — ${avatar(o.agent)} ${AGENTS[o.agent].role} working (${o.progress || 50}%)` : o.state === "stopped" ? ` — <span style="color:var(--red)">stopped (andon)</span>` : o.state === "waiting" ? " — waiting on you" : " — queued"}.</div>
+      ${o.batch ? `<h3 style="margin-top:12px">Parallel tasks</h3>${o.batch.map(b => `<div class="check"><span class="dot green pulse"></span>${b}<span class="right">${avatar("builder")}</span></div>`).join("")}` : ""}
+      <div class="log" style="margin-top:12px">
+        <div class="ev"><span class="t">—</span><span class="who">source</span><span class="what">${o.src}</span></div>
+        <div class="ev"><span class="t">—</span><span class="who">Tr triage</span><span class="what">${o.type} · routed to ${ln.name}</span></div>
+        ${o.note ? `<div class="ev"><span class="t">now</span><span class="who">${AGENTS[o.agent].short} ${o.agent}</span><span class="what">${o.note}</span></div>` : ""}
+      </div>
+    </div>
+    <div>${["qc", "ship", "watch"].includes(o.station) ? verifyCard() : `<div class="card" id="verify-card"><h2>Verification</h2><div class="muted small">Not reached yet. This line will run: ${ln.stations.filter(x => /Verify/.test(x.n)).map(x => x.d).join("; ") || "CI"}.</div></div>`}</div>
+  </div>`;
+}
+</script>
+</body>
+</html>

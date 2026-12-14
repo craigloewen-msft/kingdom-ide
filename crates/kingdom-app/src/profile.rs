@@ -1,13 +1,13 @@
-//! The King's own profile: everything Kingdom records about itself, kept once
-//! per user rather than once per checkout.
+//! The user's own profile: everything the factory records about itself, kept
+//! once per user rather than once per checkout.
 //!
 //! Server-only.
 //!
 //! ```text
-//! ~/.kingdom/
-//!   settings.json               durable IDE settings: the last kingdom opened,
-//!                               and the model, effort and isolation last chosen
-//!   services.toml               shared resources the King keeps for every project
+//! ~/.factory/
+//!   settings.json               durable settings: the last folder opened, the
+//!                               model, effort, isolation and project filter
+//!   services.toml               shared resources the user keeps for every project
 //!   kingdoms/<key>/
 //!     kingdom.json              which root this folder is for
 //!     plans/<id>.json           (see `store.rs`)
@@ -17,24 +17,25 @@
 //!   realms/<name>/              proving grounds (see `mock.rs`)
 //! ```
 //!
-//! `services.toml` is at the top rather than in a kingdom's folder because a
-//! host-level shared resource is offered to every kingdom the King opens --
+//! The profile used to live at `~/.kingdom`. [`migrate_home`] moves it once,
+//! leaves a symlink behind for anything still holding the old path, and
+//! re-keys the records whose root lived inside it. Every `FACTORY_*` setting
+//! still reads its older `KINGDOM_*` name as a fallback -- see [`env`].
+//!
+//! `services.toml` is at the top rather than in a folder's drawer because a
+//! host-level shared resource is offered to every folder the user opens --
 //! that is exactly what distinguishes it from one a project declares. See
 //! `crate::services::Scope`.
 //!
-//! **Why out of the kingdom root.** Two reasons, and they pull the same way.
-//! Which folder the King last opened is the one fact that cannot be read from
-//! inside a kingdom he has not opened yet, so it has nowhere else to live. And
-//! a plan record is not the project's business: writing it into the user's dev
-//! folder makes his repositories carry our bookkeeping, and made *where the
-//! server was launched from* decide which proving grounds existed.
+//! **Why out of the opened root.** Which folder was last opened is the one fact
+//! that cannot be read from inside a folder not yet opened, so it has nowhere
+//! else to live. And a plan record is not the project's business: writing it
+//! into the user's dev folder makes his repositories carry our bookkeeping.
 //!
-//! **What stays behind.** A plan's worktree, at `<city>/.kingdom/<uuid>`, and
-//! the draft inside it. Those are a checkout of *that* repository, derived and
-//! disposable; the paths are named in the system prompt and resolved by each
-//! plan's `Sandbox`. The two `.kingdom` directories used to be a collision worth
-//! warning about. Now they are a division: derived state in the repo, durable
-//! state here.
+//! **What stays behind.** A plan's worktree, at `<project>/.kingdom/<uuid>`,
+//! and the draft inside it. Those are a checkout of *that* repository, derived
+//! and disposable; the paths are named in the system prompt and resolved by
+//! each plan's `Sandbox`.
 //!
 //! Every write is failure-tolerant, in the style `store.rs` set. A profile that
 //! cannot be written costs persistence, never the open.
@@ -43,23 +44,180 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Overrides the profile location. Set in a rehearsal session, and by tests.
-pub const HOME_VAR: &str = "KINGDOM_HOME";
+pub const HOME_VAR: &str = "FACTORY_HOME";
 
-/// The profile root: `$KINGDOM_HOME`, else `~/.kingdom`.
+/// What every setting was called before the factory, still read as a fallback.
+pub const LEGACY_PREFIX: &str = "KINGDOM_";
+
+/// Reads a setting from the environment: `FACTORY_<name>`, else the older
+/// `KINGDOM_<name>`.
+///
+/// One function, so no setting can be renamed in one place and still read by
+/// its old name in another.
+pub fn env(name: &str) -> Option<String> {
+    pick_env(name, |key| std::env::var(key).ok())
+}
+
+/// [`env`] over any source, so the precedence is testable without touching the
+/// process environment.
+fn pick_env(name: &str, read: impl Fn(&str) -> Option<String>) -> Option<String> {
+    read(&format!("FACTORY_{name}")).or_else(|| read(&format!("{LEGACY_PREFIX}{name}")))
+}
+
+/// The profile root: `$FACTORY_HOME` (or `$KINGDOM_HOME`), else `~/.factory`.
 pub fn home() -> PathBuf {
     #[cfg(test)]
     if let Some(p) = test_home() {
         return p;
     }
 
-    if let Ok(p) = std::env::var(HOME_VAR) {
+    if let Some(p) = env("HOME") {
         if !p.trim().is_empty() {
             return PathBuf::from(p.trim());
         }
     }
 
-    let home = std::env::var("HOME").unwrap_or_default();
-    PathBuf::from(home).join(".kingdom")
+    default_home(&user_home())
+}
+
+/// The user's own home directory.
+pub fn user_home() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_default())
+}
+
+/// Where the profile lives when nothing overrides it.
+pub fn default_home(user: &Path) -> PathBuf {
+    user.join(".factory")
+}
+
+/// Whether the profile location was set explicitly, in which case there is
+/// nothing to migrate: the user chose where it lives.
+pub fn home_is_overridden() -> bool {
+    env("HOME").is_some_and(|p| !p.trim().is_empty())
+}
+
+/// Moves a profile from `~/.kingdom` to `~/.factory`, once.
+///
+/// **Moves, and leaves a symlink.** A copy would double a profile that holds
+/// whole proving-ground repositories, and those repositories' worktrees record
+/// absolute paths into the old location. The symlink keeps every such path
+/// resolving, so an older build run by accident still finds its state too.
+///
+/// **Re-keys what lived inside.** A drawer's key is a hash of its root's
+/// resolved path, and a proving ground's root was under `~/.kingdom/realms`.
+/// Through the symlink that root now resolves under `~/.factory`, which would
+/// hash to a new, empty drawer and strand its plans. So every drawer whose root
+/// was inside the old profile is renamed to its new key, and every recorded
+/// path inside the old profile is rewritten to the new one.
+///
+/// Guarded on `~/.factory` being absent, so it runs at most once and can never
+/// overwrite anything written since. `user` is a parameter rather than read
+/// from the environment so a test can hand it a temporary home.
+///
+/// Returns a line to print when something was moved.
+pub fn migrate_home(user: &Path) -> Option<String> {
+    let old = user.join(".kingdom");
+    let new = default_home(user);
+    if new.exists() || old.is_symlink() || !old.is_dir() {
+        return None;
+    }
+
+    let old_resolved = resolved(&old);
+    if let Err(e) = std::fs::rename(&old, &new) {
+        leptos::logging::warn!("could not move {} to {}: {e}", old.display(), new.display());
+        return None;
+    }
+    #[cfg(unix)]
+    if let Err(e) = std::os::unix::fs::symlink(".factory", &old) {
+        leptos::logging::warn!("could not leave a link at {}: {e}", old.display());
+    }
+
+    let new_resolved = resolved(&new);
+    let rekeyed = rewrite_paths(&new, &old_resolved, &new_resolved);
+
+    Some(format!(
+        "Moved your profile from {} to {}{}. The old path still works.",
+        old.display(),
+        new.display(),
+        if rekeyed > 0 {
+            format!(" and re-keyed {rekeyed} folder(s) that lived inside it")
+        } else {
+            String::new()
+        }
+    ))
+}
+
+/// Rewrites every recorded path under `from` to the same path under `to`, and
+/// renames each drawer whose root moved. Returns how many drawers moved.
+fn rewrite_paths(profile: &Path, from: &Path, to: &Path) -> usize {
+    // Paths are rewritten as they appear in JSON, so a value is replaced only
+    // where it is a whole path prefix and never inside an unrelated string.
+    let quoted = |p: &Path| {
+        let s = serde_json::to_string(&p.to_string_lossy()).unwrap_or_default();
+        s.trim_end_matches('"').to_string()
+    };
+    let (from_q, to_q) = (quoted(from), quoted(to));
+    let rewrite = |file: &Path| {
+        if let Ok(text) = std::fs::read_to_string(file) {
+            let exact = format!("{from_q}\"");
+            let nested = format!("{from_q}/");
+            if text.contains(&exact) || text.contains(&nested) {
+                let out = text
+                    .replace(&exact, &format!("{to_q}\""))
+                    .replace(&nested, &format!("{to_q}/"));
+                let _ = std::fs::write(file, out);
+            }
+        }
+    };
+
+    rewrite(&profile.join("settings.json"));
+
+    let drawers = profile.join("kingdoms");
+    let Ok(entries) = std::fs::read_dir(&drawers) else {
+        return 0;
+    };
+    let mut moved = 0;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        for file in walk_json(&dir) {
+            rewrite(&file);
+        }
+        let Some(root) = std::fs::read_to_string(dir.join("kingdom.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| v.get("root")?.as_str().map(PathBuf::from))
+        else {
+            continue;
+        };
+        if !root.starts_with(to) {
+            continue;
+        }
+        let target = drawers.join(key_for(&root));
+        if target != dir && !target.exists() && std::fs::rename(&dir, &target).is_ok() {
+            moved += 1;
+        }
+    }
+    moved
+}
+
+/// Every `.json` file under `dir`.
+fn walk_json(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(walk_json(&path));
+        } else if path.extension().is_some_and(|e| e == "json") {
+            out.push(path);
+        }
+    }
+    out
 }
 
 /// Where this kingdom's records are kept.
@@ -147,6 +305,10 @@ pub struct Settings {
     /// "the cheapest that will do" -- see `llm::catalogue::browser_tester_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_model: Option<String>,
+    /// The project filter last chosen, by project id. Absent or empty means
+    /// every project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 fn settings_path() -> PathBuf {
@@ -201,6 +363,7 @@ pub fn preferences() -> crate::api::Preferences {
         model: s.model.filter(|m| !m.trim().is_empty()),
         effort: s.effort.filter(|e| !e.trim().is_empty()),
         isolation: s.isolation,
+        project: s.project,
     }
 }
 
@@ -210,14 +373,18 @@ pub fn remember_preferences(p: &crate::api::Preferences) -> std::io::Result<()> 
     s.model = p.model.clone();
     s.effort = p.effort.clone();
     s.isolation = p.isolation;
+    // `None` is "not said", so a caller that knows nothing of the filter does
+    // not clear it; an empty string is "every project".
+    if let Some(project) = &p.project {
+        s.project = (!project.is_empty()).then(|| project.clone());
+    }
     save_settings(&s)
 }
 
-/// The model the King chose for browser tests: `KINGDOM_BROWSER_MODEL` first,
-/// then his saved setting. `None` leaves the choice to the catalogue.
+/// The model chosen for browser tests: `FACTORY_BROWSER_MODEL` first, then the
+/// saved setting. `None` leaves the choice to the catalogue.
 pub fn browser_model() -> Option<String> {
-    std::env::var("KINGDOM_BROWSER_MODEL")
-        .ok()
+    env("BROWSER_MODEL")
         .or_else(|| settings().browser_model)
         .map(|m| m.trim().to_string())
         .filter(|m| !m.is_empty())
@@ -445,6 +612,7 @@ mod tests {
             model: Some("copilot/claude-opus-5".into()),
             effort: Some("high".into()),
             isolation: Some(kingdom_core::Isolation::Isolated),
+            project: Some("agora".into()),
         };
         remember_preferences(&chosen).unwrap();
 
@@ -526,5 +694,84 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
 
         assert_eq!(migrate(&root), None);
+    }
+
+    /// The new name wins, and the old one still works on its own.
+    #[test]
+    fn a_setting_reads_its_factory_name_before_its_kingdom_name() {
+        let both = |key: &str| match key {
+            "FACTORY_MODEL" => Some("copilot/x".to_string()),
+            "KINGDOM_MODEL" => Some("mock".to_string()),
+            _ => None,
+        };
+        assert_eq!(pick_env("MODEL", both).as_deref(), Some("copilot/x"));
+
+        let legacy = |key: &str| (key == "KINGDOM_MODEL").then(|| "mock".to_string());
+        assert_eq!(pick_env("MODEL", legacy).as_deref(), Some("mock"));
+        assert_eq!(pick_env("MODEL", |_| None), None);
+    }
+
+    /// An existing `~/.kingdom` loads unchanged after the move: its settings,
+    /// and a proving ground's records under the key its new root hashes to.
+    #[test]
+    fn an_old_profile_moves_to_the_factory_and_keeps_its_records() {
+        let user = tempfile::tempdir().unwrap();
+        let user = user.path().canonicalize().unwrap();
+        let old = user.join(".kingdom");
+
+        // A proving ground inside the old profile, and an ordinary folder
+        // outside it, each with a drawer and one plan.
+        let realm = old.join("realms/mirror");
+        let outside = user.join("dev");
+        std::fs::create_dir_all(&realm).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        for root in [&realm, &outside] {
+            let drawer = old.join("kingdoms").join(key_for(root));
+            std::fs::create_dir_all(drawer.join("plans")).unwrap();
+            let root_json = serde_json::to_string(&root.to_string_lossy()).unwrap();
+            std::fs::write(
+                drawer.join("kingdom.json"),
+                format!("{{\"root\": {root_json}}}"),
+            )
+            .unwrap();
+            std::fs::write(
+                drawer.join("plans/p.json"),
+                format!(
+                    "{{\"workspace\": {}}}",
+                    serde_json::to_string(&root.join("a/.kingdom/p").to_string_lossy()).unwrap()
+                ),
+            )
+            .unwrap();
+        }
+        let settings =
+            serde_json::json!({ "last_kingdom": realm.to_string_lossy(), "model": "mock" });
+        std::fs::write(old.join("settings.json"), settings.to_string()).unwrap();
+
+        let line = migrate_home(&user).expect("there was something to move");
+        assert!(line.contains("re-keyed 1"), "{line}");
+
+        let new = user.join(".factory");
+        let new_realm = new.join("realms/mirror");
+        assert!(old.is_symlink(), "the old path is left as a link");
+        assert_eq!(resolved(&old.join("realms/mirror")), new_realm);
+
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(new.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["last_kingdom"], new_realm.to_string_lossy().as_ref());
+        assert_eq!(saved["model"], "mock", "other settings are untouched");
+
+        let realm_drawer = new.join("kingdoms").join(key_for(&new_realm));
+        let plan = std::fs::read_to_string(realm_drawer.join("plans/p.json")).unwrap();
+        assert!(plan.contains(&*new_realm.to_string_lossy()), "{plan}");
+
+        let outside_drawer = new.join("kingdoms").join(key_for(&outside));
+        let plan = std::fs::read_to_string(outside_drawer.join("plans/p.json")).unwrap();
+        assert!(
+            plan.contains(&*outside.to_string_lossy()),
+            "a folder outside is left alone: {plan}"
+        );
+
+        assert_eq!(migrate_home(&user), None, "it runs once");
     }
 }

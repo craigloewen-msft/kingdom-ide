@@ -56,7 +56,7 @@ pub fn starter_plans(cities: &[City]) -> Vec<Plan> {
         );
         plan.title = format!("{} of {}", plan_title(i), city.name);
         plan.summary = match status {
-            PlanStatus::Failed => format!("The court could not reach a model for {}.", city.name),
+            PlanStatus::Failed => format!("The agent could not reach a model for {}.", city.name),
             _ => format!("Proposes structural changes to {}.", city.name),
         };
         plan.status = status;
@@ -65,7 +65,7 @@ pub fn starter_plans(cities: &[City]) -> Vec<Plan> {
             _ => plan.say(Speaker::Assistant, plan.summary.clone()),
         }
         // A plan mid-draft is the one state that carries a `working_on`, and it
-        // is what puts a crane over the city on the map.
+        // is what shows it as working on the floor.
         if status == PlanStatus::Drafting {
             plan.working_on = Some(format!("Reading {} to draft a plan", city.name));
         }
@@ -152,7 +152,7 @@ pub fn starter_plans(cities: &[City]) -> Vec<Plan> {
              ## What I am assuming\n\n\
              That mtime is trustworthy here. I have *not* checked what happens on a \
              network mount.\n\n\
-             (Placeholder court \u{2014} no real work was done.)",
+             (Placeholder agent \u{2014} no real work was done.)",
             first.name
         ),
     );

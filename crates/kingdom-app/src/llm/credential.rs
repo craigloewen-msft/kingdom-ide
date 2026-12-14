@@ -35,7 +35,7 @@ pub enum Source {
 impl Source {
     pub fn describe(&self) -> String {
         match self {
-            Source::PlainKey => "KINGDOM_API_KEY".to_string(),
+            Source::PlainKey => "FACTORY_API_KEY".to_string(),
             Source::Helper(cmd) => format!("`{cmd}`"),
         }
     }
@@ -75,14 +75,14 @@ static CACHE: Mutex<Option<(String, Source, Instant)>> = Mutex::new(None);
 /// Copilot provider works with no configuration beyond choosing it.
 pub async fn resolve(default_helper: Option<&str>) -> Result<Credential, CredentialError> {
     // A plain key wins, and short-circuits before any subprocess is spawned.
-    if let Some(key) = non_empty_env("KINGDOM_API_KEY") {
+    if let Some(key) = non_empty_env("API_KEY") {
         return Ok(Credential {
             token: key,
             source: Source::PlainKey,
         });
     }
 
-    let command = non_empty_env("KINGDOM_API_KEY_HELPER")
+    let command = non_empty_env("API_KEY_HELPER")
         .or_else(|| default_helper.map(str::to_string))
         .ok_or(CredentialError::NotConfigured)?;
 
@@ -160,16 +160,15 @@ fn cached_for(command: &str) -> Option<Credential> {
 }
 
 fn ttl() -> Duration {
-    std::env::var("KINGDOM_API_KEY_HELPER_TTL_MS")
-        .ok()
+    crate::profile::env("API_KEY_HELPER_TTL_MS")
         .and_then(|s| s.parse::<u64>().ok())
         .map(Duration::from_millis)
         .unwrap_or(DEFAULT_TTL)
 }
 
+/// A setting by its name without the prefix; see [`crate::profile::env`].
 fn non_empty_env(key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
+    crate::profile::env(key)
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
 }

@@ -23,7 +23,7 @@ On WSL, install [wslc-remote](https://github.com/craigloewen-msft/WSLc-remote),
 run `wslc _check`, and put this in `.kingdom.env`:
 
 ```dotenv
-KINGDOM_CONTAINER_RUNTIME=wslc
+FACTORY_CONTAINER_RUNTIME=wslc
 ```
 
 Declarations still use `type = "docker"` and ordinary image and volume names.
@@ -184,7 +184,7 @@ manifest declaring only folders raises nothing and is not reference-counted.
 
 You rarely need to write these by hand. The isolation panel's **Files** tab
 lists folders built from your own `PATH`, with a checkbox each, and ticking one
-writes the block into `$KINGDOM_HOME/services.toml`. Always your profile:
+writes the block into `$FACTORY_HOME/services.toml`. Always your profile:
 `~/.cargo` is where cargo lives whatever project you are on, and writing your
 home directory's layout into a committed manifest would put it in somebody
 else's repository. An offer names every folder its tool needs, not just the one
@@ -244,7 +244,7 @@ everything else follows from it.
 
 | | One project | The whole machine |
 |---|---|---|
-| Declared in | `<project>/.kingdom/services.toml` | `~/.kingdom/services.toml` |
+| Declared in | `<project>/.kingdom/services.toml` | `~/.factory/services.toml` |
 | Committed? | **Yes** — it travels with the repository | No — it is your machine's business |
 | Reached by | every plan working on that project | every plan on every project you open |
 | Stopped when | the last plan on that project is done | the last plan **anywhere** is done |
@@ -254,11 +254,11 @@ Use **one project** for something the project genuinely needs in order to run �
 its own database. It is a fact about the project, so every clone gets the same
 one. Use **the whole machine** for something that is yours rather than any
 project's — one Redis you keep around, a local S3 stand-in. It lives in your
-profile (`$KINGDOM_HOME`, default `~/.kingdom`), so it is never committed.
+profile (`$FACTORY_HOME`, default `~/.factory`), so it is never committed.
 
 ```mermaid
 flowchart TD
-  H["~/.kingdom/services.toml<br/>the whole machine"]
+  H["~/.factory/services.toml<br/>the whole machine"]
   S["shopfront/.kingdom/services.toml"]
   L["ledger/.kingdom/services.toml"]
   H --> C["redis · kingdom-host-cache"]

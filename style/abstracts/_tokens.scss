@@ -1,8 +1,7 @@
 // Design tokens — the whole palette, in one place, emitting nothing on its own.
 //
-// Dark, map-first, deliberately restrained. The map is the hero; chrome sits
-// back so that colour on screen almost always means something (an agent's
-// state, a stack's banner, a contended resource).
+// Dark and deliberately restrained: chrome sits back so that colour on screen
+// almost always means something (a unit's state, a stop, a contended resource).
 //
 // The palette is held as a *map* rather than loose variables so that
 // `base/_reset.scss` can mechanically emit each entry as a CSS custom
@@ -12,22 +11,44 @@
 @use "sass:map";
 
 $palette: (
-  // Surfaces, darkest first.
-  "void":        #070b14,
-  "deep":        #0b1120,
-  "panel":       #0f172a,
-  "panel-2":     #16203a,
-  "edge":        #1e293b,
-  "edge-bright": #2d3d5c,
+  // Surfaces, darkest first. Industrial dark: a slate floor that sits back so
+  // colour on screen almost always means a state.
+  "void":        #0b0f14,
+  "deep":        #0b0f14,
+  "bg":          #0b0f14,
+  "panel":       #121820,
+  "panel-2":     #18202a,
+  "panel-3":     #1f2935,
+  "edge":        #2a3542,
+  "edge-bright": #3a4757,
+  "line":        #2a3542,
+  "line-soft":   #1e2731,
 
   // Text.
-  "ink":         #e2e8f0,
-  "ink-dim":     #94a3b8,
-  "ink-faint":   #64748b,
+  "ink":         #dbe3ec,
+  "ink-dim":     #8a98a8,
+  "ink-faint":   #5d6b7a,
+  "text":        #dbe3ec,
+  "muted":       #8a98a8,
+  "faint":       #5d6b7a,
 
-  // The crown.
-  "gold":        #d4af37,
-  "gold-dim":    #8a7327,
+  // Safety amber: the operator's attention. `gold` is kept as its old name so
+  // the older component partials need no edit.
+  "gold":        #f5b301,
+  "gold-dim":    #9a7408,
+  "amber":       #f5b301,
+  "amber-soft":  rgba(245, 179, 1, 0.12),
+
+  // Andon colours.
+  "green":       #2fbf71,
+  "green-soft":  rgba(47, 191, 113, 0.13),
+  "red":         #ef4f4f,
+  "red-soft":    rgba(239, 79, 79, 0.13),
+  "blue":        #4aa3ff,
+  "blue-soft":   rgba(74, 163, 255, 0.13),
+  "violet":      #a879ff,
+  "violet-soft": rgba(168, 121, 255, 0.13),
+  "cyan":        #3fd0d4,
 
   // Plan status. These must stay in step with `PlanStatus::color` in
   // kingdom-core, which returns the same hexes to SVG attributes the browser
@@ -115,71 +136,6 @@ $statuses: (
   // Gold because that is already the question's colour in the chamber, and
   // because gold is the King's own: it means *your* move.
   "asking":   $gold,
-);
-
-// The land the realm stands on, shore to peak.
-//
-// Terrain is deliberately DECORATION and is held to decoration's rules. The
-// elevation field means nothing -- it is noise -- so it earns its place only as
-// substrate: it exists so the things that *do* carry meaning (a gilded roof, a
-// blocked plan, a contended port) read as objects standing in a place rather
-// than as marks on a backdrop.
-//
-// Hence these are deliberately NOT in `$palette`. Every entry there is a colour
-// that means something, and putting land tones beside them would invite a
-// future change to reach for one where a signal was wanted. They live here as a
-// closed set of desaturated slates, none of which may approach the saturation
-// of a `Ward::tint()` or a status colour. If the terrain ever competes with a
-// signal for attention, the terrain is wrong.
-//
-// Ordered shore -> highland, indexed by the band number `Land` emits.
-$terrain: (
-  #17253c,
-  #1b2b45,
-  #20324e,
-  #253a58,
-  #2b4363,
-);
-
-// Shorelines and contour edges.
-$terrain-edge: #24405f;
-
-// Roads: a dark casing under a lighter metalled surface.
-$road-casing:  #0e1728;
-$road-surface: #46587c;
-
-// Syntax colour, keyed by the suffix `Token::css_suffix` emits.
-//
-// Deliberately NOT in `$palette`, for exactly the reason `$terrain` is not:
-// every entry there is a *signal* about agents and work, and a future change
-// reaching into this set for one would say something it did not mean. These
-// belong to the inside of a file, where the only question is "what kind of code
-// is this?".
-//
-// Held well below the saturation of a status colour or a `Language::tint`, and
-// that restraint is the rule rather than a preference. The source panel sits
-// beside the map and the review drawer, where green means an agent is working
-// and gold means the King's move -- so a keyword bright enough to compete with
-// those would spend attention this product exists to protect. Colour here is
-// meant to be read *within* the file at a glance and to disappear the moment
-// the King looks away from it.
-//
-// `plain` is `$ink` itself, so the ordinary case is exactly the single colour
-// the panel showed before highlighting existed, and everything else is a
-// departure from it.
-$syntax: (
-  "plain":    $ink,
-  // The one that must recede: prose the compiler ignores, dimmed nearly to the
-  // faintest ink so code stands out of a heavily-commented file (which, in this
-  // repository, is every file).
-  "comment":  #5a6b87,
-  // Sage rather than a true green, and low enough in saturation that it cannot
-  // be mistaken for the working green at a glance.
-  "string":   #94b8a1,
-  "number":   #c2a173,
-  "keyword":  #a893cf,
-  "function": #7ea6d4,
-  "type":     #6faaa4,
 );
 
 $radius: 8px;

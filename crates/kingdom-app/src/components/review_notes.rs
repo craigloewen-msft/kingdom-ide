@@ -186,7 +186,7 @@ pub fn ReviewMargin(
 
                 <button
                     class="note-send"
-                    title="Send this review for the court to act on"
+                    title="Send this review for the agent to act on"
                     disabled=move || sending.get()
                     on:click=move |_| on_send.run(())
                 >

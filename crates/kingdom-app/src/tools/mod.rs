@@ -917,6 +917,16 @@ fn kingdom_environment(shop: &Sandbox) -> Vec<(String, String)> {
                 .display()
                 .to_string(),
         ),
+        ("FACTORY_MODEL".to_string(), "mock".to_string()),
+        // An older checkout reads only the old names.
+        (
+            format!("{}HOME", crate::profile::LEGACY_PREFIX),
+            shop.root()
+                .join(".kingdom")
+                .join("profile")
+                .display()
+                .to_string(),
+        ),
         ("KINGDOM_MODEL".to_string(), "mock".to_string()),
     ]
 }
@@ -1115,7 +1125,7 @@ mod tests {
         assert!(
             environment
                 .iter()
-                .any(|(key, value)| key == "KINGDOM_MODEL" && value == "mock"),
+                .any(|(key, value)| key == "FACTORY_MODEL" && value == "mock"),
             "a rehearsal must not open on a model that costs the King money"
         );
     }

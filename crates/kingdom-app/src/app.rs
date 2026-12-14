@@ -1,16 +1,12 @@
 //! The application shell and root component.
 
 use crate::api::{get_kingdom, open_kingdom};
-use crate::components::{Conversation, PromptBar, PullRequestsView, SharedResourcesView, Sidebar};
-use kingdom_citymap::map::MapPresence;
-use kingdom_citymap::CityMap;
-use kingdom_core::{
-    Attention, CityActivity, CityId, Isolation, Kingdom, ModelChoice, Plan, WorkspaceMode,
-};
+use crate::components::factory::{Floor, Shell, Upcoming};
+use crate::components::{Conversation, PullRequestsView, SharedResourcesView};
+use kingdom_core::{Attention, CityId, Isolation, Kingdom, ModelChoice, Plan, WorkspaceMode};
 use leptos::prelude::*;
 use leptos_meta::{provide_meta_context, MetaTags, Stylesheet, Title};
-use leptos_router::components::{Outlet, ParentRoute, Route, Router, Routes};
-use leptos_router::hooks::use_location;
+use leptos_router::components::{ParentRoute, Redirect, Route, Router, Routes};
 use leptos_router::path;
 
 /// The HTML document shell wrapped around the app during SSR.
@@ -32,54 +28,11 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
     }
 }
 
-/// Width the rail opens at, and the width a double-click on the resizer
-/// returns it to.
-pub const DEFAULT_SIDEBAR_WIDTH: f64 = 290.0;
-
-/// Width the files rail opens at. Narrower than the cities rail by default and
-/// capped lower (see `city_rail.rs`): a tree of names needs less room than a
-/// rail of titles and badges, and neither column may become the widest thing on
-/// screen.
+/// Width the changes rail beside a work order's logbook opens at.
 ///
-/// The rail itself lives inside the chamber rather than in this grid -- it
-/// belongs to a conversation -- but the width is remembered here so it survives
-/// moving between plans. See [`KingdomState::tree_width`].
-pub const DEFAULT_TREE_WIDTH: f64 = 240.0;
-
-/// How tall the map pane at the foot of the cities rail opens.
-///
-/// Enough to read a town's shape and see which of them are alight, without
-/// taking the rail over from the list of plans it exists for. The registry
-/// above takes whatever is left, so this is the only number behind the split.
-pub const DEFAULT_MAP_HEIGHT: f64 = 260.0;
-
-/// What the rail collapses *to*. Never zero: the rail is this app's entire
-/// navigation, so a collapsed one that could not be reopened would be a dead
-/// end. The strip is wide enough to hold the button that brings it back.
-pub const COLLAPSED_RAIL_WIDTH: f64 = 34.0;
-
-/// Below this window width the cities rail folds itself away.
-///
-/// A plan's chamber can be asking for four columns at once -- the cities rail,
-/// the files rail, the transcript and a focused panel -- and the first of those
-/// is the one the King is *least* likely to be reading while he reviews a diff.
-/// So it is the one that yields. 1250 is where the transcript stops having room
-/// to be a conversation once a panel is open beside it.
-#[cfg(feature = "hydrate")]
-const RAIL_FOLDS_BELOW: f64 = 1250.0;
-
-/// The window's current width, or a width nothing folds at if it cannot be read.
-#[cfg(feature = "hydrate")]
-fn window_width() -> f64 {
-    web_sys::window()
-        .and_then(|w| w.inner_width().ok())
-        .and_then(|w| w.as_f64())
-        .unwrap_or(f64::MAX)
-}
-
-/// Where the rail's collapsed state is remembered between visits.
-#[cfg(feature = "hydrate")]
-const RAIL_COLLAPSED_KEY: &str = "kingdom.rail_collapsed";
+/// Remembered here rather than in the logbook so a width that was dragged
+/// survives moving between orders. See [`KingdomState::changes_width`].
+pub const DEFAULT_CHANGES_WIDTH: f64 = 240.0;
 
 /// Where the last-used model and effort are remembered between visits.
 #[cfg(feature = "hydrate")]
@@ -108,48 +61,16 @@ const ISOLATION_KEY: &str = "kingdom.network";
 pub struct KingdomState {
     /// The kingdom as last loaded from the server.
     pub kingdom: RwSignal<Kingdom>,
-    /// The city the user has selected, if any. Highlighted on the map and
-    /// used as the target for a new prompt.
+    /// The city the user has selected, if any. Used as the target for a new prompt.
     pub selected: RwSignal<Option<CityId>>,
-    /// Current width of the left rail, in pixels. Driven by the resizer.
-    pub sidebar_width: RwSignal<f64>,
-    /// Current width of the files rail, in pixels. Driven by its own resizer.
+    /// The project filter: `None` shows every project.
     ///
-    /// The rail is part of a plan's chamber, not of the throne room, so nothing
-    /// outside a conversation reads this. It lives here anyway rather than as a
-    /// local signal in the chamber, because a width the King dragged should not
-    /// reset every time he opens a different plan.
-    pub tree_width: RwSignal<f64>,
-    /// How tall the map pane at the foot of the cities rail is, in pixels.
-    ///
-    /// Lives here rather than in `sidebar.rs` for the reason `tree_width` does
-    /// -- a height the King dragged must survive moving between plans -- and
-    /// for a second one: [`ThroneRoom`] reads it too. The map's canvas is not
-    /// *inside* the rail, it is an overlay positioned over it, and this is the
-    /// one number both the rail's empty slot and that overlay are cut from.
-    /// Two numbers would be two rectangles free to disagree.
-    pub map_height: RwSignal<f64>,
-    /// Whether the cities rail is folded away to a strip.
-    ///
-    /// A view preference and nothing more, but it lives here rather than in
-    /// `sidebar.rs` because `ThroneRoom` is what writes the grid track and so
-    /// has to read it.
-    pub rail_collapsed: RwSignal<bool>,
-    /// What the King last *asked* for, as distinct from what the window can
-    /// currently afford.
-    ///
-    /// The two differ because a narrow window folds the rail on its own (see
-    /// `fold_rail_when_cramped`). Keeping the wish apart from the state is what
-    /// lets widening the window restore what he chose, rather than whatever the
-    /// last resize happened to leave behind -- and it is why the automatic fold
-    /// never writes to storage while [`KingdomState::toggle_rail`] always does.
-    pub rail_preference: RwSignal<bool>,
-    /// How wide the window was when he last worked the rail himself, if he has.
-    ///
-    /// The automatic fold defers to a decision made at the width it is looking
-    /// at, so an explicit choice is not undone by the next incidental resize.
-    /// Crossing the threshold is what makes that decision stale.
-    pub rail_decided_at: RwSignal<Option<f64>>,
+    /// Kept in the URL as `?project=` and in the profile -- see
+    /// `components::factory::shell`. While it is set it is also the target
+    /// for new work, which is why setting it writes [`Self::selected`] too.
+    pub project: RwSignal<Option<CityId>>,
+    /// Current width of the changes rail beside a work order's logbook.
+    pub changes_width: RwSignal<f64>,
     /// False shows only live plans; true also shows settled history.
     pub show_all_plans: RwSignal<bool>,
     /// Set while a folder scan is in flight.
@@ -180,74 +101,12 @@ pub struct KingdomState {
     /// button is in the composer, not in the picker, and it is Start that sends
     /// this.
     pub mounts: RwSignal<Option<Vec<kingdom_core::services::MountSpec>>>,
-    /// The file the chamber's panel is showing, relative to the plan's city.
-    ///
-    /// Written by the chamber and read by the map, which is why it is here: the
-    /// conversation renders inside the router's outlet and the map is mounted
-    /// outside it, so a shared signal is the only seam between them. Exactly
-    /// what `selected` already is, and it sits beside it for that reason.
-    ///
-    /// `None` when no file is open. The rail's map deliberately does not pull
-    /// back when that happens -- see `CityMap`.
-    pub focus_file: RwSignal<Option<String>>,
-    /// The file the King picked by pressing its building on the rail's map.
-    ///
-    /// [`Self::focus_file`]'s return leg, and it sits beside it for that
-    /// reason: that one carries what the chamber has open *out* to the map, and
-    /// this carries what he pressed on the map *back*. Same seam, same reason
-    /// for being here -- the map is mounted outside the router's outlet (see
-    /// [`ThroneRoom`]) and cannot be handed a chamber's callback.
-    ///
-    /// Written by the map only while it stands in the rail, and only for a file
-    /// of the city the open plan works in. Read by the chamber, which opens the
-    /// file and then **clears this**: it is a message rather than a state, and
-    /// leaving it set would mean the same building could not be pressed twice.
-    pub picked_file: RwSignal<Option<String>>,
-    /// What every live agent in the kingdom is changing, published where the
-    /// map can draw it.
-    ///
-    /// Here for exactly [`Self::focus_file`]'s reason, and it sits beside it for
-    /// that reason: the chamber renders inside the router's outlet, the map is
-    /// mounted outside it (see [`ThroneRoom`]), and a shared signal is the only
-    /// seam between them.
-    ///
-    /// **Several plans rather than one, which is what makes the map answer
-    /// "who".** It used to be the open plan's summary alone, so a city with
-    /// three agents in it drew one agent's work and silently omitted the rest --
-    /// and with one green for every addition there was nothing to tell them
-    /// apart even in principle. Each entry carries its plan, and
-    /// `kingdom_core::palette` turns that into the colours the works are drawn
-    /// in.
-    ///
-    /// **The whole kingdom rather than the selected city**, which is the second
-    /// widening of the same question. Scoped to the selection, this was cleared
-    /// outright whenever no city was selected -- so the map's own screen, where
-    /// there is usually no selection at all, drew no agent's work anywhere. Each
-    /// entry carries its city so the map can stand it in the right town.
-    ///
-    /// Ordered by plan id, which is load-bearing: a banner collision is
-    /// resolved by position, so an unstable order would let two agents swap
-    /// colours between refetches. `api::kingdom_changes` sorts.
-    ///
-    /// Empty when nothing is live, which is what tears the works down.
-    pub works: RwSignal<Vec<kingdom_core::PlanChanges>>,
-    /// What every live agent is connected to, and what each city shares.
-    ///
-    /// The map's half of the second question in `AGENTS.md`. Kept current by
-    /// [`watch_kingdom_network`], and empty when nothing is open and no project
-    /// declares a service -- which is the ordinary state of a dev folder.
-    ///
-    /// Named apart from `network` above deliberately: that one is the *choice*
-    /// of network for the next plan the King opens, a single mode on a chip,
-    /// and this is what the whole kingdom is currently plugged into. Two very
-    /// different questions that the word "network" answers both of.
-    pub plumbing: RwSignal<kingdom_core::KingdomNetwork>,
     /// What each plan wants of the King, as the server last said.
     ///
     /// A cache beside the kingdom rather than a field on `Plan`, and the reason
     /// is which channel carries it. A plan's own transcript answers this too --
     /// [`kingdom_core::Plan::wants_attention`] reads it -- but the transcript
-    /// only arrives on the *chamber's* socket, so a browser sitting on the map
+    /// only arrives on the *chamber's* socket, so a browser sitting on the floor
     /// would never learn that a plan had stopped to ask something. The rail's
     /// socket carries the answer directly.
     ///
@@ -289,12 +148,8 @@ impl KingdomState {
         Self {
             kingdom: RwSignal::new(Kingdom::unopened()),
             selected: RwSignal::new(None),
-            sidebar_width: RwSignal::new(DEFAULT_SIDEBAR_WIDTH),
-            tree_width: RwSignal::new(DEFAULT_TREE_WIDTH),
-            map_height: RwSignal::new(DEFAULT_MAP_HEIGHT),
-            rail_collapsed: RwSignal::new(false),
-            rail_preference: RwSignal::new(false),
-            rail_decided_at: RwSignal::new(None),
+            project: RwSignal::new(None),
+            changes_width: RwSignal::new(DEFAULT_CHANGES_WIDTH),
             show_all_plans: RwSignal::new(false),
             loading: RwSignal::new(false),
             error: RwSignal::new(None),
@@ -302,10 +157,6 @@ impl KingdomState {
             workspace: RwSignal::new(WorkspaceMode::default()),
             isolation: RwSignal::new(Isolation::default()),
             mounts: RwSignal::new(None),
-            focus_file: RwSignal::new(None),
-            picked_file: RwSignal::new(None),
-            works: RwSignal::new(Vec::new()),
-            plumbing: RwSignal::new(kingdom_core::KingdomNetwork::default()),
             attention: RwSignal::new(std::collections::HashMap::new()),
             last_activity: RwSignal::new(std::collections::HashMap::new()),
         }
@@ -394,23 +245,27 @@ impl KingdomState {
                 .and_then(|c| c.effort)
                 .map(|e| e.wire_name().to_string()),
             isolation: Some(self.isolation.get_untracked()),
+            project: Some(
+                self.project
+                    .get_untracked()
+                    .map(|p| p.to_string())
+                    .unwrap_or_default(),
+            ),
         };
         send_preferences(preferences);
     }
 
-    /// Folds the cities rail away, or brings it back, remembering which.
-    ///
-    /// Records the wish, and the width he was at when he made it. Both matter:
-    /// the wish is what a widened window gives back, and the width is what
-    /// stops the automatic fold undoing a rail he deliberately opened on a
-    /// screen too narrow to hold one.
-    pub fn toggle_rail(&self) {
-        let next = !self.rail_collapsed.get_untracked();
-        self.rail_collapsed.set(next);
-        self.rail_preference.set(next);
-        #[cfg(feature = "hydrate")]
-        self.rail_decided_at.set(Some(window_width()));
-        store_rail_collapsed(next);
+    /// Narrows every screen to one project, or widens it back to all of them.
+    pub fn set_project(&self, project: Option<CityId>) {
+        if let Some(p) = &project {
+            self.selected.set(Some(p.clone()));
+        }
+        self.project.set(project);
+    }
+
+    /// Records the current filter in the profile, so the next visit opens on it.
+    pub fn remember_project(&self) {
+        self.save_preferences();
     }
 }
 
@@ -552,7 +407,9 @@ fn send_preferences(preferences: crate::api::Preferences) {
 /// any one browser's storage. Runs after the `localStorage` restores, so the
 /// profile wins when it has something; when it has nothing yet, what this
 /// browser remembered is sent up once so an existing choice carries over.
-fn restore_preferences(choice: RwSignal<Option<ModelChoice>>, isolation: RwSignal<Isolation>) {
+fn restore_preferences(state: KingdomState) {
+    let choice = state.choice;
+    let isolation = state.isolation;
     #[cfg(feature = "hydrate")]
     Effect::new(move |_| {
         leptos::task::spawn_local(async move {
@@ -573,6 +430,7 @@ fn restore_preferences(choice: RwSignal<Option<ModelChoice>>, isolation: RwSigna
                             .and_then(|c| c.effort)
                             .map(|e| e.wire_name().to_string()),
                         isolation: Some(isolation.get_untracked()),
+                        project: None,
                     });
                 }
                 return;
@@ -590,11 +448,17 @@ fn restore_preferences(choice: RwSignal<Option<ModelChoice>>, isolation: RwSigna
                 store_isolation(&mode);
                 isolation.set(mode);
             }
+            // Only when the URL has not already chosen: a deep link wins.
+            if let Some(project) = stored.project.filter(|p| !p.is_empty()) {
+                if state.project.get_untracked().is_none() {
+                    state.set_project(Some(CityId::new(project)));
+                }
+            }
         });
     });
 
     #[cfg(not(feature = "hydrate"))]
-    let _ = (choice, isolation);
+    let _ = (choice, isolation, state);
 }
 
 fn store_isolation(mode: &Isolation) {
@@ -641,297 +505,6 @@ fn store_workspace(mode: &WorkspaceMode) {
     let _ = mode;
 }
 
-/// Restores whether the rail was left folded away, in an effect for the same
-/// reason and in the same place as [`restore_choice`]: reading storage during
-/// rendering would make the server emit markup hydration then disagrees with.
-///
-/// Sets the *preference* as well as the state, because what was stored is what
-/// the King asked for -- and the automatic fold below reads the preference to
-/// know what to give back when the room returns.
-fn restore_rail_collapsed(collapsed: RwSignal<bool>, preference: RwSignal<bool>) {
-    #[cfg(feature = "hydrate")]
-    Effect::new(move |_| {
-        if let Some(stored) =
-            local_storage().and_then(|s| s.get_item(RAIL_COLLAPSED_KEY).ok().flatten())
-        {
-            let wanted = stored == "1";
-            preference.set(wanted);
-            // Only ever folds. A window too narrow to afford the rail has
-            // already folded it by now, and a stored "open" must not override
-            // that -- the fold is about room, and the room has not changed.
-            if wanted {
-                collapsed.set(true);
-            }
-        }
-    });
-
-    #[cfg(not(feature = "hydrate"))]
-    let _ = (collapsed, preference);
-}
-
-fn store_rail_collapsed(collapsed: bool) {
-    #[cfg(feature = "hydrate")]
-    if let Some(storage) = local_storage() {
-        let _ = storage.set_item(RAIL_COLLAPSED_KEY, if collapsed { "1" } else { "0" });
-    }
-
-    #[cfg(not(feature = "hydrate"))]
-    let _ = collapsed;
-}
-
-/// Folds the cities rail away when the window is too narrow to afford it, and
-/// gives it back when the room returns.
-///
-/// A chamber can want four columns at once, and on a laptop there is not room
-/// for all of them. Something has to yield, and the cities rail is the right
-/// one: it is navigation the King has already finished using by the time he is
-/// reading a diff, and it is the only one of the four that can fold to a strip
-/// and still be reopened.
-///
-/// **It never writes to storage.** That is the whole design. The stored flag is
-/// the King's *preference*, and this is a response to the window -- so widening
-/// the window restores whatever he chose rather than whatever the last resize
-/// happened to leave behind. `toggle_rail` still writes, because that is him
-/// deciding, and it updates the preference too -- so a rail he opens on a narrow
-/// screen stays open until the width crosses the threshold again, which is the
-/// honest reading of "he asked for it *here*".
-fn fold_rail_when_cramped(
-    collapsed: RwSignal<bool>,
-    preference: RwSignal<bool>,
-    decided_at: RwSignal<Option<f64>>,
-) {
-    #[cfg(feature = "hydrate")]
-    {
-        use wasm_bindgen::JsCast;
-
-        let apply = move || {
-            let width = window_width();
-            let cramped = width < RAIL_FOLDS_BELOW;
-
-            // A choice the King made on *this* side of the threshold stands.
-            // Without this, opening the rail on a laptop is undone by the very
-            // next resize -- and every window manager sends a flurry of them.
-            // Crossing the threshold is what makes his decision stale, because
-            // that is when the question he answered has genuinely changed.
-            if let Some(at) = decided_at.get_untracked() {
-                if (at < RAIL_FOLDS_BELOW) == cramped {
-                    collapsed.set(preference.get_untracked());
-                    return;
-                }
-                decided_at.set(None);
-            }
-
-            if cramped {
-                collapsed.set(true);
-            } else {
-                // Back to whatever he asked for -- not merely "open", which
-                // would undo a fold he chose himself before the window ever
-                // narrowed.
-                collapsed.set(preference.get_untracked());
-            }
-        };
-
-        // Once on arrival, so a chamber opened on a laptop starts folded rather
-        // than folding itself a moment later.
-        Effect::new(move |_| apply());
-
-        let on_resize = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(apply);
-        if let Some(window) = web_sys::window() {
-            let _ = window
-                .add_event_listener_with_callback("resize", on_resize.as_ref().unchecked_ref());
-        }
-        // Leaked deliberately: the listener lives as long as the app does, and
-        // `App` is never unmounted. Dropping the closure while the listener is
-        // still registered would call freed memory on the next resize.
-        on_resize.forget();
-    }
-
-    #[cfg(not(feature = "hydrate"))]
-    let _ = (collapsed, preference, decided_at);
-}
-
-/// Which cities have agents working in them, derived from the kingdom this
-/// browser already holds.
-///
-/// This replaced a two-second poll of `api::kingdom_activity`, and the change
-/// was forced rather than opportunistic: the poll deliberately stopped whenever
-/// the map was off screen, so the map now standing in the rail beside every
-/// conversation would have shown rings frozen at the moment the King left `/`.
-///
-/// It turns out nothing had to be plumbed. [`Kingdom::activity`] is a pure
-/// method that compiles to wasm, and the browser is already told everything it
-/// needs: the rail's socket carries a [`kingdom_core::PlanPulse`] per plan,
-/// `absorb` writes its `working_on` onto the kingdom, and `Plan::is_busy` is
-/// `working_on.is_some()`. So this is push rather than poll, with no lag, no
-/// request while idle, and one answer on every screen instead of one screen's
-/// answer.
-///
-/// A `Memo` and not a closure, and that is what makes it cheap: it re-runs on
-/// every push, but `CityActivity` derives `PartialEq`, so a run that finds the
-/// same set notifies nobody -- and a transcript entry that changes no city's
-/// busy count therefore does not re-send `SetActivity` to the engine.
-fn kingdom_activity(state: KingdomState) -> Memo<Vec<CityActivity>> {
-    // `with`, not `get`: answering this should not clone every city and every
-    // plan in the kingdom.
-    Memo::new(move |_| state.kingdom.with(Kingdom::activity))
-}
-
-/// Keeps [`KingdomState::works`] current for every live agent in the kingdom.
-///
-/// # Why this is push-driven rather than polled
-///
-/// The rail's socket already carries a `PlanPulse` for every plan whenever it
-/// moves, and `absorb` writes that onto the kingdom this browser holds. So
-/// "has any agent done anything?" is a question already answered locally, for
-/// free, at exactly the moment it changes -- a timer would be both slower and
-/// more expensive. This is the same argument `kingdom_activity` above records
-/// for the working rings, applied to the works.
-///
-/// # Why it is no longer scoped to the selected city
-///
-/// Because scoping it there is what left an unselected city's work undrawn: the
-/// digest below returned `None` with no selection and the effect then *cleared*
-/// the works, so the map's own screen -- where there is usually no selection at
-/// all -- showed no agent's work anywhere. Which town the King has clicked says
-/// where he is looking, not what his agents are doing.
-///
-/// # What it is keyed on
-///
-/// A digest -- each live plan's id and `working_on` -- rather than the kingdom
-/// itself. The kingdom signal is re-set wholesale on every push, including
-/// pushes about transcript entries that touched no file, and refetching every
-/// worktree's git state for those would be a request per round of every turn in
-/// the kingdom. A `Memo` over a small `PartialEq` value means the fetch runs
-/// when an agent actually did something.
-///
-/// The guard is `fetching`, the same shape `review_drawer::fetch_changes` uses
-/// and for its reason: an answer that arrives while one is in flight is dropped
-/// rather than queued, because the next pulse will ask again in a moment and
-/// two overlapping answers could land out of order.
-fn watch_kingdom_works(state: KingdomState) {
-    // What would make the answer different. `working_on` is in here because it
-    // moves on every deed, which is the cheapest honest proxy for "this agent
-    // may have just touched a file"; the id list covers a plan opening,
-    // settling or being deleted.
-    //
-    // Subagents are excluded to agree with the endpoint, which excludes them
-    // because a subagent shares its parent's worktree and would draw one piece
-    // of work twice.
-    let stirring = Memo::new(move |_| {
-        state.kingdom.with(|k| {
-            k.plans
-                .iter()
-                .filter(|plan| plan.is_live() && !plan.is_subagent())
-                .map(|plan| (plan.id.clone(), plan.working_on.clone()))
-                .collect::<Vec<_>>()
-        })
-    });
-
-    let fetching = RwSignal::new(false);
-
-    Effect::new(move |_| {
-        let live = stirring.get();
-        if live.is_empty() {
-            // No agent anywhere: nothing to draw, and an empty list is how the
-            // works are torn down. Answered here rather than by a request that
-            // could only come back empty.
-            state.works.set(Vec::new());
-            return;
-        }
-        if fetching.get_untracked() {
-            return;
-        }
-        fetching.set(true);
-
-        leptos::task::spawn_local(async move {
-            if let Ok(found) = crate::api::kingdom_changes().await {
-                // A failed fetch deliberately leaves the last good answer
-                // standing, exactly as the review drawer's does: blanking the
-                // map because one request was dropped is a worse answer than a
-                // slightly stale one.
-                state.works.set(found);
-            }
-            fetching.set(false);
-        });
-    });
-}
-
-/// Keeps [`KingdomState::network`] current: what each agent is plugged into.
-///
-/// The sibling of [`watch_kingdom_works`], and push-driven for the same reason:
-/// the rail's socket already carries a `PlanPulse` for every plan whenever it
-/// moves, so "has anything changed?" is answered locally, for free, at the
-/// moment it changes. A timer would be both slower and more expensive.
-///
-/// # What it is keyed on, and why that is not `working_on`
-///
-/// A deliberately *smaller* digest than the works watcher's. What an agent is
-/// connected to does not change when it edits a file -- a namespace is settled
-/// when the plan opens and never changes, and a well is started once for the
-/// whole city. So this is keyed on each live plan's id and network mode only.
-///
-/// Keying it on `working_on` as well, as the works watcher must, would refetch
-/// on every deed of every turn in the kingdom to redraw marks that had not
-/// moved -- the exact cost `kingdom_activity` records for the working rings.
-///
-/// The ports a plan has forwarded *do* move under this digest without changing
-/// it. That is accepted rather than overlooked: the map draws a conduit for
-/// *having* a network, not one line per port, so a new forward changes nothing
-/// on screen. The chamber's ports badge is what reports those, and it is fed by
-/// the per-plan socket, which `netns::watch` already pushes on every change.
-fn watch_kingdom_network(state: KingdomState) {
-    let plugged = Memo::new(move |_| {
-        state.kingdom.with(|k| {
-            k.plans
-                .iter()
-                .filter(|plan| plan.is_live() && !plan.is_subagent())
-                .map(|plan| (plan.id.clone(), plan.isolation))
-                .collect::<Vec<_>>()
-        })
-    });
-
-    let fetching = RwSignal::new(false);
-
-    Effect::new(move |_| {
-        let live = plugged.get();
-        if live.is_empty() {
-            // No agent anywhere. The wells belong to cities that have plans in
-            // them, so with nothing open there is nothing standing either --
-            // answered here rather than by a request that could only come back
-            // empty.
-            state.plumbing.set(kingdom_core::KingdomNetwork::default());
-            return;
-        }
-        if fetching.get_untracked() {
-            return;
-        }
-        fetching.set(true);
-
-        leptos::task::spawn_local(async move {
-            if let Ok(found) = crate::api::kingdom_network().await {
-                // A failed fetch leaves the last good answer standing, exactly
-                // as the works watcher's does: blanking the map because one
-                // request was dropped is worse than a slightly stale picture.
-                state.plumbing.set(found);
-            }
-            fetching.set(false);
-        });
-    });
-}
-
-/// One agent's line in the rail map's header: who, how much, and its banner.
-///
-/// A named alias because it is the key of a `<For>` as well as its item, and
-/// spelling a five-tuple twice in a view is how the two come to disagree.
-type AgentTally = (
-    kingdom_core::PlanId,
-    u32,
-    u32,
-    usize,
-    &'static kingdom_core::AgentPalette,
-);
-
-/// Root component: the throne room.
 #[component]
 pub fn App() -> impl IntoView {
     provide_meta_context();
@@ -941,33 +514,15 @@ pub fn App() -> impl IntoView {
     restore_choice(state.choice);
     restore_workspace(state.workspace);
     restore_isolation(state.isolation);
-    restore_preferences(state.choice, state.isolation);
-    restore_rail_collapsed(state.rail_collapsed, state.rail_preference);
-    // After the restore, so "enough room again" gives back the King's own
-    // preference rather than the default standing in for it.
-    fold_rail_when_cramped(
-        state.rail_collapsed,
-        state.rail_preference,
-        state.rail_decided_at,
-    );
+    restore_preferences(state);
 
-    // The rail's own channel, opened once for the life of the app. It is what
-    // lets a plan that has stopped to ask something say so while the King is
-    // looking at the map or at another chamber entirely.
+    // The factory-wide channel, opened once for the life of the app. It is
+    // what lets a plan that has stopped to ask something say so while the user
+    // is looking at another screen entirely.
     watch_kingdom(state);
 
-    // What every agent in the kingdom is changing, kept current off that same
-    // socket. Mounted here rather than in the chamber because the map outlives
-    // any one conversation -- and because the works are now about the kingdom
-    // rather than about whichever plan, or whichever city, happens to be open.
-    watch_kingdom_works(state);
-    // Beside the works watcher, and kept apart from it deliberately: the two
-    // track different digests, so an agent editing a file does not also refetch
-    // the network picture. See `watch_kingdom_network`.
-    watch_kingdom_network(state);
-
-    // Load any kingdom the server already has open, so a refresh does not
-    // send the user back to the folder picker.
+    // Load any folder the server already has open, so a refresh does not send
+    // the user back to the folder picker.
     let initial = Resource::new(|| (), |_| get_kingdom());
     Effect::new(move |_| {
         if let Some(Ok(k)) = initial.get() {
@@ -979,295 +534,103 @@ pub fn App() -> impl IntoView {
 
     view! {
         <Stylesheet id="leptos" href="/pkg/kingdom-ide.css"/>
-        <Title text="Kingdom IDE"/>
+        <Title text="Factory"/>
 
         <Show
             // `with`, not `get`: this is the app's outermost gate and re-runs on
             // every push, and `is_open` only asks whether the root is a
-            // non-empty string -- `get` cloned every city and every plan to
-            // answer it.
+            // non-empty string.
             when=move || state.kingdom.with(|k| k.is_open())
             fallback=move || view! { <ChooseKingdom/> }
         >
-            // The rail lives on the parent route so it never unmounts: moving
-            // between the fixture and a plan's conversation is then instant,
-            // and the rail keeps its scroll position and collapse state across
-            // the move.
+            // The shell lives on the parent route so it never unmounts: moving
+            // between screens is instant and the nav keeps its state.
             <Router>
                 <Routes fallback=|| view! { <NoSuchPlace/> }>
-                    <ParentRoute path=path!("") view=ThroneRoom>
-                        <Route path=path!("") view=Realm/>
+                    <ParentRoute path=path!("") view=Shell>
+                        <Route path=path!("") view=|| view! { <Redirect path="/floor"/> }/>
+                        <Route path=path!("floor") view=Floor/>
+                        <Route path=path!("order/:id") view=Conversation/>
+                        // The old address of a plan, kept so links and
+                        // bookmarks from before the factory still resolve.
                         <Route path=path!("plan/:id") view=Conversation/>
-                        // A sibling of both, and deliberately not inside a
-                        // chamber: what this machine shares spans every project
-                        // plus the King's own profile, which is not a question
-                        // one conversation can be asked.
-                        <Route path=path!("resources") view=SharedResourcesView/>
-                        // Beside the ledger, for its reason: which pull request
-                        // to have reviewed is chosen before any conversation
-                        // about it exists.
                         <Route path=path!("pulls") view=PullRequestsView/>
+                        <Route path=path!("plant") view=SharedResourcesView/>
+                        <Route path=path!("resources") view=SharedResourcesView/>
+                        <Route
+                            path=path!("intake")
+                            view=|| view! {
+                                <Upcoming
+                                    title="Intake"
+                                    blurb="Every request from every source, triaged and routed to a line."
+                                    milestone="M2"
+                                />
+                            }
+                        />
+                        <Route
+                            path=path!("qc")
+                            view=|| view! {
+                                <Upcoming
+                                    title="Quality control"
+                                    blurb="Finished work that needs your judgement, each with the reason it needs it."
+                                    milestone="M1"
+                                />
+                            }
+                        />
+                        <Route
+                            path=path!("andon")
+                            view=|| view! {
+                                <Upcoming
+                                    title="Andon"
+                                    blurb="Every stop on the line, its diagnosis, and one-click remedies."
+                                    milestone="M3"
+                                />
+                            }
+                        />
+                        <Route
+                            path=path!("lines")
+                            view=|| view! {
+                                <Upcoming
+                                    title="Lines"
+                                    blurb="The pipelines work flows through, their stations, gates and autonomy."
+                                    milestone="M1 (built-in) and M4 (editable)"
+                                />
+                            }
+                        />
+                        <Route
+                            path=path!("standards")
+                            view=|| view! {
+                                <Upcoming
+                                    title="Standards & kaizen"
+                                    blurb="What every agent reads, and improvements the factory proposes to it."
+                                    milestone="M4"
+                                />
+                            }
+                        />
+                        <Route
+                            path=path!("metrics")
+                            view=|| view! {
+                                <Upcoming
+                                    title="Metrics"
+                                    blurb="Throughput, lead time, first-pass yield, cost per shipped unit."
+                                    milestone="M4"
+                                />
+                            }
+                        />
+                        <Route
+                            path=path!("ledger")
+                            view=|| view! {
+                                <Upcoming
+                                    title="Shipped ledger"
+                                    blurb="Everything shipped, how it shipped, and whether it stayed shipped."
+                                    milestone="M4"
+                                />
+                            }
+                        />
                     </ParentRoute>
                 </Routes>
             </Router>
         </Show>
-    }
-}
-
-/// The frame both screens hang in: the cities rail, and whichever view is
-/// routed beside it.
-///
-/// Two tracks, and the proportion between them is the point: the rail is a
-/// **fixed** width and the main region takes `1fr`. The map and the chamber are
-/// what the King came to look at; the rail supports them and must never grow
-/// into an equal column, which is what its resizer's bounds enforce.
-///
-/// The files rail is deliberately *not* here. It describes the city a plan is
-/// working in, so it belongs to the chamber and is rendered there -- on the map
-/// it had no conversation to belong to and nothing to say but an instruction to
-/// go and pick a city, next to the very screen for picking one.
-///
-/// # Why the map is here, and why it is a sibling of both
-///
-/// [`CityMap`] hands its canvas to Bevy, and on the web `App::run()` never
-/// returns -- it gives control to `requestAnimationFrame` and keeps the element
-/// it resolved at startup. If the router unmounted that canvas on the way to a
-/// plan and mounted a fresh one on the way back, the engine would go on drawing
-/// into the detached one and the King would return to a blank map. Booting a
-/// second engine is not the fix either: that would want a second winit event
-/// loop inside one wasm instance.
-///
-/// So the map is mounted **once**, here, and it is a direct child of the grid
-/// rather than of either track. That is what lets it be shown in two places
-/// without being rendered twice: it does not move through the DOM, it is
-/// positioned, and only the four numbers describing its rectangle change.
-///
-/// - On `/` it covers the main region, exactly as it always did.
-/// - In a chamber it stands at the foot of the cities rail, scoped to the city
-///   that conversation is about.
-/// - With the rail folded away in a chamber it has no home, and goes.
-///
-/// Every number in both rectangles is arithmetic over signals the grid track
-/// itself is written from, so the overlay and the column agree by construction
-/// rather than by measurement.
-///
-/// A home is not the same as a frame rate, though, so [`MapPresence`] is handed
-/// to the map as well as to the class: CSS decides which pixels the King sees,
-/// and the prop is what decides how much work his machine does producing them.
-#[component]
-fn ThroneRoom() -> impl IntoView {
-    let state = expect_context::<KingdomState>();
-    let location = use_location();
-    let on_the_map = Memo::new(move |_| location.pathname.get() == "/");
-
-    // Which cities have agents in them. Derived from the kingdom the rail's
-    // socket already keeps current -- see `kingdom_activity`, which replaced a
-    // poll that stopped whenever the map was off screen.
-    let working = kingdom_activity(state);
-
-    // Where the map stands. The single answer both the class and the engine are
-    // driven from, so the rectangle it is drawn in and the effort it spends
-    // drawing cannot disagree.
-    let presence = Memo::new(move |_| {
-        if on_the_map.get() {
-            MapPresence::Full
-        } else if state.rail_collapsed.get() {
-            // A chamber on a narrow window folds the rail on its own
-            // (`fold_rail_when_cramped`), so this is the ordinary laptop case
-            // rather than a corner: no room for a map, and the engine stops
-            // exactly as it did before there was a second home.
-            MapPresence::Hidden
-        } else {
-            MapPresence::Rail
-        }
-    });
-
-    // How wide the rail's track currently is. Read by the grid and by the
-    // overlay's rectangle both, which is what keeps the two in step.
-    let rail_width = move || {
-        if state.rail_collapsed.get() {
-            COLLAPSED_RAIL_WIDTH
-        } else {
-            state.sidebar_width.get()
-        }
-    };
-
-    // What the works on the map add up to, per agent, for the town the rail's
-    // pane is framed on.
-    //
-    // Filtered to that city deliberately. `state.works` is the whole kingdom
-    // now, and the rail's map shows one town -- a key naming agents at work in
-    // projects that are not on screen is a key to nothing. The banners are
-    // assigned over the **whole** kingdom first and only then filtered, so a
-    // chip is the same colour here as the column standing on the map.
-    let city_tallies = Memo::new(move |_| {
-        let Some(city) = state.selected.get() else {
-            return Vec::<AgentTally>::new();
-        };
-        state.works.with(|works| {
-            let plans: Vec<_> = works.iter().map(|entry| entry.plan.clone()).collect();
-            let banners = kingdom_core::palette::assign_banners(&plans);
-            works
-                .iter()
-                .zip(banners)
-                .filter(|(entry, _)| entry.city == city && !entry.changes.files.is_empty())
-                .map(|(entry, (_, banner))| {
-                    (
-                        entry.plan.clone(),
-                        entry.changes.added(),
-                        entry.changes.removed(),
-                        entry.changes.files.len(),
-                        banner,
-                    )
-                })
-                .collect::<Vec<_>>()
-        })
-    });
-
-    view! {
-        <div
-            class="throne-room"
-            style:grid-template-columns=move || format!("{}px 1fr", rail_width())
-        >
-            // First among the grid's children, and positioned rather than laid
-            // out. Paint order is settled by `z-index` in `_city-map.scss`
-            // rather than by this position: in the rail it lifts above the
-            // sidebar, and on its own screen it stays under the main region so
-            // the decree bar still stands over it.
-            <div
-                class="map-region"
-                class:at-rail=move || presence.get() == MapPresence::Rail
-                class:at-large=move || presence.get() == MapPresence::Full
-                class:gone=move || presence.get() == MapPresence::Hidden
-                style:left=move || {
-                    match presence.get() {
-                        MapPresence::Full => format!("{}px", rail_width()),
-                        _ => "0".to_owned(),
-                    }
-                }
-                style:width=move || {
-                    match presence.get() {
-                        MapPresence::Full => "auto".to_owned(),
-                        _ => format!("{}px", rail_width()),
-                    }
-                }
-                style:height=move || {
-                    match presence.get() {
-                        MapPresence::Full => "auto".to_owned(),
-                        // The same signal the rail's own empty slot is cut
-                        // from, so the canvas lands exactly where the registry
-                        // stops. See `KingdomState::map_height`.
-                        _ => format!("{}px", state.map_height.get()),
-                    }
-                }
-            >
-                <CityMap
-                    selected=state.selected
-                    working=working
-                    presence=presence
-                    focus_city=state.selected
-                    focus_file=state.focus_file
-                    picked_file=state.picked_file
-                    works=state.works
-                    network=state.plumbing
-                />
-                // The rail's map is a view rather than a control -- clicking it
-                // cannot select, because the chamber force-sets the selection
-                // from the open plan -- so the way to the real map has to be
-                // drawn. Rendered inside the region so the chrome travels with
-                // the rectangle instead of being a second thing to align.
-                <Show when=move || presence.get() == MapPresence::Rail>
-                    <div class="map-rail-head">
-                        <span class="rail-pane-label">"Kingdom"</span>
-                        <span class="map-rail-city">
-                            {move || {
-                                state
-                                    .selected
-                                    .get()
-                                    .map(|id| id.to_string())
-                                    .unwrap_or_default()
-                            }}
-                        </span>
-                        // What the works on the map add up to, per agent.
-                        //
-                        // The map says *where* each agent is working and how
-                        // much; this says *who* they are and totals it, which
-                        // is the one thing geometry is bad at -- a column is a
-                        // proportion, not a number. One chip per agent, in that
-                        // agent's own two colours, so the hues standing on the
-                        // map have a key sitting beside them.
-                        <Show when=move || !city_tallies.get().is_empty()>
-                            <span class="map-rail-works">
-                                <For
-                                    each=move || city_tallies.get()
-                                    key=|entry: &AgentTally| {
-                                        (entry.0.clone(), entry.1, entry.2, entry.3)
-                                    }
-                                    let:entry
-                                >
-                                    {
-                                        let (id, added, removed, files, banner) = entry;
-                                        let title = state.kingdom.with(|k| {
-                                            let name = k
-                                                .plan(&id)
-                                                .map(|p| p.title.clone())
-                                                .unwrap_or_else(|| id.to_string());
-                                            format!(
-                                                "{name} \u{2014} {files} files, +{added} \
-                                                 \u{2212}{removed} ({})",
-                                                banner.name,
-                                            )
-                                        });
-                                        view! {
-                                            <span class="map-rail-agent" title=title>
-                                                <span
-                                                    class="agent-pip"
-                                                    style:background=banner.growth
-                                                ></span>
-                                                <span
-                                                    class="count-added"
-                                                    style:color=banner.growth
-                                                >
-                                                    "+"{added}
-                                                </span>
-                                                <span
-                                                    class="count-removed"
-                                                    style:color=banner.cutting
-                                                >
-                                                    "\u{2212}"{removed}
-                                                </span>
-                                            </span>
-                                        }
-                                    }
-                                </For>
-                            </span>
-                        </Show>
-                        <a class="map-rail-open" href="/" title="Open the whole kingdom">
-                            "\u{2197}"
-                        </a>
-                    </div>
-                </Show>
-            </div>
-
-            <Sidebar/>
-            <main class="main-region">
-                <Outlet/>
-            </main>
-        </div>
-    }
-}
-
-/// `/` -- the decree bar, over the map standing behind it.
-///
-/// The map itself is mounted by [`ThroneRoom`] rather than here; see the note
-/// there. What this route contributes is the bar beneath it, which is the only
-/// part of the realm view that may come and go.
-#[component]
-fn Realm() -> impl IntoView {
-    view! {
-        <div class="realm-view">
-            <PromptBar/>
-        </div>
     }
 }
 
@@ -1277,8 +640,8 @@ fn Realm() -> impl IntoView {
 fn NoSuchPlace() -> impl IntoView {
     view! {
         <div class="empty-chamber">
-            <p>"No such place in this kingdom."</p>
-            <a class="back-link" href="/">"\u{2190} Back to the realm"</a>
+            <p>"Nothing on the floor at this address."</p>
+            <a class="back-link" href="/floor">"\u{2190} Back to the floor"</a>
         </div>
     }
 }
@@ -1334,11 +697,11 @@ fn ChooseKingdom() -> impl IntoView {
     view! {
         <div class="choose-kingdom">
             <div class="choose-inner">
-                <div class="crown-mark">"♚"</div>
-                <h1>"Kingdom IDE"</h1>
+                <div class="crown-mark">"\u{2699}"</div>
+                <h1>"Factory"</h1>
                 <p class="tagline">
                     "Name the folder that holds your projects. \
-                     Each one becomes a city under your rule."
+                     Each one becomes a project on the factory floor."
                 </p>
 
                 <div class="path-row">
@@ -1357,7 +720,7 @@ fn ChooseKingdom() -> impl IntoView {
                         on:click=move |_| { submit(); }
                         disabled=move || state.loading.get()
                     >
-                        {move || if state.loading.get() { "Surveying…" } else { "Claim Kingdom" }}
+                        {move || if state.loading.get() { "Scanning…" } else { "Open factory" }}
                     </button>
                 </div>
 
@@ -1381,11 +744,11 @@ fn ChooseKingdom() -> impl IntoView {
                         on:click=move |_| { enter.dispatch(None); }
                         disabled=move || state.loading.get()
                     >
-                        "⚔ Enter the Proving Grounds"
+                        "Open a sample factory"
                     </button>
                     <p class="hint">
                         "A synthetic dev folder, generated on demand. Nothing real is \
-                         touched, and the same realm comes out the same way every time."
+                         touched, and the same sample comes out the same way every time."
                     </p>
                     <div class="pg-realms">
                         <Suspense>

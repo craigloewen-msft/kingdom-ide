@@ -272,7 +272,7 @@ pub fn DiffView(
                 <button
                     class="diff-chip"
                     class:on=move || focused.get()
-                    title="Give this panel the conversation's room as well as its own"
+                    title="Give this panel the log's room as well as its own"
                     on:click=move |_| on_focus.run(())
                 >
                     {move || if focused.get() { "Show conversation" } else { "Focus" }}

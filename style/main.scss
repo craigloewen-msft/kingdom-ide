@@ -1,4 +1,4 @@
-// Kingdom IDE — the throne room.
+// The factory.
 //
 // This file is a table of contents and nothing else. Every rule lives in a
 // partial named after the thing it styles, so "where is this styled?" is
@@ -6,7 +6,7 @@
 //
 //   abstracts/  tokens and mixins — emit no CSS on their own
 //   base/       document-level defaults
-//   layout/     the grid the whole app hangs off
+//   factory/    the shell, the floor and the primitives the factory screens share
 //   components/ one file per component module in kingdom-app
 //   status      state colours shared by more than one component
 //
@@ -15,13 +15,12 @@
 // cannot accidentally out-specify a plan's state.
 
 @use "base/reset";
-@use "layout/throne-room";
+@use "factory/shell";
+@use "factory/primitives";
+@use "factory/floor";
 
 @use "components/choose-kingdom";
-@use "components/sidebar";
-@use "components/file-tree";
 @use "components/review";
-@use "components/city-map";
 @use "components/decree-bar";
 @use "components/conversation";
 @use "components/proposal";
@@ -29,7 +28,6 @@
 @use "components/prose";
 @use "components/spyglass";
 @use "components/diff";
-@use "components/source";
 @use "components/orders";
 @use "components/terminal";
 @use "components/wells";

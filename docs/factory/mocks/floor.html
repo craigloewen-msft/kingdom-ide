@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Floor · Factory mock</title>
+<link rel="stylesheet" href="assets/factory.css">
+<script src="assets/data.js"></script>
+<script src="assets/shell.js"></script>
+</head>
+<body>
+<main>
+  <div class="page-head">
+    <div>
+      <h1>Floor</h1>
+      <p>Every work order in the factory, left to right through its stations. You don't drive the agents — you watch the line, clear stops, and judge what reaches quality control.</p>
+    </div>
+    <div class="actions">
+      <select class="input"><option>All projects</option><option>agora</option><option>autotaskcalendar</option><option>ledger-api</option><option>factory</option></select>
+      <select class="input"><option>All lines</option><option>Bug fix</option><option>Feature (spec-first)</option><option>PR review</option><option>Dependency bump</option><option>Incident</option><option>Migration / chore</option></select>
+      <a class="btn" href="#">⏸ Pause intake</a>
+    </div>
+  </div>
+
+  <div id="andon-strip"></div>
+
+  <div class="grid g4" style="grid-template-columns: repeat(6, minmax(0,1fr)); margin-bottom: 14px">
+    <div class="kpi"><div class="label">Shipped today</div><div class="value">9</div><div class="delta up">▲ 3 vs 7-day avg</div><script>document.write(spark([4,6,5,7,6,8,9],6))</script></div>
+    <div class="kpi"><div class="label">In flight</div><div class="value">23</div><div class="delta muted">14 working · 6 waiting · 3 stopped</div></div>
+    <div class="kpi"><div class="label">Awaiting you</div><div class="value" style="color:var(--blue)">6</div><div class="delta muted">oldest 5h 20m (WO-203)</div></div>
+    <div class="kpi"><div class="label">Lead time (median)</div><div class="value">3h 05m</div><div class="delta up">▼ 40m this week</div><script>document.write(spark([7,6,6,5,4.5,4,3.1],6))</script></div>
+    <div class="kpi"><div class="label">First-pass yield</div><div class="value">78%</div><div class="delta down">▼ 4 pts (migration line)</div><script>document.write(spark([82,81,83,80,79,77,78],6))</script></div>
+    <div class="kpi"><div class="label">Spend today</div><div class="value">$41.80</div><div class="delta muted">$4.64 per shipped unit</div><div class="bar" style="margin-top:8px"><i style="width:35%"></i></div></div>
+  </div>
+
+  <div class="callout blue row" style="margin-bottom:12px">
+    <span><b>6 items need your review, each for a stated reason</b>: 3 by line autonomy, 2 HIGH risk, 1 audit sample. 14 others shipped without you because their checks passed and their line has earned it.</span>
+    <a class="btn sm right" href="lines.html">Change autonomy</a>
+  </div>
+
+  <div class="line" id="line"></div>
+
+  <div class="grid g2" style="margin-top:14px">
+    <div class="card">
+      <h2>Live</h2>
+      <div class="log" id="live"></div>
+    </div>
+    <div class="card">
+      <h2>Projects</h2>
+      <table class="t" id="projects"></table>
+    </div>
+  </div>
+</main>
+
+<script>
+shell("floor");
+
+const strip = document.getElementById("andon-strip");
+strip.innerHTML = ANDON.map(a => `
+  <div class="andon ${a.lamp === "amber" ? "amber" : ""}">
+    <span class="lamp"></span>
+    <b>${a.order}</b><span>${a.kind}</span><span class="muted">— ${a.what}</span>
+    <a class="btn sm right" href="andon.html#${a.id}">Resolve</a>
+  </div>`).join("");
+
+const line = document.getElementById("line");
+line.innerHTML = STATIONS.map(s => {
+  const units = ORDERS.filter(o => o.station === s.key);
+  const pct = Math.round((units.length / s.wip) * 100);
+  return `<section class="station ${s.gate === "human" ? "gate" : ""}">
+    <header>
+      <div class="name">${s.gate === "human" ? "◆ " : ""}${s.name}<span class="n">${units.length} / ${s.wip}</span></div>
+      <div class="meta">${s.agent ? avatar(s.agent) + " " + AGENTS[s.agent].role : "<span style='color:var(--blue)'>You</span>"} · ${s.desc}</div>
+      <div class="bar wip ${pct >= 100 ? "red" : pct > 70 ? "" : "green"}"><i style="width:${Math.min(100,pct)}%"></i></div>
+    </header>
+    <div class="items">${units.map(unitCard).join("")}</div>
+  </section>`;
+}).join("");
+
+function unitCard(o) {
+  const p = PROJECTS[o.project];
+  const stateLabel = { running: "<span class='dot green pulse'></span>", waiting: "<span class='dot blue'></span>", stopped: "<span class='dot red'></span>", queued: "<span class='dot grey'></span>" }[o.state];
+  return `<a class="unit ${o.state}" id="u-${o.id}" href="order.html?id=${o.id}">
+    <div class="row small"><span class="mono faint">${o.id}</span>${typeTag(o.type)}<span class="right">${stateLabel}</span></div>
+    <div class="title">${o.title}</div>
+    ${o.batch ? `<div class="tiny muted" style="margin-top:5px">${o.batch.map(b => `<div>↳ ${b} <span class="dot green pulse" style="width:6px;height:6px;box-shadow:none"></span></div>`).join("")}</div>` : ""}
+    ${o.andon ? `<div class="tiny" style="color:var(--red);margin-top:5px">⚑ ${ {collision:"Port 3000 held by WO-206", flaky:"Repair loops spent — flaky test?", question:"Asked you a question"}[o.andon] }</div>` : ""}
+    ${o.gateNote ? `<div class="tiny" style="color:var(--blue);margin-top:5px">◆ ${o.gateNote}</div>` : ""}
+    ${o.sampled ? `<div class="tiny" style="color:var(--blue);margin-top:5px">◆ Sampled (1 in 5) — all checks green</div>` : ""}
+    ${o.note ? `<div class="tiny muted" style="margin-top:5px">${o.note}</div>` : ""}
+    <div class="meta"><span style="color:${p.color}">● ${p.name}</span><span>${o.age}</span><span>$${o.cost.toFixed(2)}</span>${o.risk ? `<span class="risk ${o.risk}">${o.risk.toUpperCase()}</span>` : ""}</div>
+    ${o.progress ? `<div class="progress"><i style="width:${o.progress}%"></i></div>` : ""}
+  </a>`;
+}
+
+document.getElementById("live").innerHTML = [
+  ["19:38", "Tr triage", "WO-216 → reproduced in Safari via browser; sized S; route: Bug fix"],
+  ["19:37", "Te tester", "WO-204 browser check 3/5: reminder fires 09:00 local after DST ✓"],
+  ["19:36", "In integrator", "WO-195 entered merge queue (pos 1). Rebased on main, CI rerunning"],
+  ["19:35", "⚑ plant", "WO-211 stopped: port 3000 held by WO-206 (dev server)"],
+  ["19:34", "Bu builder", "WO-205.2 Notifications tab: 14 files changed, unit tests green"],
+  ["19:31", "Wa watcher", "WO-190 Sentry: 0 events in 6h (was 41/h). Will close at 24h"],
+  ["19:29", "◆ gate", "WO-212 reached QC — sampled for your review (1 in 5)"],
+].map(([t, w, x]) => `<div class="ev ${w.startsWith("⚑") ? "fail" : w.startsWith("◆") ? "gate" : ""}"><span class="t">${t}</span><span class="who">${w}</span><span class="what">${x}</span></div>`).join("");
+
+document.getElementById("projects").innerHTML = `<tr><th>Project</th><th>In flight</th><th>Waiting on you</th><th>Shipped (7d)</th><th>Health</th></tr>` +
+  Object.entries(PROJECTS).map(([k, p]) => {
+    const live = ORDERS.filter(o => o.project === k);
+    return `<tr><td><span style="color:${p.color}">●</span> ${p.name} <span class="faint small">${p.stack}</span></td><td>${live.length}</td><td>${live.filter(o => o.state === "waiting").length}</td><td>${({agora:21,calendar:12,ledger:15,factory:4})[k]}</td><td>${k === "calendar" ? "<span class='pill red'>main flaky</span>" : k === "ledger" ? "<span class='pill amber'>CI red</span>" : "<span class='pill green'>green</span>"}</td></tr>`;
+  }).join("");
+</script>
+</body>
+</html>

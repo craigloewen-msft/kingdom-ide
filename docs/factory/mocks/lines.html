@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Lines · Factory mock</title>
+<link rel="stylesheet" href="assets/factory.css">
+<script src="assets/data.js"></script>
+<script src="assets/shell.js"></script>
+</head>
+<body>
+<main>
+  <div class="page-head">
+    <div>
+      <h1>Lines</h1>
+      <p>A line is a recipe for one kind of work: its stations, which agent and model staff each, what they may touch, where it must stop for you, and how much it may spend. Each line earns its autonomy from its own record.</p>
+    </div>
+    <div class="actions"><a class="btn">Import from .factory/lines/*.toml</a><a class="btn primary">+ New line</a></div>
+  </div>
+  <div class="grid" style="grid-template-columns: 300px minmax(0,1fr)">
+    <div id="line-list"></div>
+    <div id="line-detail"></div>
+  </div>
+</main>
+<script>
+shell("lines");
+let cur = param("line") || "bug";
+function render() {
+  document.getElementById("line-list").innerHTML = Object.entries(LINES).map(([k, l]) => `
+    <a class="card" style="display:block;margin:0 0 8px;${k === cur ? "border-color:var(--amber)" : ""}" href="?line=${k}" onclick="cur='${k}';render();return false;">
+      <div class="row"><b>${l.name}</b><span class="pill ${l.autonomy >= 3 ? "green" : l.autonomy >= 2 ? "amber" : "blue"} right">${AUTONOMY[l.autonomy]}</span></div>
+      <div class="row small faint" style="margin-top:4px"><span>${l.throughput}</span><span>yield ${Math.round(l.yield * 100)}%</span><span>${l.cost}/unit</span>${l.escapes ? `<span style="color:var(--red)">${l.escapes} escape${l.escapes > 1 ? "s" : ""}</span>` : ""}</div>
+    </a>`).join("");
+
+  const l = LINES[cur];
+  document.getElementById("line-detail").innerHTML = `
+    <div class="card">
+      <div class="row"><h2 style="margin:0">${l.name}</h2><span class="small faint">takes: ${l.types.map(typeTag).join(" ")}</span><a class="btn sm right">Edit as TOML</a><a class="btn sm">Dry-run on 5 past orders</a></div>
+      <div class="pipeline" style="margin-top:12px">${l.stations.map((s, i) => `
+        ${i ? `<div class="parrow">→</div>` : ""}
+        <div class="pnode ${s.gate ? "gate" : s.auto ? "auto" : ""}">
+          <h4>${s.gate ? "◆" : "●"} ${s.n}</h4>
+          <div class="d">${s.d || "&nbsp;"}</div>
+          <div class="k">${s.k || ""}</div>
+        </div>`).join("")}</div>
+      <div class="tiny faint" style="margin-top:6px">◆ = a gate (you, or a policy that decides whether you). Dashed = runs unattended.</div>
+    </div>
+
+    <div class="grid g2">
+      <div class="card" id="autonomy">
+        <h2>Autonomy</h2>
+        <div class="autonomy">${AUTONOMY.map((a, i) => `<span class="${i === l.autonomy ? "on" : ""}">${a}</span>`).join("")}</div>
+        <div class="small muted" style="margin-top:10px">
+          <b>${AUTONOMY[l.autonomy]}:</b> ${[
+            "Agents triage and investigate only; you start any build.",
+            "Agents plan; you approve the plan before anything is built.",
+            "Agents build and verify unattended; every unit stops at QC.",
+            "Ships on green when risk is LOW; samples 1 in 5 for QC; MED+ always stops.",
+            "Ships on green; you see the ledger and the watch results only.",
+          ][l.autonomy]}
+        </div>
+        <hr>
+        <div class="small"><b>Earned by:</b> 30 units at ≥ 90% QC acceptance, 0 escapes in 14 days. <span class="faint">Auto-demotes one level on any escape.</span></div>
+        <div class="row" style="margin-top:6px"><span class="small muted">Progress to next level</span><div class="bar green" style="flex:1"><i style="width:${l.autonomy >= 3 ? 64 : 40}%"></i></div><span class="small">19 / 30</span></div>
+      </div>
+      <div class="card">
+        <h2>Limits & policy</h2>
+        <dl class="kv small">
+          <dt>WIP</dt><dd>8 in Build, 4 waiting at QC → hold intake</dd>
+          <dt>Budget</dt><dd>$4 per unit · $40 per day · andon at 100%</dd>
+          <dt>Repair loops</dt><dd>2 (then stop — don't burn CI)</dd>
+          <dt>Isolation</dt><dd>Own network · shared Docker services allowed</dd>
+          <dt>Permissions</dt><dd>Build: full in worktree · <span class="mono">git push</span> refused · <span class="mono">gh</span> logged out</dd>
+          <dt>Never touch</dt><dd><span class="mono">migrations/**</span>, <span class="mono">.github/workflows/**</span> → re-route to Feature line</dd>
+          <dt>Models</dt><dd>Builder sonnet-5.5 · Tester gpt-6.2-sol · Reviewer astra-6.3 (different family from builder)</dd>
+          <dt>Ship</dt><dd>Open PR, auto-merge via queue (rebase + re-run CI)</dd>
+          <dt>Watch</dt><dd>24h: issue reopened, linked Sentry rate, revert</dd>
+        </dl>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Record</h2>
+      <div class="grid g4">
+        <div class="kpi"><div class="label">Throughput</div><div class="value">${l.throughput}</div></div>
+        <div class="kpi"><div class="label">First-pass yield</div><div class="value">${Math.round(l.yield * 100)}%</div></div>
+        <div class="kpi"><div class="label">Cost / shipped unit</div><div class="value">${l.cost}</div></div>
+        <div class="kpi"><div class="label">Escapes (30d)</div><div class="value" style="color:${l.escapes ? "var(--red)" : "var(--green)"}">${l.escapes}</div></div>
+      </div>
+    </div>`;
+}
+render();
+</script>
+</body>
+</html>

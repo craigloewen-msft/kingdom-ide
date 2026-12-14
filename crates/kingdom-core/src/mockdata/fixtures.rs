@@ -122,7 +122,7 @@ fn kingdom_mirror() -> FixtureSpec {
     ])
 }
 
-/// Forty cities of wildly varying size.
+/// Forty projects of wildly varying size.
 ///
 /// Exists so map layout, label collision and level-of-detail switching fail
 /// *here* rather than on the user's machine. Each city is tiny; the point is
@@ -168,7 +168,7 @@ fn crowded() -> FixtureSpec {
 
     FixtureSpec::new(
         "crowded",
-        "Forty cities. For map layout, labels and level-of-detail.",
+        "Forty projects of wildly varying size, for a busy floor.",
         CROWDED_SEED,
     )
     .cities(cities)

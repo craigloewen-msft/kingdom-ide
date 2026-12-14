@@ -24,7 +24,7 @@ fn forwards() -> std::sync::MutexGuard<'static, HashMap<String, Forward>> {
 }
 
 pub(super) fn selected() -> Result<bool, String> {
-    runtime(std::env::var("KINGDOM_CONTAINER_RUNTIME").ok().as_deref())
+    runtime(crate::profile::env("CONTAINER_RUNTIME").as_deref())
 }
 
 fn runtime(value: Option<&str>) -> Result<bool, String> {

@@ -10,3 +10,4 @@ node_modules
 
 # Local model configuration (may contain a credential)
 /.kingdom.env
+/.factory.env

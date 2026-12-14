@@ -52,12 +52,12 @@ pub fn TerminalView(
                 // of plan this is would otherwise have to guess why `:3000`
                 // does or does not answer.
                 <span class="terminal-note">
-                    {if isolated { "in this plan's network" } else { "shared network" }}
+                    {if isolated { "in this work order's network" } else { "shared network" }}
                 </span>
                 <button
                     class="diff-chip"
                     class:on=move || focused.get()
-                    title="Give this panel the conversation's room as well as its own"
+                    title="Give this panel the log's room as well as its own"
                     on:click=move |_| on_focus.run(())
                 >
                     {move || if focused.get() { "Show conversation" } else { "Focus" }}

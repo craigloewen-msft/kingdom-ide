@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Andon · Factory mock</title>
+<link rel="stylesheet" href="assets/factory.css">
+<script src="assets/data.js"></script>
+<script src="assets/shell.js"></script>
+</head>
+<body>
+<main>
+  <div class="page-head">
+    <div>
+      <h1>Andon</h1>
+      <p>Anything that stopped a unit — pulled by an agent, a check, the plant, or a budget. Each stop says what happened, what the agent thinks is wrong, and offers the likely fixes as one click. A stop never silently retries forever.</p>
+    </div>
+  </div>
+  <div class="grid g-main-side">
+    <div id="andon-list"></div>
+    <div>
+      <div class="card">
+        <h2>What pulls the cord</h2>
+        <table class="t small">
+          <tr><td>Agent asks a question</td><td class="faint">ask_user_question</td></tr>
+          <tr><td>Repair loops spent</td><td class="faint">per line, e.g. 2</td></tr>
+          <tr><td>Budget exceeded</td><td class="faint">$ or tokens per unit</td></tr>
+          <tr><td>Resource collision</td><td class="faint">port, service, file lease</td></tr>
+          <tr><td>Test weakened / deleted</td><td class="faint">verify guard</td></tr>
+          <tr><td>Loop detected</td><td class="faint">same tool call ×N</td></tr>
+          <tr><td>Stale: no progress 15m</td><td class="faint">watchdog</td></tr>
+          <tr><td>Branch diverged / conflict</td><td class="faint">integrator</td></tr>
+          <tr><td>Main went red</td><td class="faint">stops the whole project's Ship</td></tr>
+        </table>
+      </div>
+      <div class="card">
+        <h2>Resolved today</h2>
+        <div class="small">
+          <div class="check"><span class="ok">✓</span>WO-194 budget $4 → raised to $8 <span class="right faint">2h ago</span></div>
+          <div class="check"><span class="ok">✓</span>WO-193 question answered <span class="right faint">3h ago</span></div>
+          <div class="check"><span class="ok">✓</span>agora main red → reverted WO-186 <span class="right faint">5h ago</span></div>
+        </div>
+        <div class="tiny faint" style="margin-top:8px">Recurring causes feed kaizen: 4 of the last 9 stops were port collisions on ledger-api → <a href="standards.html" style="color:var(--amber)">proposal K-2</a>.</div>
+      </div>
+    </div>
+  </div>
+</main>
+<script>
+shell("andon");
+document.getElementById("andon-list").innerHTML = ANDON.map(a => {
+  const o = order(a.order);
+  return `<div class="card" id="${a.id}" style="border-color:${a.lamp === "red" ? "var(--red)" : "var(--amber)"}">
+    <div class="row"><span class="dot ${a.lamp}"></span><b>${a.kind}</b><span class="mono faint">${o.id}</span><span class="muted">${o.title}</span><span class="right faint small">stopped ${a.age} ago · at ${STATIONS.find(s => s.key === o.station).name}</span></div>
+    <div style="margin:10px 0 6px">${a.what}</div>
+    <div class="callout blue small" style="color:var(--text)"><b>${avatar(o.agent)} ${AGENTS[o.agent].role}'s diagnosis:</b> ${a.diag}</div>
+    ${a.id === "andon-collision" ? `<div class="small" style="margin-top:8px;font-family:var(--mono)">
+      <div class="row"><span class="slot busy">206</span> holds <b>tcp:3000</b> on host net since 18:57 (next dev) <span class="faint">—</span> <span class="slot blocked">211</span> wants it for <span class="mono">cargo test --test api</span></div></div>` : ""}
+    <div class="row wrap" style="margin-top:10px">${a.actions.map((x, i) => `<a class="btn ${i === 0 ? "primary" : ""}">${x}</a>`).join("")}<a class="btn ghost right" href="order.html?id=${o.id}">Open →</a></div>
+  </div>`;
+}).join("");
+</script>
+</body>
+</html>

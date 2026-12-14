@@ -21,7 +21,7 @@
 //!
 //! # Non-goal, recorded rather than guessed at
 //!
-//! A city lighting up on the map because a plan holds a live browser is the
+//! A project lighting up because a plan holds a live browser is the
 //! obvious next thought, and it is deliberately not built. It needs two things
 //! Kingdom does not have: a plan that *knows* it owns a session (a field, set
 //! when a browser tool call first launches one, published by the event bus like
@@ -50,10 +50,10 @@ enum ConnectionState {
 impl ConnectionState {
     fn tell(self) -> &'static str {
         match self {
-            ConnectionState::Opening => "Raising the spyglass\u{2026}",
-            ConnectionState::NoSession => "This plan has not opened a browser.",
+            ConnectionState::Opening => "Opening the browser view\u{2026}",
+            ConnectionState::NoSession => "This work order has not opened a browser.",
             ConnectionState::Live => "",
-            ConnectionState::Ended => "The court's browser has closed.",
+            ConnectionState::Ended => "The agent's browser has closed.",
         }
     }
 }
@@ -96,7 +96,7 @@ pub fn BrowserView(
                 <button
                     class="diff-chip"
                     class:on=move || focused.get()
-                    title="Give this panel the conversation's room as well as its own"
+                    title="Give this panel the log's room as well as its own"
                     on:click=move |_| on_focus.run(())
                 >
                     {move || if focused.get() { "Show conversation" } else { "Focus" }}
@@ -186,7 +186,7 @@ impl Watch {
         use wasm_bindgen::JsCast;
 
         let socket = web_sys::WebSocket::new(&Self::url(plan))
-            .expect("the spyglass socket should be constructible");
+            .expect("the browser view socket should be constructible");
         // Frames are binary. Without this the browser hands us Blobs, which are
         // read asynchronously and would arrive out of order under load -- on a
         // live view that shows up as the picture flickering backwards.

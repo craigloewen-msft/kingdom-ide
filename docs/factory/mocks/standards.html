@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Standards & kaizen · Factory mock</title>
+<link rel="stylesheet" href="assets/factory.css">
+<script src="assets/data.js"></script>
+<script src="assets/shell.js"></script>
+</head>
+<body>
+<main>
+  <div class="page-head">
+    <div>
+      <h1>Standards & kaizen</h1>
+      <p>What every agent is told, and how it gets better. Standards are files in each project (AGENTS.md, skills, holdout scenarios, line recipes) — versioned, reviewed, never rewritten silently. A retro agent reads rework, scraps, stops and escapes, and proposes changes. You approve them like any other work.</p>
+    </div>
+  </div>
+
+  <div class="tabs"><a class="active">Kaizen proposals <span class="count">4</span></a><a>Standards</a><a>Holdout scenarios <span class="count">57</span></a><a>Skills <span class="count">12</span></a><a>Charter</a></div>
+
+  <div class="grid g-main-side" style="grid-template-columns:minmax(0,1fr) 360px">
+    <div>
+      <div class="card" id="kaizen-1">
+        <div class="row"><span class="mono faint">K-1</span><b>Stop the Migration line leaving stale imports behind</b><span class="pill red right">yield 58% · below LCL</span></div>
+        <div class="small muted" style="margin:6px 0 10px">${avatar("retro")} Retro · from 7 reworks and 2 escapes on the Migration line since Dec 6</div>
+        <div class="grid g2">
+          <div>
+            <h3>Evidence</h3>
+            <ul class="small" style="padding-left:18px;margin:6px 0">
+              <li>WO-188, 192, 202: QC rework "left moment.js import in test helpers"</li>
+              <li>WO-176: escaped — prod bundle still shipped moment (+71 KB)</li>
+              <li>Builder skips <span class="mono">test/helpers/**</span> because AGENTS.md says "don't edit test helpers"</li>
+            </ul>
+          </div>
+          <div>
+            <h3>Proposed changes</h3>
+            <div class="check small"><span class="toggle on"></span>Add to <span class="mono">calendar/AGENTS.md</span>: "Migrations must cover test helpers; the 'don't edit helpers' rule doesn't apply to them."</div>
+            <div class="check small"><span class="toggle on"></span>Add a Verify check to the Migration line: <span class="mono">! grep -r "from 'moment'"</span> when the order says "replace moment".</div>
+            <div class="check small"><span class="toggle"></span>Switch the line's builder back to opus-5.5 (+$2.10/unit)</div>
+          </div>
+        </div>
+        <div class="diff" style="margin-top:10px">
+          <div class="fh">calendar/AGENTS.md</div>
+          <div class="l"><span class="n">41</span> ## Tests</div>
+          <div class="l del"><span class="n">42</span>- Don't edit files under test/helpers/.</div>
+          <div class="l add"><span class="n">42</span>+ Don't edit files under test/helpers/ — except when a migration or</div>
+          <div class="l add"><span class="n">43</span>+ dependency replacement requires it; then they are in scope.</div>
+        </div>
+        <div class="row" style="margin-top:10px"><a class="btn primary">Apply 2 changes</a><a class="btn">Replay on WO-188/192/202 first</a><a class="btn ghost">Dismiss</a></div>
+      </div>
+
+      <div class="card">
+        <div class="row"><span class="mono faint">K-2</span><b>Give ledger-api's Build station a network of its own by default</b><span class="pill amber right">4 of last 9 stops</span></div>
+        <div class="small muted" style="margin-top:6px">Port collisions on 3000/8080 recur whenever a feature unit runs a dev server. Own-network adds ~1.2 s startup.</div>
+        <div class="row" style="margin-top:8px"><a class="btn primary">Apply</a><a class="btn ghost">Dismiss</a></div>
+      </div>
+      <div class="card">
+        <div class="row"><span class="mono faint">K-3</span><b>Promote "Dependency bump" to Lights-out for patch versions</b><span class="pill green right">48 / 48 accepted</span></div>
+        <div class="small muted" style="margin-top:6px">0 reworks, 0 escapes in 30 days. Majors and minors keep stopping at QC.</div>
+        <div class="row" style="margin-top:8px"><a class="btn primary">Promote</a><a class="btn ghost">Not yet</a></div>
+      </div>
+      <div class="card">
+        <div class="row"><span class="mono faint">K-4</span><b>New holdout scenario from escape WO-183</b><span class="pill right">escape → test</span></div>
+        <div class="small muted" style="margin-top:6px">"A recurring event created in one time zone and viewed in another shows at the right local time." Sealed from builders; added to the Feature and Bug-fix lines for autotaskcalendar.</div>
+        <div class="row" style="margin-top:8px"><a class="btn primary">Seal scenario</a><a class="btn ghost">Edit</a></div>
+      </div>
+    </div>
+
+    <div>
+      <div class="card">
+        <h2>What agents read</h2>
+        <table class="t small">
+          <tr><td>Charter</td><td class="faint">per project · scope, non-goals, who to ask</td></tr>
+          <tr><td>AGENTS.md</td><td class="faint">per project / folder</td></tr>
+          <tr><td>Skills</td><td class="faint">loaded on demand, not up front</td></tr>
+          <tr><td>Line recipe</td><td class="faint">the station's own prompt + remit</td></tr>
+          <tr><td>Similar past orders</td><td class="faint">2–3, retrieved by triage</td></tr>
+          <tr><td>Holdout scenarios</td><td class="faint">only the Tester and Judge — never the Builder</td></tr>
+        </table>
+      </div>
+      <div class="card">
+        <h2>Guard rails</h2>
+        <div class="small muted">Untrusted input (issues, Slack, PR bodies) can never edit standards. Only a kaizen proposal you apply, or a commit you make, changes what agents are told. Every change is a diff in git.</div>
+      </div>
+    </div>
+  </div>
+</main>
+<script>
+shell("standards");
+const k = document.getElementById("kaizen-1");
+k.innerHTML = k.innerHTML.replace("${avatar(\"retro\")}", avatar("retro"));
+</script>
+</body>
+</html>

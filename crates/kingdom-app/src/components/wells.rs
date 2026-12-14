@@ -101,14 +101,14 @@ pub fn SharedResourcesView() -> impl IntoView {
                 <div class="wells-heading">
                     <h1>"Shared resources"</h1>
                     <p class="wells-sub">
-                        "Containers Kingdom starts once and every agent reaches at \
-                         one address \u{2014} started when the first plan needs them, \
+                        "Containers the factory starts once and every agent reaches at \
+                         one address \u{2014} started when the first work order needs them, \
                          stopped when the last one is done."
                     </p>
                 </div>
                 <div class="wells-actions">
-                    <a class="wells-back" href="/" title="Back to the realm">
-                        "\u{2190} Realm"
+                    <a class="wells-back" href="/" title="Back to the floor">
+                        "\u{2190} Floor"
                     </a>
                     <button
                         class="wells-new"
@@ -297,7 +297,7 @@ pub fn SharedResourcesView() -> impl IntoView {
                                     Some(resource) => Detail(DetailProps { resource }).into_any(),
                                     None => view! {
                                         <p class="wells-nothing">
-                                            "Pick a resource to see its address, the plans \
+                                            "Pick a resource to see its address, the work orders \
                                              using it, and the file it is declared in."
                                         </p>
                                     }
@@ -409,9 +409,9 @@ fn Detail(resource: SharedResource) -> impl IntoView {
                 <p class="well-reach-label">"Every agent reaches it at"</p>
                 <code class="well-reach-address">{local.clone()}</code>
                 <p class="well-reach-note">
-                    "A plan with a network of its own has this service on its own \
+                    "A work order with a network of its own has this service on its own \
                      loopback, at the port above \u{2014} so it connects the \
-                     ordinary way, with nothing to configure. A plan on the \
+                     ordinary way, with nothing to configure. A work order on the \
                      machine's network is given the container address below \
                      instead, because a relay there would take the port from you."
                 </p>
@@ -441,8 +441,8 @@ fn Detail(resource: SharedResource) -> impl IntoView {
                             "Every project on this machine".to_string()
                         }
                         ServiceScope::City => match &city_name {
-                            Some(name) => format!("Every plan working on {name}"),
-                            None => "Every plan on this project".to_string(),
+                            Some(name) => format!("Every work order on {name}"),
+                            None => "Every work order on this project".to_string(),
                         },
                     }}
                 </dd>
@@ -485,7 +485,7 @@ fn Detail(resource: SharedResource) -> impl IntoView {
                             move || !users.is_empty()
                         }
                         fallback=|| view! {
-                            <span class="well-absent">"No plan is drawing from it right now."</span>
+                            <span class="well-absent">"No work order is using it right now."</span>
                         }
                     >
                         <ul class="well-users">
@@ -518,7 +518,7 @@ fn Detail(resource: SharedResource) -> impl IntoView {
             <Show when=move || !running && has_by_hand>
                 <p class="well-section">"Or raise it yourself"</p>
                 <p class="well-note">
-                    "Kingdom runs "<code>"docker"</code>" as itself and cannot answer a \
+                    "The factory runs "<code>"docker"</code>" as itself and cannot answer a \
                      password prompt, so on a machine where the daemon needs "
                     <code>"sudo"</code>" it cannot raise this for you. These are exactly \
                      the commands it would have run. Prefix each with "<code>"sudo"</code>
@@ -537,7 +537,7 @@ fn Detail(resource: SharedResource) -> impl IntoView {
                     </For>
                 </ol>
                 <p class="well-note">
-                    "Kingdom finds a container that is already up and adopts it rather \
+                    "The factory finds a container that is already up and adopts it rather \
                      than starting a second one, so it will pick this up by itself. \
                      Later, "<code>{start_again.clone()}</code>" is the whole of it."
                 </p>
@@ -787,7 +787,7 @@ fn NewResource(
                 when=move || spec.get().port != 0
                 fallback=|| view! {
                     <p class="well-hint">
-                        "Kingdom knows the port for `postgres`, `mongo`, `mysql`, \
+                        "The factory knows the port for `postgres`, `mongo`, `mysql`, \
                          `mariadb` and `redis`. For anything else, name the port it \
                          listens on."
                     </p>

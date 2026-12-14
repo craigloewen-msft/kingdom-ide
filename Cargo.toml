@@ -4,7 +4,6 @@ members = [
     "crates/kingdom-core",
     "crates/kingdom-app",
     "crates/kingdom-browser",
-    "crates/kingdom-citymap",
 ]
 
 [workspace.package]
@@ -15,9 +14,6 @@ license = "MIT"
 [workspace.dependencies]
 kingdom-core = { path = "crates/kingdom-core" }
 kingdom-browser = { path = "crates/kingdom-browser" }
-# The map. A path dependency on vendored code -- Repo City, copied into this
-# repository rather than fetched, so there is one project to maintain.
-kingdom-citymap = { path = "crates/kingdom-citymap" }
 serde = { version = "1", features = ["derive"] }
 # A tool call's arguments are the model's JSON, not a shape we declared, so the
 # domain stores them as JSON. Pure Rust and no I/O, so it still compiles to wasm.
@@ -58,9 +54,7 @@ panic = "abort"
 # *the* way to run Kingdom -- otherwise builds the client with plain `dev`, and
 # a plain `dev` client is a browser artifact rather than a native one. Measured
 # on this workspace before the profile existed: 344.7 MB served for one page
-# load, 71% of it debug symbols, the rest compiled at opt-level 0. That was
-# survivable while the client was Leptos and some SVG; with Bevy, wgpu and a
-# ~38,000-entity scene it is not.
+# load, 71% of it debug symbols, the rest compiled at opt-level 0.
 #
 # cargo-leptos runs `wasm-opt` on release only (its `compile/front.rs` guards
 # the call on `proj.release`), so in dev this profile is the only lever there
@@ -86,78 +80,19 @@ inherits = "dev"
 # than that here. On a release build `wasm-release` and `wasm-opt` handle it.
 debug = false
 
-# Bevy, wgpu and hashbrown are the hot loops here, and they are never what is
-# being edited -- so they are pure cost to leave unoptimised. Their ECS inner
-# loops (`QueryIter::next`, `RawTable` lookups) dominated a profile of the map
-# sitting still, purely for want of inlining. Optimising dependencies costs one
-# slow build and nothing afterwards, because they are not rebuilt on a save.
+# Dependencies are never what is being edited, so they are pure cost to leave
+# unoptimised. Optimising them costs one slow build and nothing afterwards,
+# because they are not rebuilt on a save.
 [profile.wasm-dev.package."*"]
 opt-level = 3
 
 # Kingdom's own crates stay cheap to rebuild: these *are* what gets edited, so
 # they are the only ones whose compile time is paid on every save. 1 buys most
 # of the gap between a debug and a release build without that cost.
-[profile.wasm-dev.package.kingdom-citymap]
-opt-level = 1
 [profile.wasm-dev.package.kingdom-app]
 opt-level = 1
 [profile.wasm-dev.package.kingdom-core]
 opt-level = 1
-
-# The syntax highlighter, optimised even in a debug build.
-#
-# `[profile.wasm-dev]` above says why for the client; this is the same argument
-# for the *server*, which `cargo leptos watch` builds with plain `dev`. Syntect
-# is a regex engine walking a file character by character, and unoptimised it is
-# roughly 16x slower: measured on this workspace, tokenising `model.rs` (4,735
-# lines) took 5.4s at opt-level 0 and 350ms released. 5.4s is long enough to
-# make opening a file in the source panel feel broken during development, and
-# the whole point of that panel is that it answers immediately.
-#
-# These crates are never what is being edited, so the cost is one slow build and
-# nothing afterwards -- with these entries the same file tokenises in 1.15s on a
-# debug server. Release builds are unaffected; they already optimise everything.
-[profile.dev.package.syntect]
-opt-level = 3
-[profile.dev.package.fancy-regex]
-opt-level = 3
-[profile.dev.package.regex-automata]
-opt-level = 3
-[profile.dev.package.bincode]
-opt-level = 3
-[profile.dev.package.flate2]
-opt-level = 3
-[profile.dev.package.miniz_oxide]
-opt-level = 3
-
-# The map builder, optimised even in a debug build.
-#
-# The same argument as the highlighter above, and a far larger number. Building
-# a map manifest walks every project, plans a road network on a grid of a few
-# million cells and scatters woodland with a Poisson sampler -- inner loops of
-# exactly the kind an unoptimised build ruins. Measured on this workspace,
-# building the manifest for a real dev folder (7 cities, 3,080 holdings):
-#
-#           opt-level 0    released
-#   scan       2,575ms        301ms
-#   scene     13,114ms      1,136ms
-#   total       15.9s         1.5s
-#
-# 15.9s is what `curl http://127.0.0.1:3000/kingdom/map.json` actually took
-# against a `cargo leptos serve` server, and the King pays it in full the first
-# time he opens the map after every restart -- which under `watch` is every
-# save. `citymap.rs` memoises the result, so this is a cost paid once per server
-# and then never; that is exactly what makes it easy to miss and worth removing.
-#
-# This crate is not one anybody edits while debugging the chamber, and measured
-# by touching its `lib.rs` and rebuilding, the entry costs nothing either way:
-# 2s at opt-level 0 and 2s at 3. Release builds are unaffected.
-#
-# `ignore`, `globset` and `memchr` were tried alongside it and made no
-# difference -- this crate's own code was the whole cost, and `regex-automata`
-# is already above.
-[profile.dev.package.kingdom-citymap]
-opt-level = 3
 
 # cargo-leptos configuration ------------------------------------------------
 # Drives the two-target build: a native SSR server binary + a wasm client bundle.

@@ -77,18 +77,10 @@ crates/
     artifact.rs     Serving a file a plan's work left behind, from
                     <workspace>/.kingdom/artifacts/ -- kept until the plan is
                     merged or archived                       (ssr)
-    profile.rs      The King's own ~/.kingdom                 (ssr)
+    profile.rs      The user's own ~/.factory (moved once from ~/.kingdom);
+                    profile::env reads FACTORY_* then KINGDOM_*  (ssr)
     review.rs       What a plan changed against the default branch, and one
                     file's diff, read with git                (ssr)
-    edit.rs         The King's own edits: one file read whole and byte-exact,
-                    written back, or removed. review.rs reads a file for
-                    LOOKING AT (numbered, truncatable); this reads one for
-                    CHANGING, so it never truncates and never reshapes  (ssr)
-    highlight.rs    Syntax colour, server-only ON PURPOSE — tokenising before
-                    the lines go over the wire keeps syntect and 213 syntax
-                    definitions out of the wasm bundle. Cost is quadratic in a
-                    LINE's width, and a minified bundle is one very long line,
-                    so it has guards review.rs's byte and row caps do not cover
     store.rs        The kingdom's records on disk            (ssr)
     turns.rs        Which plans have a turn running in this process  (ssr)
     services.rs     The registry, the conversation with Docker, the ledger,
@@ -109,8 +101,8 @@ crates/
                     one place Permissions become a list of tools, and
                     child_environment — what a plan's bash/tmux children get
                     beyond what the server inherited: empty for an ordinary
-                    project, and for a Kingdom checkout KINGDOM_MODEL=mock and
-                    a KINGDOM_HOME inside the workspace, so a rehearsal server
+                    project, and for a checkout of this repo FACTORY_MODEL=mock
+                    and a FACTORY_HOME inside the workspace, so a rehearsal server
                     cannot spend the King's credential or write into his
                     profile), think (not offered to a model that reasons
                     natively), read_file, read_image, search, skill,
@@ -119,68 +111,26 @@ crates/
                     propose_plan does), spawn_agents, ask_user_question
 
     app.rs          Shell, routes, shared UI state
-    components/     sidebar.rs, prompt_bar.rs, conversation.rs,
+    components/     factory/ (the shell: brand, top bar with the project
+                    filter, left nav; the floor; badges; placeholders for
+                    screens not yet built), prompt_bar.rs, conversation.rs
+                    (a work order's page),
                     pull_requests.rs (`/pulls`: open pull requests and asking
                     for a review), review_report.rs (the findings card),
-                    markdown.rs (the court's prose: markdown, and mermaid
+                    markdown.rs (the agent's prose: markdown, and mermaid
                     fences drawn as diagrams. Raw HTML is escaped, never passed
                     through — the text is model output and it lands via
                     inner_html), browser_view.rs, resizer.rs (the drag handle
-                    the rail, the focused panel and the files rail's split all
-                    share), city_rail.rs over file_tree.rs and
-                    review_drawer.rs, source_view.rs and diff_view.rs (those
-                    two and the spyglass are alternatives for one panel, see
-                    `Aside`, and every line of either takes a note),
+                    the changes rail and the focused panel share),
+                    changes_rail.rs over review_drawer.rs, and diff_view.rs
+                    (that and the browser view are alternatives for one panel,
+                    see `Aside`, and every line of a diff takes a note),
                     note_composer.rs (the one box a note is written in, shared
                     with the proposal's margin), review_notes.rs,
                     wells.rs (the shared-resources screen), ports_badge.rs,
                     proposal/ (mod.rs the card, body.rs the annotatable blocks,
                     notes.rs the gathered margin, diff.rs a revision against
                     what it revises)
-
-  kingdom-citymap/  The map: every project drawn as a town on one disk.
-                    **Vendored** — Repo City
-                    (github.com/craigloewen-msft/repo-city-visualizer, MIT),
-                    copied in at 449f090 rather than depended on, so there is
-                    one project to maintain rather than two. Edit it here.
-                    Split by feature the same way kingdom-app is: `build`
-                    walks the disk and must never reach wasm; `engine` is Bevy
-                    and must never reach the server.
-    map/            The manifest: world-space geometry, plain serialisable
-                    data. The one *seam* on both targets. `works.rs` is the
-                    exception that proves it — what every live agent in the
-                    KINGDOM is changing, grouped by (CITY, PATH) rather than by
-                    plan, so a file three agents share is one house wearing
-                    three bands and two projects' src/main.rs stay two files.
-                    Here rather than in `engine` so `cargo test` can pin it
-    progress.rs     How much of the manifest has arrived, as a fraction and a
-                    line of text. On both targets because view.rs is
-                    hydrate-only, so arithmetic left there is never compiled
-                    by the suite
-    build/          Scanning a kingdom and laying it out (ssr). Repo City's own
-                    `Survey` was deliberately NOT taken: it finds projects by
-                    looking for `.git` and so drops a folder without one
-    engine/         Drawing it with Bevy (hydrate, plus native for its tests).
-                    activity.rs and works.rs are the two parts fed from outside
-                    the manifest, polled rather than pushed. NOTHING on the map
-                    animates itself; size is the only channel magnitude has.
-                    stars.rs rides on the camera in pixels, since the
-                    projection is orthographic and a star in the scene would
-                    zoom with the kingdom. raise.rs builds a world a slice at a
-                    time so the loading bar can move (see citymap.md).
-                    input.rs holds `Steering`: a drag or a wheel takes the
-                    camera away from the interface until the King hands it back
-    follow.rs       When the rail's map may move its camera, and where. The
-                    rule: the King opens a file, the chamber becomes about a
-                    different city, or the map changes home — and NOTHING else.
-                    A pure function, because a rule left in an effect is a rule
-                    nothing can pin. Its memory holds the PATH as well as the
-                    city, or a new file cannot be told from a stray wake
-    view.rs         `CityMap` — the canvas, the loading card, the free-look
-                    chip. Also publish_status: under automation the engine's
-                    ViewerStatus is mirrored onto window.__kingdom_map so a
-                    browser test can assert on values rather than pixels
-    mode.rs         Whether the map draws at all, and at what pace
 
   kingdom-browser/  Headless Chrome over CDP. Native only.
                     The Tool impls over it live in kingdom-app.
@@ -190,12 +140,12 @@ crates/
                     a target before pressing it (chromiumoxide moves and
                     presses in one CDP batch, so a page that decides what a
                     click means from what is hovered never sees the move —
-                    which is why nothing could click the map); DEFAULT_VIEWPORT,
-                    chosen against Kingdom's own responsive thresholds; and
+                    which is why a canvas could not be clicked); DEFAULT_VIEWPORT,
+                    chosen against the app's own responsive thresholds; and
                     WebGL, on by default, held affordable by two ceilings that
-                    are both needed (see citymap.md for the measurements).
+                    are both needed.
                     A session also ends: on the plan settling, after
-                    KINGDOM_BROWSER_IDLE, and by sweep_orphans at startup for
+                    FACTORY_BROWSER_IDLE, and by sweep_orphans at startup for
                     browsers a killed server never closed
     screencast.rs   CDP screencast, relayed to the spyglass. Paced by holding
                     the CDP ack, the only throttle Chrome offers: unpaced it
@@ -340,8 +290,7 @@ Six things learned by running it:
 **An isolated plan cannot reach the host's loopback**, by design: slirp4netns
 runs with `--disable-host-loopback`, so the King's own `127.0.0.1:3000` answers
 nothing from inside. That is the collision being prevented, with one surprising
-consequence: such a plan cannot browse *this* Kingdom's map at `?map=on`. See
-[`citymap.md`](citymap.md#looking-at-the-map-from-a-plans-browser).
+consequence: such a plan cannot browse the factory's own server.
 
 **It is not a security boundary.** A process in the namespace still has the
 whole filesystem and the King's uid. It cannot take another plan's port; it can
@@ -453,7 +402,7 @@ that binary and `current_exe` under the test harness is the harness:
 
 ```bash
 cargo build -p kingdom-app --bin kingdom-app --no-default-features --features ssr
-KINGDOM_HELPER_BINARY=target/debug/kingdom-app \
+FACTORY_HELPER_BINARY=target/debug/kingdom-app \
   cargo test-all -- --ignored a_symlink_out_of_the_workspace_is_not_followed
 ```
 
@@ -544,7 +493,7 @@ file the declaration lives in:
 | Level | File | Reached by | Registry key |
 |---|---|---|---|
 | a project | `<city>/.kingdom/services.toml`, committed | plans on that project | the city's key |
-| the King's machine | `$KINGDOM_HOME/services.toml`, never committed | plans on **every** project | `host` |
+| the King's machine | `$FACTORY_HOME/services.toml`, never committed | plans on **every** project | `host` |
 
 Everything downstream is a function of that key — the network `kingdom-<key>`,
 the container `kingdom-<key>-<name>`, the `/24` hashed from it, the reference
@@ -553,10 +502,8 @@ places, and a host well is stopped when the last plan *anywhere* lets go.
 `scopes_for` returns host first so a project's own declaration wins where the
 two collide: the more specific statement is the one the project meant.
 
-A well is also **drawn on the map**, standing on its city's square, with a
-channel to each agent drawing from it — which is what makes "isolated, yet still
-reaching the database" a picture rather than a paragraph. See
-[`citymap.md`](citymap.md#wells-and-networks-what-each-agent-is-plugged-into).
+The plant & resources screen lists every well with the plans drawing from it,
+which is what makes "isolated, yet still reaching the database" visible.
 
 ```mermaid
 flowchart LR
@@ -636,11 +583,11 @@ tested with sized filler.
 ## Where state lives
 
 Everything Kingdom records about itself lives in the King's own profile —
-`~/.kingdom/`, or wherever `KINGDOM_HOME` points — rather than inside the folder
+`~/.factory/`, or wherever `FACTORY_HOME` points — rather than inside the folder
 he opened:
 
 ```
-~/.kingdom/
+~/.factory/
   settings.json                  durable IDE settings: last kingdom, model, effort, isolation
   services.toml                  shared resources the King keeps for every project
   kingdoms/<key>/
@@ -655,7 +602,7 @@ he opened:
 host well is offered to every kingdom the King opens — that is the whole
 difference between it and a project's own. It also means a plan rehearsing
 Kingdom itself declares and sees its own, since `tools::child_environment`
-points such a plan at a `KINGDOM_HOME` inside its workspace.
+points such a plan at a `FACTORY_HOME` inside its workspace.
 
 `<key>` is the folder's own name plus a hash of its resolved path, so two
 projects both called `dev` do not share a drawer. It is derived and never
@@ -667,7 +614,7 @@ orphans real work.
 
 **Why out here.** Which folder was last opened is the one fact that cannot be
 read from inside a kingdom not yet opened, so it has nowhere else to live — and
-that is what lets the server come up on the map instead of the folder picker.
+that is what lets the server come up on the floor instead of the folder picker.
 The rest followed it: a plan record is Kingdom's bookkeeping, not the user's
 repository's, and `realms/` used to default to a *relative* path, so which
 proving grounds existed depended on where the server was launched from.

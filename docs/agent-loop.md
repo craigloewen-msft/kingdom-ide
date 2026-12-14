@@ -217,7 +217,7 @@ back to question one every time the court did anything.
 `PlanStatus::Drafting`, so a badge read off the status said "Drafting" in
 working green. `Attention` answers the different question, and is deliberately
 **not** a sixth `PlanStatus`: a status is where a plan is in its life, and a
-sixth variant would ripple through `ALL`, the map legend, `is_settled` and every
+sixth variant would ripple through `ALL`, `is_settled` and every
 match on plan state to say one word. `Plan::wants_attention` is the single
 definition, read by the rail, the chamber header and the pulse alike.
 
@@ -226,7 +226,7 @@ agent *reading* code to draw a plan up and an agent *changing* files under an
 approved one — the two halves this product's stance rests on. That distinction
 is `Permissions`, so a live plan is badged **Exploring** or **Working** by its
 remit. Attention outranks it: an agent with hands that stops to ask still reads
-"Question". The ranking lives in `sidebar::badge_for` and nowhere else, and the
+"Question". The ranking lives in `factory::badges::badge_for` and nowhere else, and the
 chamber header calls the same function.
 
 Two traps, both the same shape: **approval moves the permissions and nothing

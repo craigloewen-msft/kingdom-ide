@@ -1,0 +1,15 @@
+//! The factory's own screens and the shell they hang in.
+//!
+//! Everything older -- the conversation, the diff, the pull requests screen,
+//! the shared-resources screen -- is routed *inside* [`Shell`] rather than
+//! rewritten, so every flow that worked before the factory still works.
+
+mod badges;
+mod floor;
+mod shell;
+mod upcoming;
+
+pub(crate) use badges::{badge_for, rail_clock, since};
+pub use floor::Floor;
+pub use shell::{project_href, Shell};
+pub use upcoming::Upcoming;
