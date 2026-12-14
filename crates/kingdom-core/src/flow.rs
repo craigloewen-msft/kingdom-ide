@@ -860,10 +860,10 @@ pub fn wants_slot(item: &WorkItem) -> bool {
 /// The stage kinds the floor shows as columns, in order.
 pub const FLOOR_STATIONS: [StageKind; 7] = [
     StageKind::Triage,
+    StageKind::Review,
     StageKind::Reproduce,
     StageKind::Build,
     StageKind::Verify,
-    StageKind::Review,
     StageKind::Qc,
     StageKind::Ship,
 ];
@@ -876,6 +876,14 @@ mod tests {
     use crate::{CityId, Isolation};
 
     const AT: Option<Timestamp> = Some(Timestamp(1));
+
+    #[test]
+    fn review_sits_beside_triage_as_an_intake() {
+        assert_eq!(
+            &FLOOR_STATIONS[..2],
+            &[StageKind::Triage, StageKind::Review]
+        );
+    }
 
     fn item(line: Pipeline, n: u64) -> WorkItem {
         let mut item = WorkItem::new(
