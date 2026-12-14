@@ -2917,6 +2917,19 @@ pub async fn save_preferences(preferences: Preferences) -> Result<(), ServerFnEr
         .map_err(|e| ServerFnError::new(format!("could not remember your choices: {e}")))
 }
 
+/// The project last chosen for a new work order.
+#[server(LoadOrderProject, "/api")]
+pub async fn load_order_project() -> Result<Option<String>, ServerFnError> {
+    Ok(crate::profile::last_order_project())
+}
+
+/// Records the project for the next new work order.
+#[server(SaveOrderProject, "/api")]
+pub async fn save_order_project(project: String) -> Result<(), ServerFnError> {
+    crate::profile::remember_order_project(&project)
+        .map_err(|e| ServerFnError::new(format!("could not remember the project: {e}")))
+}
+
 /// The model browser tests go to, as saved; `None` is automatic.
 ///
 /// Kept apart from [`Preferences`] because those are saved whole by the

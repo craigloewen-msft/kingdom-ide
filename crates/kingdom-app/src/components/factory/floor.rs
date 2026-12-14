@@ -265,13 +265,33 @@ fn OrderComposer() -> impl IntoView {
     let (request, set_request) = signal(String::new());
     let (line, set_line) = signal(String::new());
     let (project, set_project) = signal(None::<CityId>);
+    // The project last chosen here, from the profile; loaded on the client only.
+    let remembered = LocalResource::new(|| async {
+        crate::api::load_order_project()
+            .await
+            .ok()
+            .flatten()
+            .map(CityId::new)
+    });
+    let remember = move |p: CityId| {
+        leptos::task::spawn_local(async move {
+            if let Err(e) = crate::api::save_order_project(p.to_string()).await {
+                leptos::logging::warn!("could not remember the project: {e}");
+            }
+        });
+    };
 
-    // The project follows the filter until the user picks one here.
+    // Your pick, then the filter, then the last project chosen here, then the
+    // first project.
     let target = Memo::new(move |_| {
-        project.get().or_else(|| state.project.get()).or_else(|| {
-            state
-                .kingdom
-                .with(|k| k.cities.first().map(|c| c.id.clone()))
+        let remembered = remembered.get().flatten();
+        state.kingdom.with(|k| {
+            order_target(
+                project.get(),
+                state.project.get(),
+                remembered,
+                &k.cities.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
+            )
         })
     });
     let lines = LocalResource::new(move || {
@@ -335,7 +355,8 @@ fn OrderComposer() -> impl IntoView {
         if text.trim().is_empty() || file.pending().get_untracked() {
             return;
         }
-        file.dispatch((project, text, line.get_untracked()));
+        file.dispatch((project.clone(), text, line.get_untracked()));
+        remember(project);
     };
 
     view! {
@@ -358,7 +379,11 @@ fn OrderComposer() -> impl IntoView {
                     prop:value=move || target.get().map(|p| p.to_string()).unwrap_or_default()
                     on:change=move |ev| {
                         let v = event_target_value(&ev);
-                        set_project.set((!v.is_empty()).then(|| CityId::new(v)));
+                        let picked = (!v.is_empty()).then(|| CityId::new(v));
+                        if let Some(p) = picked.clone() {
+                            remember(p);
+                        }
+                        set_project.set(picked);
                     }
                 >
                     {move || {
@@ -412,6 +437,21 @@ fn OrderComposer() -> impl IntoView {
     }
 }
 
+/// Which project a new work order goes to: the user's pick here, then the
+/// floor's filter, then the project last chosen here if it still exists, then
+/// the first project.
+fn order_target(
+    picked: Option<CityId>,
+    filter: Option<CityId>,
+    remembered: Option<CityId>,
+    cities: &[CityId],
+) -> Option<CityId> {
+    picked
+        .or(filter)
+        .or_else(|| remembered.filter(|r| cities.contains(r)))
+        .or_else(|| cities.first().cloned())
+}
+
 /// One plan on the floor, as a unit card.
 #[component]
 fn PlanCard(
@@ -460,6 +500,30 @@ fn PlanCard(
 mod tests {
     use super::*;
     use kingdom_core::{CityId, Isolation, ModelChoice, PlanId, Workspace};
+
+    #[test]
+    fn the_order_project_prefers_pick_then_filter_then_remembered() {
+        let id = |s: &str| CityId::new(s.to_string());
+        let cities = [id("a"), id("b"), id("c")];
+        assert_eq!(
+            order_target(Some(id("c")), Some(id("b")), Some(id("a")), &cities),
+            Some(id("c"))
+        );
+        assert_eq!(
+            order_target(None, Some(id("b")), Some(id("c")), &cities),
+            Some(id("b"))
+        );
+        assert_eq!(
+            order_target(None, None, Some(id("c")), &cities),
+            Some(id("c"))
+        );
+        // A remembered project that is gone falls back to the first.
+        assert_eq!(
+            order_target(None, None, Some(id("gone")), &cities),
+            Some(id("a"))
+        );
+        assert_eq!(order_target(None, None, None, &[]), None);
+    }
 
     fn plan(status: PlanStatus) -> Plan {
         let mut plan = Plan::opened(

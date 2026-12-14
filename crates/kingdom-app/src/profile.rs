@@ -309,6 +309,9 @@ pub struct Settings {
     /// every project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// The project last chosen in the new work order composer, by project id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_project: Option<String>,
     /// The intake switch is off: sources are not polled and nothing triaged
     /// is dispatched until it is switched back on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -382,6 +385,19 @@ pub fn remember_preferences(p: &crate::api::Preferences) -> std::io::Result<()> 
     if let Some(project) = &p.project {
         s.project = (!project.is_empty()).then(|| project.clone());
     }
+    save_settings(&s)
+}
+
+/// The project last chosen for a new work order, if one was recorded.
+pub fn last_order_project() -> Option<String> {
+    settings().order_project.filter(|p| !p.trim().is_empty())
+}
+
+/// Records the project for the next new work order, leaving every other
+/// setting alone.
+pub fn remember_order_project(project: &str) -> std::io::Result<()> {
+    let mut s = settings();
+    s.order_project = (!project.trim().is_empty()).then(|| project.to_string());
     save_settings(&s)
 }
 
@@ -622,6 +638,29 @@ mod tests {
 
         assert_eq!(preferences(), chosen);
         assert_eq!(last_kingdom(), Some(root.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn the_order_project_survives_and_leaves_other_settings_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let _p = Profile::at(dir.path());
+
+        assert_eq!(last_order_project(), None);
+        let chosen = crate::api::Preferences {
+            model: Some("m".into()),
+            effort: None,
+            isolation: Some(kingdom_core::Isolation::Isolated),
+            project: Some("agora".into()),
+        };
+        remember_preferences(&chosen).unwrap();
+        remember_order_project("forum").unwrap();
+
+        assert_eq!(last_order_project(), Some("forum".into()));
+        assert_eq!(preferences(), chosen);
+
+        // Saving preferences afterwards does not wipe it.
+        remember_preferences(&chosen).unwrap();
+        assert_eq!(last_order_project(), Some("forum".into()));
     }
 
     /// A file written before preferences existed still reads, with none set.
