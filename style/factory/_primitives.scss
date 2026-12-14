@@ -33,6 +33,7 @@
 .btn.good { border-color: var(--green); color: var(--green); background: transparent; }
 .btn.ghost { background: transparent; }
 .btn.sm { padding: 3px 8px; font-size: 12px; }
+.btn:disabled { opacity: .45; cursor: not-allowed; }
 .card { background: var(--panel); border: 1px solid var(--line-soft); border-radius: var(--radius); padding: 14px 16px; }
 .card + .card { margin-top: 12px; }
 .grid > .card + .card { margin-top: 0; }

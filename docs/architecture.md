@@ -41,6 +41,14 @@ crates/
                     rules, and the built-in lines. Pure
     flow.rs         The item state machine: advance(item, event) is the ONLY
                     way an item changes. Pure, table-tested
+    stop.rs         Why an item stopped (StopKind), the remedies each stop
+                    offers, loop detection and the time budget. Pure
+    guards.rs       Reading a unified diff for weakened tests and new
+                    dependencies. Pure
+    lease.rs        Who holds a port, a seat or a merge queue, and who
+                    queues behind them (LeaseBook). Pure
+    plant.rs        What the plant screen shows: machine, slots, leases,
+                    isolation by line. Pure
     sample.rs       Placeholder starter plans
     mockdata/       The Proving Grounds: synthetic fixtures, in Rust.
                     fixtures.rs is THE FAKE DATA
@@ -74,17 +82,22 @@ crates/
                     restart pick up effects nobody is performing
       runs.rs       One managed Plan per item (`managed_by`), one turn per
                     stage attempt, ended by the report_stage tool
-      executors.rs  Running a stage's checks, logs kept as evidence
+      executors.rs  Running a stage's checks (inside the run's namespaces
+                    when it is walled off), logs kept as evidence; the
+                    repro's red run and its red → green check
       ship.rs       Landing an item: squash onto the base, re-run checks on
-                    that commit, then fast-forward. One ship per project
+                    that commit, then fast-forward. One ship per project,
+                    through the project's merge-queue lease
+      leases.rs     The live LeaseBook: waiting for ports (also tried on the
+                    machine), check seats and merge queues, with patience
       store.rs      items/WO-n.json and events.jsonl in the profile
       lines.rs      Lines from .factory/lines/*.toml, ~/.factory/lines/,
                     then the built-ins
       intake.rs     Requests: sources from ~/.factory/sources.toml polled
                     through gh, a one-shot triage call per request, and
                     dispatch onto a line (or "needs you")
-    factory_api.rs  The work-item and intake server fns the floor, order,
-                    intake and QC screens use            (both targets)
+    factory_api.rs  The work-item, intake, remedy and plant server fns the
+                    factory screens use                  (both targets)
     events.rs       Publishing a plan's changes to its watchers, and a digest
                     of every plan to the rail                 (ssr)
     watch.rs        The chamber's push socket, and the rail's
@@ -136,7 +149,8 @@ crates/
 
     app.rs          Shell, routes, shared UI state
     components/     factory/ (the shell: brand, top bar with the project
-                    filter, left nav; the floor; intake; QC; badges;
+                    filter, left nav; the floor; intake; QC; the andon and
+                    its remedy bar; the plant; badges;
                     placeholders for screens not yet built), prompt_bar.rs, conversation.rs
                     (a work order's page),
                     pull_requests.rs (`/pulls`: open pull requests and asking

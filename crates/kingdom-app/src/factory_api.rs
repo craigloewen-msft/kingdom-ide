@@ -95,7 +95,10 @@ pub async fn stop_item(id: String, why: Option<String>) -> Result<WorkItem, Serv
         .unwrap_or_else(|| "Stopped by you.".to_string());
     crate::factory::engine::apply(
         &kingdom_core::WorkItemId::new(id),
-        kingdom_core::flow::Event::Stop { why },
+        kingdom_core::flow::Event::Stop {
+            why,
+            kind: kingdom_core::StopKind::Pulled,
+        },
     )
     .map_err(fail)
 }
@@ -108,6 +111,94 @@ pub async fn resume_item(id: String) -> Result<WorkItem, ServerFnError> {
         kingdom_core::flow::Event::Resume,
     )
     .map_err(fail)
+}
+
+/// Answers a stop with one of the remedies it offers (`stop::remedies`). The
+/// kinds that ask for words -- an answer, a note, a reason -- refuse to go on
+/// without them.
+#[server(ApplyRemedy, "/api")]
+pub async fn apply_remedy(
+    id: String,
+    kind: kingdom_core::RemedyKind,
+    text: String,
+) -> Result<WorkItem, ServerFnError> {
+    let item = crate::factory::engine::apply(
+        &kingdom_core::WorkItemId::new(id),
+        kingdom_core::flow::Event::Remedy(kingdom_core::Remedy::new(kind, text)),
+    )
+    .map_err(fail)?;
+    crate::factory::engine::nudge();
+    Ok(item)
+}
+
+/// What the machine is carrying: load, slots, who holds what, and how each
+/// line's work is walled off -- the lines of `project` only, if one is named.
+#[server(PlantStatusNow, "/api")]
+pub async fn plant_status(
+    project: Option<String>,
+) -> Result<kingdom_core::PlantStatus, ServerFnError> {
+    use kingdom_core::{LineIsolation, PlantStatus};
+    let (root, projects) = {
+        let k = crate::api::lock()?;
+        let projects: Vec<(String, std::path::PathBuf)> = k
+            .cities
+            .iter()
+            .filter(|c| project.as_deref().is_none_or(|p| c.id.as_str() == p))
+            .map(|c| (c.name.clone(), std::path::Path::new(&k.root).join(&c.path)))
+            .collect();
+        (k.root.clone(), projects)
+    };
+    let mut lines = Vec::new();
+    for (name, path) in projects {
+        let (found, _) = crate::factory::lines::for_project(&path);
+        lines.extend(found.into_iter().map(|l| LineIsolation {
+            project: name.clone(),
+            line: l.name,
+            isolation: l.isolation,
+            ports: l.ports,
+        }));
+    }
+    Ok(PlantStatus {
+        machine: machine(),
+        slots_used: crate::factory::engine::busy(&root),
+        slots_total: crate::factory::engine::MOST_RUNNING,
+        leases: crate::factory::leases::rows(),
+        lines,
+        namespaces_problem: crate::namespaces::availability()
+            .err()
+            .map(|e| e.to_string()),
+    })
+}
+
+/// The machine's cores, load and memory, from `/proc`. Zeros where it cannot
+/// be read, rather than an error: the rest of the plant is still worth seeing.
+#[cfg(feature = "ssr")]
+fn machine() -> kingdom_core::Machine {
+    let mut m = kingdom_core::Machine {
+        cpus: std::thread::available_parallelism().map_or(0, |n| n.get()),
+        ..Default::default()
+    };
+    if let Ok(load) = std::fs::read_to_string("/proc/loadavg") {
+        for (slot, v) in m.load.iter_mut().zip(load.split_whitespace()) {
+            *slot = v.parse().unwrap_or(0.0);
+        }
+    }
+    if let Ok(info) = std::fs::read_to_string("/proc/meminfo") {
+        for line in info.lines() {
+            let kb = || {
+                line.split_whitespace()
+                    .nth(1)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0)
+            };
+            if line.starts_with("MemTotal:") {
+                m.mem_total_kb = kb();
+            } else if line.starts_with("MemAvailable:") {
+                m.mem_available_kb = kb();
+            }
+        }
+    }
+    m
 }
 
 /// One saved check log for an item, by file name.

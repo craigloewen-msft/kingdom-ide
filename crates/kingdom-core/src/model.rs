@@ -559,6 +559,20 @@ pub enum Isolation {
 }
 
 impl Isolation {
+    /// The stronger of the two: a rung up the ladder never comes back down.
+    pub fn at_least(self, other: Isolation) -> Isolation {
+        let rank = |i: Isolation| match i {
+            Isolation::Shared => 0,
+            Isolation::Isolated => 1,
+            Isolation::Sealed => 2,
+        };
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
+    }
+
     /// Short label for the prompt bar's isolation panel. The chip itself reads
     /// "Isolation" whatever this says.
     pub fn label(&self) -> &'static str {

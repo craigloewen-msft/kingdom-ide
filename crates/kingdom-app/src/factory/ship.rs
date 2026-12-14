@@ -7,27 +7,31 @@
 //! where that is caught, and the second goes back to be built again rather
 //! than landing.
 //!
-//! One ship at a time per project, so the tip a re-check ran on is still the
-//! tip when the base moves.
+//! One ship at a time per project, through the project's merge queue lease
+//! (see `leases`), so the tip a re-check ran on is still the tip when the
+//! base moves. The floor shows who is waiting behind whom.
 
 use kingdom_core::flow::Event;
-use kingdom_core::{CheckOutcome, CityId, WorkItem};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
-
-fn dock(project: &CityId) -> Arc<tokio::sync::Mutex<()>> {
-    static DOCKS: OnceLock<Mutex<HashMap<CityId, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
-    let mut docks = DOCKS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    docks.entry(project.clone()).or_default().clone()
-}
+use kingdom_core::{CheckOutcome, ItemState, LeaseMode, WorkItem};
 
 /// Lands `item`'s work, or says why not. Always returns an event: shipping
 /// cannot leave an item without an answer.
 pub async fn ship(item: &WorkItem, attempt: u32) -> Event {
-    let _held = dock(&item.project).lock_owned().await;
+    let who = item.id.clone();
+    let _held = match super::leases::acquire(
+        &super::leases::merge_queue(item.project.as_str()),
+        LeaseMode::Exclusive,
+        &super::leases::holder(&item.id),
+        None,
+        || super::engine::item(&item.id).is_some_and(|i| i.state == ItemState::Running),
+        move |w| super::engine::note_waiting(&who, w),
+    )
+    .await
+    {
+        Ok(held) => held,
+        // Stopped while it queued; this answer will be refused.
+        Err(why) => return Event::ShipRefused { why },
+    };
 
     let Some(run) = item.run.clone() else {
         return Event::ShipRefused {

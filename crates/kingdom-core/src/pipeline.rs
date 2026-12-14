@@ -329,6 +329,10 @@ pub struct Pipeline {
     pub autonomy: Autonomy,
     #[serde(default)]
     pub isolation: Isolation,
+    /// Ports the work binds while it runs. On this machine they are leased,
+    /// so two items needing port 3000 take turns instead of colliding.
+    #[serde(default)]
+    pub ports: Vec<u16>,
     #[serde(default)]
     pub budget: Budget,
     /// How many times Verify may send work back to Build before it stops.
@@ -368,6 +372,7 @@ impl Pipeline {
             accepts: accepts.iter().map(|s| s.to_string()).collect(),
             autonomy: Autonomy::default(),
             isolation: Isolation::Shared,
+            ports: Vec::new(),
             budget: Budget::default(),
             repair_loops: default_repair_loops(),
             sample_every: default_sample_every(),
@@ -523,6 +528,8 @@ struct RawLine {
     autonomy: Option<u8>,
     #[serde(default)]
     isolation: Option<String>,
+    #[serde(default)]
+    ports: Vec<u16>,
     #[serde(default)]
     budget: Option<Budget>,
     #[serde(default)]
@@ -729,6 +736,7 @@ impl RawLine {
             accepts: self.accepts,
             autonomy,
             isolation,
+            ports: self.ports,
             budget: self.budget.unwrap_or_default(),
             repair_loops: self.repair_loops.unwrap_or_else(default_repair_loops),
             sample_every: self.sample_every.unwrap_or_else(default_sample_every),
@@ -763,6 +771,7 @@ name = "Bug fix"
 accepts = ["bug"]
 autonomy = 3
 isolation = "isolated"
+ports = [3000]
 budget = { usd = 4.00, wall_minutes = 90 }
 repair_loops = 2
 
@@ -797,6 +806,7 @@ signals = ["issue_reopened"]
         assert_eq!(line.name, "Bug fix");
         assert_eq!(line.autonomy, Autonomy(3));
         assert_eq!(line.isolation, Isolation::Isolated);
+        assert_eq!(line.ports, vec![3000]);
         assert_eq!(line.budget.wall_minutes, Some(90));
         assert_eq!(line.stages.len(), 7);
         assert_eq!(line.stages[1].model.as_deref(), Some("sonnet-5.5"));

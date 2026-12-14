@@ -6,7 +6,7 @@
 //
 //   abstracts/  tokens and mixins — emit no CSS on their own
 //   base/       document-level defaults
-//   factory/    the shell, the floor and the primitives the factory screens share
+//   factory/    the shell, the floor, the andon and the primitives the factory screens share
 //   components/ one file per component module in kingdom-app
 //   status      state colours shared by more than one component
 //
@@ -19,6 +19,7 @@
 @use "factory/primitives";
 @use "factory/floor";
 @use "factory/intake";
+@use "factory/andon";
 
 @use "components/choose-kingdom";
 @use "components/review";

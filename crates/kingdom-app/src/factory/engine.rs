@@ -20,8 +20,8 @@ use super::store;
 use crate::api::lock;
 use kingdom_core::flow::{self, Event, Policy};
 use kingdom_core::{
-    CheckOutcome, CityId, Effect, ItemState, PlanId, PlanStatus, StageReport, Timestamp, WorkItem,
-    WorkItemId,
+    stop, CheckOutcome, CheckResult, CityId, Effect, Entry, ItemState, PlanId, PlanStatus, Speaker,
+    StageKind, StageReport, StopKind, Timestamp, WorkItem, WorkItemId,
 };
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,6 +59,11 @@ fn in_flight() -> std::sync::MutexGuard<'static, HashSet<Slot>> {
     engine().in_flight.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// How many of the factory at `root`'s slots are working now.
+pub fn busy(root: &str) -> usize {
+    in_flight().iter().filter(|(r, _)| r == root).count()
+}
+
 /// Starts the engine, once. Safe to call from anywhere on the server; outside
 /// a tokio runtime it does nothing.
 pub fn start() {
@@ -93,6 +98,7 @@ pub fn item(id: &WorkItemId) -> Option<WorkItem> {
 /// One pass: dispatch what can be, and pick up anything orphaned.
 pub fn tick() {
     super::intake::tick();
+    watchdog();
     let (root, items): (String, Vec<WorkItem>) = match lock() {
         Ok(k) => (k.root.clone(), k.items.clone()),
         Err(_) => return,
@@ -144,6 +150,69 @@ pub fn tick() {
     }
 }
 
+/// Stops work that has gone wrong without anyone noticing: an agent making
+/// the same call over and over, or an item past its line's time budget.
+fn watchdog() {
+    let Ok(k) = lock() else { return };
+    let now = Timestamp::now();
+    let mut stops: Vec<(WorkItemId, String, StopKind)> = Vec::new();
+    for item in &k.items {
+        if let Some(why) = now.and_then(|now| stop::over_budget(item, now)) {
+            stops.push((item.id.clone(), why, StopKind::BudgetExceeded));
+            continue;
+        }
+        if !matches!(item.pending_effect, Some(Effect::StartRun { .. })) {
+            continue;
+        }
+        let Some(plan) = item.run.as_ref().and_then(|r| k.plan(r)) else {
+            continue;
+        };
+        // This stage's calls only: everything since the factory last spoke.
+        let start = plan
+            .transcript
+            .iter()
+            .rposition(|e| matches!(e, Entry::Message(m) if m.speaker == Speaker::User))
+            .map_or(0, |i| i + 1);
+        let calls: Vec<(&str, &serde_json::Value)> = plan.transcript[start..]
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Tool(c) => Some((c.tool.as_str(), &c.input)),
+                _ => None,
+            })
+            .collect();
+        if stop::going_in_circles(calls.iter().copied()) {
+            let (tool, _) = calls[calls.len() - 1];
+            stops.push((
+                item.id.clone(),
+                format!(
+                    "The agent made the same `{tool}` call {} times in a row, so it was \
+                     stopped.",
+                    stop::SAME_CALLS
+                ),
+                StopKind::LoopDetected,
+            ));
+        }
+    }
+    drop(k);
+    for (id, why, kind) in stops {
+        let _ = apply(&id, Event::Stop { why, kind });
+    }
+}
+
+/// Records what an item is waiting behind, for the floor to show. Not an
+/// event: nothing about the item's place on its line has changed.
+pub fn note_waiting(id: &WorkItemId, waiting_on: Option<String>) {
+    let Ok(mut k) = lock() else { return };
+    let root = std::path::PathBuf::from(&k.root);
+    if let Some(item) = k.items.iter_mut().find(|i| &i.id == id) {
+        if item.waiting_on != waiting_on {
+            item.waiting_on = waiting_on;
+            let saved = item.clone();
+            let _ = store::save(&root, &saved);
+        }
+    }
+}
+
 fn claim(root: &str, id: &WorkItemId) -> bool {
     in_flight().insert((root.to_string(), id.clone()))
 }
@@ -175,6 +244,7 @@ fn spawn(root: String, id: WorkItemId, effect: Effect, resumed: bool) {
             Ok(None) => None,
             Err(_) => Some(Event::Stop {
                 why: "The factory hit an internal error carrying this out.".into(),
+                kind: StopKind::Fault,
             }),
         };
         release(&root, &id);
@@ -203,8 +273,14 @@ async fn perform(id: &WorkItemId, effect: Effect, resumed: bool) -> Option<Event
                     return None;
                 }
             }
+            if let Err(why) = super::leases::hold_ports(&item).await {
+                return Some(collision(why));
+            }
             if let Err(why) = super::runs::run_stage(id, stage, attempt).await {
-                return Some(Event::Stop { why });
+                return Some(Event::Stop {
+                    why,
+                    kind: StopKind::Fault,
+                });
             }
             let after = self::item(id)?;
             Some(
@@ -214,11 +290,20 @@ async fn perform(id: &WorkItemId, effect: Effect, resumed: bool) -> Option<Event
             )
         }
         Effect::RunChecks { stage, attempt } => {
-            let spec = item.line.stages.get(stage)?.clone();
+            let mut spec = item.line.stages.get(stage)?.clone();
             let bench = match super::executors::Bench::for_item(&item) {
                 Ok(b) => b,
-                Err(why) => return Some(Event::Stop { why }),
+                Err(why) => return Some(fault(why)),
             };
+            if !guard(&item, &bench).await {
+                return None;
+            }
+            if let Err(why) = super::leases::hold_ports(&item).await {
+                return Some(collision(why));
+            }
+            if spec.kind == StageKind::Verify {
+                spec.checks.extend(super::executors::repro_check(&item));
+            }
             let results = super::executors::run_checks(
                 &bench,
                 &spec,
@@ -239,8 +324,70 @@ async fn perform(id: &WorkItemId, effect: Effect, resumed: bool) -> Option<Event
                     return Some(event);
                 }
             }
+            if let Err(why) = super::leases::hold_ports(&item).await {
+                return Some(collision(why));
+            }
             Some(super::ship::ship(&item, attempt).await)
         }
+        Effect::ConfirmRed { attempt, .. } => {
+            let Some(cmd) = item.repro.clone() else {
+                return Some(fault(format!("{id} has no repro to run.")));
+            };
+            let bench = match super::executors::Bench::for_item(&item) {
+                Ok(b) => b,
+                Err(why) => return Some(fault(why)),
+            };
+            if let Err(why) = super::leases::hold_ports(&item).await {
+                return Some(collision(why));
+            }
+            let result: CheckResult =
+                super::executors::confirm_red(&bench, &cmd, &format!("reproduce-{attempt}")).await;
+            Some(Event::ReproChecked { result })
+        }
+    }
+}
+
+fn fault(why: String) -> Event {
+    Event::Stop {
+        why,
+        kind: StopKind::Fault,
+    }
+}
+
+fn collision(why: String) -> Event {
+    Event::Stop {
+        why: format!(
+            "{why} Another item, or something outside the factory, is using it. Give this \
+             work a network of its own, or try again once it is free."
+        ),
+        kind: StopKind::ResourceCollision,
+    }
+}
+
+/// Runs the guards over the item's change and tells the machine what they
+/// found. `false` when that stopped the item, so its checks should not run.
+async fn guard(item: &WorkItem, bench: &super::executors::Bench) -> bool {
+    let Some(workspace) = &bench.workspace else {
+        return true;
+    };
+    let Some(diff) = crate::review::unified(workspace).await else {
+        return true;
+    };
+    let findings = kingdom_core::guards::inspect(&diff);
+    let assessed = kingdom_core::risk::assess(&findings.signals(kingdom_core::risk::RiskSignals {
+        size: item.size,
+        ..Default::default()
+    }));
+    let event = Event::Guarded {
+        trips: findings.trips.iter().map(|t| t.describe()).collect(),
+        weakened: findings.weakened(),
+        risk: assessed.risk,
+        reasons: assessed.reasons,
+    };
+    match apply(&item.id, event) {
+        Ok(next) => !matches!(next.state, ItemState::Stopped { .. }),
+        // Stopped or scrapped meanwhile: no checks either way.
+        Err(_) => false,
     }
 }
 
@@ -329,6 +476,22 @@ pub fn apply(id: &WorkItemId, event: Event) -> Result<WorkItem, String> {
         if let Some(run) = &next.run {
             crate::turns::halt(run);
         }
+    }
+
+    // Nothing to hold any more: a stopped item or one at a gate waits on a
+    // person, and one that settled is done. The servers it started go with
+    // its ports.
+    if !matches!(next.state, ItemState::Queued | ItemState::Running) {
+        let holder = super::leases::holder(id);
+        let held_ports = super::leases::rows().iter().any(|r| {
+            r.resource.starts_with("tcp:") && r.holders.iter().any(|h| h.holder == holder)
+        });
+        if held_ports {
+            if let Some(run) = &next.run {
+                crate::terminal::shutdown(run);
+            }
+        }
+        super::leases::release_all(&holder);
     }
 
     nudge();
@@ -433,6 +596,7 @@ pub fn accept_report(
         status: report.status,
         summary: report.summary,
         evidence: report.evidence,
+        repro: report.repro,
     });
     let saved = item.clone();
     store::save(&root, &saved).map_err(|e| format!("Could not keep the report: {e}"))?;

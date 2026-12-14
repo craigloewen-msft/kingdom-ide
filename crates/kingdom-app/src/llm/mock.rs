@@ -702,6 +702,13 @@ impl MockModel {
 /// - `[[scenario:report-stale]]` -- reports the wrong attempt first, is
 ///   refused, then reports the right one.
 /// - `[[scenario:no-report]]` -- ends the turn in prose, never reporting.
+/// - `[[scenario:no-repro]]` -- Reproduce reports without a repro.
+/// - `[[scenario:repro-green]]` -- Reproduce's repro passes before the fix.
+/// - `[[scenario:weaken-tests]]` -- Build also adds a test marked to be skipped.
+/// - `[[scenario:loop]]` -- makes the same call over and over, never reporting.
+///
+/// Otherwise Reproduce leaves `.factory-demo/<item>.repro.sh`, which fails
+/// until Build has written `.factory-demo/<item>.md`: red, then green.
 fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
     let header = prompt.lines().next().unwrap_or_default();
     let attempt: u64 = header
@@ -716,6 +723,7 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
         .unwrap_or("WO-0")
         .to_string();
     let building = header.contains(" -- Build,");
+    let reproducing = header.contains(" -- Reproduce,");
     let marker = Scenario::marker(prompt).unwrap_or_default();
 
     let since: Vec<&kingdom_core::ToolCall> = brief
@@ -729,16 +737,22 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
         })
         .collect();
 
+    let repro_script = format!(".factory-demo/{item}.repro.sh");
+    let repro = (reproducing && marker != "no-repro").then(|| format!("bash {repro_script}"));
     let report = |id: &str, attempt: u64, status: &str, summary: String, evidence: Vec<String>| {
+        let mut input = serde_json::json!({
+            "attempt": attempt,
+            "status": status,
+            "summary": summary,
+            "evidence": evidence,
+        });
+        if let Some(repro) = &repro {
+            input["repro"] = serde_json::Value::String(repro.clone());
+        }
         Reply::Acts(Acts::plain(vec![Act {
             id: id.to_string(),
             tool: "report_stage".to_string(),
-            input: serde_json::json!({
-                "attempt": attempt,
-                "status": status,
-                "summary": summary,
-                "evidence": evidence,
-            }),
+            input,
         }]))
     };
 
@@ -761,6 +775,17 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
                     .into(),
             })
         }
+        "loop" => {
+            return Reply::Acts(Acts::plain(vec![Act {
+                id: format!("mock-loop-{}", since.len()),
+                tool: "bash".to_string(),
+                input: serde_json::json!({
+                    "op": "run",
+                    "cmd": "sleep 1; echo still looking",
+                    "wait_seconds": 30,
+                }),
+            }]))
+        }
         "report-stale" if since.is_empty() => {
             return report(
                 "mock-report-stale",
@@ -782,7 +807,41 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
     }
 
     if !since.iter().any(|d| d.tool != "report_stage") {
-        let act = if building {
+        let act = if reproducing {
+            let check = if marker == "repro-green" {
+                "true".to_string()
+            } else {
+                format!("test -f .factory-demo/{item}.md")
+            };
+            Act {
+                id: "mock-repro-1".to_string(),
+                tool: "bash".to_string(),
+                input: serde_json::json!({
+                    "op": "run",
+                    "cmd": format!(
+                        "mkdir -p .factory-demo && printf '%s\\n' '{check}' > {repro_script} && cat {repro_script}"
+                    ),
+                    "wait_seconds": 30,
+                }),
+            }
+        } else if building && marker == "weaken-tests" {
+            let file = format!(".factory-demo/{item}.md");
+            let test = format!(
+                ".factory-demo/{}_test.rs",
+                item.to_lowercase().replace('-', "_")
+            );
+            Act {
+                id: "mock-build-1".to_string(),
+                tool: "bash".to_string(),
+                input: serde_json::json!({
+                    "op": "run",
+                    "cmd": format!(
+                        "mkdir -p .factory-demo && printf '%s\\n' 'Work for {item}.' > {file} && printf '%s\\n' '#[test]' '#[ignore]' 'fn still_broken() {{}}' > {test}"
+                    ),
+                    "wait_seconds": 30,
+                }),
+            }
+        } else if building {
             let file = format!(".factory-demo/{item}.md");
             Act {
                 id: "mock-build-1".to_string(),

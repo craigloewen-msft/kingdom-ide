@@ -682,9 +682,10 @@ pub fn dispatch(id: &RequestId, line: Option<&str>) -> Result<WorkItem, String> 
         .as_ref()
         .map(|t| (t.size, t.risk))
         .unwrap_or_default();
+    let untrusted_work = request.trust == Trust::Untrusted && line.builds();
     let assessed = assess(&RiskSignals {
         size,
-        untrusted_work: request.trust == Trust::Untrusted && line.builds(),
+        untrusted_work,
         ..Default::default()
     });
     let mut reasons = assessed.reasons;
@@ -701,6 +702,11 @@ pub fn dispatch(id: &RequestId, line: Option<&str>) -> Result<WorkItem, String> 
         item.risk_reasons = reasons;
         item.from_request = Some(request.id.clone());
         item.external = request.external.clone();
+        // Text from a stranger steers this work: it gets a machine of its
+        // own, with nothing of the user's it was not given.
+        if untrusted_work {
+            item.isolation = Some(kingdom_core::Isolation::Sealed);
+        }
     })?;
     let item_id = item.id.clone();
     change(id, |r| r.state = RequestState::Dispatched { item: item_id })?;

@@ -1,7 +1,9 @@
 //! The application shell and root component.
 
 use crate::api::{get_kingdom, open_kingdom};
-use crate::components::factory::{Floor, IntakePage, OrderPage, QcInbox, Shell, Upcoming};
+use crate::components::factory::{
+    AndonPage, Floor, IntakePage, OrderPage, PlantPage, QcInbox, Shell, Upcoming,
+};
 use crate::components::{Conversation, PullRequestsView, SharedResourcesView};
 use kingdom_core::{Attention, CityId, Isolation, Kingdom, ModelChoice, Plan, WorkspaceMode};
 use leptos::prelude::*;
@@ -569,20 +571,11 @@ pub fn App() -> impl IntoView {
                         // bookmarks from before the factory still resolve.
                         <Route path=path!("plan/:id") view=Conversation/>
                         <Route path=path!("pulls") view=PullRequestsView/>
-                        <Route path=path!("plant") view=SharedResourcesView/>
+                        <Route path=path!("plant") view=PlantPage/>
                         <Route path=path!("resources") view=SharedResourcesView/>
                         <Route path=path!("intake") view=IntakePage/>
                         <Route path=path!("qc") view=QcInbox/>
-                        <Route
-                            path=path!("andon")
-                            view=|| view! {
-                                <Upcoming
-                                    title="Andon"
-                                    blurb="Every stop on the line, its diagnosis, and one-click remedies."
-                                    milestone="M3"
-                                />
-                            }
-                        />
+                        <Route path=path!("andon") view=AndonPage/>
                         <Route
                             path=path!("lines")
                             view=|| view! {

@@ -269,6 +269,93 @@ the steps above:
 **Demo:** a fix that deletes a test is stopped by the guard. Two items fighting
 over :3000 → one queues, and Andon offers "give it a network of its own".
 
+**Status:** done except M3.2, M3.3, M3.4, M3.10 and M3.11 (below).
+`factory::tests` covers each of these:
+
+- a bug shown red then green
+- a repro that already passes, which stops the item and can be waived once
+- a skipped test caught by the guard, then allowed with a reason
+- two holders of one port: the item waits and says on whom, then runs
+- a port waited on too long, which stops as a collision; "own network" then
+  runs it isolated
+- a run making the same call over and over, which is stopped
+
+The guard and no-repro stops, the remedy bar, "resolved today" and the plant
+were also driven in the browser. Where it differs from the steps above:
+
+- **Repro (M3.1).** Reproduce reports `repro`, the one command that shows
+  the bug.
+  - The engine runs it on the worktree straight after Reproduce, where it
+    must fail. A missing command (exit 126 or 127) counts as no repro.
+  - It runs again as the check "repro (red → green)" at Verify and before
+    Ship, where it must pass.
+  - It does not run on the base commit, because the test is new on the
+    worktree.
+  - Three tries without a failing repro stop the item as **No failing
+    repro**. The remedies are: try again with a hint, continue without one
+    (recorded as a doubt), or scrap.
+- **Stops (M3.6).** `stop::StopKind` has 11 kinds, and `stop::remedies`
+  lists the ways out of each. Remedies that need words (an answer, a note or
+  a justification) refuse to go on without them.
+  - Managed runs never get `ask_user_question`. A stuck run reports
+    `blocked`, which becomes a **Question** stop, and the **Answer** remedy
+    hands the answer back to the same run.
+  - The watchdog stops an item over its line's `wall_minutes`, counting only
+    time since the user last touched it. Spend in dollars is not enforced,
+    because cost is tracked in tokens.
+  - The watchdog also stops a run whose last five tool calls were identical.
+  - A panicking effect becomes a **Fault** stop.
+  - One server fn, `apply_remedy`, serves every remedy. Pulling the cord is
+    a Stop of kind **Pulled**.
+- **Guards (M3.5).** `guards::inspect` reads the unified diff, including
+  untracked files. It catches:
+  - deleted test files
+  - removed tests
+  - `#[ignore]`, `.skip` and `.only`
+  - fewer assertions
+  - new dependencies in Cargo, npm, Python, Go and Ruby manifests
+
+  A guard can raise an item's risk but never lower it. Weakened tests stop
+  the item until the user allows them with a reason, which is kept on record.
+  Path ownership (M3.11) is deferred.
+- **Leases (M3.8, M3.9).** `lease.rs` is pure; `factory/leases.rs` wraps it
+  with waiting. There are three kinds of lease:
+  - **Ports.** A line declares `ports = [3000]`. A port is also test-bound on
+    the machine, so a process outside the factory counts as a holder.
+  - **Check seats.** A counted lease of max(2, cores ÷ 4). It replaces the
+    build-cache lease: every worktree has its own target directory, so the
+    real contention is CPU.
+  - **One merge queue per project.** It replaces the old ship mutex.
+
+  How they behave:
+  - Ports are held from the first stage that needs them until the item
+    leaves Running. Releasing them stops the run's terminals.
+  - After 10 minutes of waiting, an item stops as a **Resource collision**.
+    "Give it a network of its own" raises the item's isolation, and the run
+    is torn down and re-walled between turns (`runs::raise_isolation`). An
+    isolated item takes no port leases.
+  - Browser seats (M3.10) are deferred.
+- **Isolation (M3.12).** A line's `isolation` applies, and an item can raise
+  it but never lower it (`WorkItem::effective_isolation`). An untrusted
+  request on a line that builds runs **Sealed**.
+- **Screens.** `/andon` has stop cards with a remedy bar, a seven-day "what
+  pulls the cord" table and "resolved today". The same remedy bar replaces
+  Resume on an item's page. `/plant` shows:
+  - CPU, memory and slot meters
+  - the leases table, with who waits behind whom
+  - isolation by line
+  - a link to the shared services, which stay at `/resources`
+
+  An item waiting on a lease says so on its card.
+- **Deferred:**
+  - M3.2: holdout scenarios, which need the Sealed verifier run
+  - M3.3: the browser tour
+  - M3.4: the cross-family judge
+  - M3.10: browser seats
+  - M3.11: path ownership
+
+  Each is separable and none blocks M4.
+
 ---
 
 ## M4: Earned autonomy, metrics, kaizen

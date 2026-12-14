@@ -109,8 +109,12 @@ pub enum ItemState {
     /// At a gate, waiting for the user.
     Waiting(Gate),
     /// Stopped: something went wrong that the factory will not retry on its
-    /// own. Resumed by the user.
-    Stopped { why: String },
+    /// own. Resumed by the user, through one of [`crate::stop::remedies`].
+    Stopped {
+        why: String,
+        #[serde(default)]
+        kind: crate::stop::StopKind,
+    },
     /// Landed on its base branch.
     Shipped { commit: String, into: String },
     /// Finished on a line that has nothing to land, such as a review.
@@ -193,6 +197,9 @@ pub struct StageReport {
     pub summary: String,
     #[serde(default)]
     pub evidence: Vec<String>,
+    /// From Reproduce: the command that shows the problem, and must fail now.
+    #[serde(default)]
+    pub repro: Option<String>,
 }
 
 /// One check run at Verify (or again before shipping).
@@ -252,6 +259,8 @@ pub enum Effect {
     RunChecks { stage: usize, attempt: u32 },
     /// Rebase, re-check and fast-forward.
     Ship { stage: usize, attempt: u32 },
+    /// Run the repro Reproduce reported, which must fail before any fix.
+    ConfirmRed { stage: usize, attempt: u32 },
 }
 
 impl Effect {
@@ -259,7 +268,8 @@ impl Effect {
         match self {
             Effect::StartRun { stage, .. }
             | Effect::RunChecks { stage, .. }
-            | Effect::Ship { stage, .. } => *stage,
+            | Effect::Ship { stage, .. }
+            | Effect::ConfirmRed { stage, .. } => *stage,
         }
     }
 
@@ -267,7 +277,8 @@ impl Effect {
         match self {
             Effect::StartRun { attempt, .. }
             | Effect::RunChecks { attempt, .. }
-            | Effect::Ship { attempt, .. } => *attempt,
+            | Effect::Ship { attempt, .. }
+            | Effect::ConfirmRed { attempt, .. } => *attempt,
         }
     }
 }
@@ -296,6 +307,10 @@ pub enum TrailKind {
     Resumed,
     Scrapped,
     Note,
+    /// A guard looked at the change.
+    Guarded,
+    /// The user applied a remedy to a stop.
+    Remedied,
 }
 
 /// One line of an item's history.
@@ -307,6 +322,9 @@ pub struct TrailEntry {
     pub stage: usize,
     pub kind: TrailKind,
     pub note: String,
+    /// For a stop: what kind it was, so the andon can count them.
+    #[serde(default)]
+    pub stop: Option<crate::stop::StopKind>,
 }
 
 /// One request travelling down a line.
@@ -366,6 +384,24 @@ pub struct WorkItem {
     /// Why its risk is what it is, in the user's words.
     #[serde(default)]
     pub risk_reasons: Vec<String>,
+    /// The command Reproduce left that shows the problem. Run at Reproduce,
+    /// where it must fail, and at every check after, where it must pass.
+    #[serde(default)]
+    pub repro: Option<String>,
+    /// The repro's run before the fix: the "red" of red → green.
+    #[serde(default)]
+    pub repro_red: Option<CheckResult>,
+    /// Rules the user let this item past, by [`crate::stop::StopKind::waiver`].
+    #[serde(default)]
+    pub waived: Vec<String>,
+    /// Stronger isolation than its line's, when the item needs it: untrusted
+    /// text, or a port it could not share.
+    #[serde(default)]
+    pub isolation: Option<crate::Isolation>,
+    /// What it is queued behind right now, while it waits for a resource:
+    /// "tcp:3000, held by WO-2".
+    #[serde(default)]
+    pub waiting_on: Option<String>,
     #[serde(default)]
     pub created_at: Option<Timestamp>,
     #[serde(default)]
@@ -407,6 +443,11 @@ impl WorkItem {
             from_request: None,
             external: None,
             risk_reasons: Vec::new(),
+            repro: None,
+            repro_red: None,
+            waived: Vec::new(),
+            isolation: None,
+            waiting_on: None,
             created_at: at,
             updated_at: at,
         };
@@ -421,9 +462,30 @@ impl WorkItem {
             stage: self.stage,
             kind,
             note: note.into(),
+            stop: None,
         });
         if at.is_some() {
             self.updated_at = at;
+        }
+    }
+
+    /// The isolation its runs and checks get: its line's, or stronger.
+    pub fn effective_isolation(&self) -> crate::Isolation {
+        match self.isolation {
+            Some(i) => self.line.isolation.at_least(i),
+            None => self.line.isolation,
+        }
+    }
+
+    pub fn waives(&self, rule: &str) -> bool {
+        self.waived.iter().any(|w| w == rule)
+    }
+
+    /// The kind of stop it is in, if it is stopped.
+    pub fn stop_kind(&self) -> Option<crate::stop::StopKind> {
+        match &self.state {
+            ItemState::Stopped { kind, .. } => Some(*kind),
+            _ => None,
         }
     }
 
@@ -606,6 +668,7 @@ mod tests {
             status: ReportStatus::Done,
             summary: "Fixed the off-by-one".into(),
             evidence: vec!["test output".into()],
+            repro: None,
         });
         item.checks.push(CheckResult {
             name: "tests".into(),

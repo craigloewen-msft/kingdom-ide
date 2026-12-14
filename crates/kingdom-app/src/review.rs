@@ -133,6 +133,45 @@ pub async fn changes(workspace: &Workspace) -> ChangeSummary {
     }
 }
 
+/// The whole change as one unified diff against the base, for the factory's
+/// guards (`kingdom_core::guards`). Untracked files are included as new
+/// files, every line added. `None` when there is nothing to compare: no
+/// workspace, no repository, no commits.
+pub async fn unified(workspace: &Workspace) -> Option<String> {
+    let root = Path::new(&workspace.path);
+    if !root.is_dir() {
+        return None;
+    }
+    let against = default_branch(root, workspace).await?;
+    let mut out = git(root, &["diff", "--no-color", "-M", &against.commit])
+        .await
+        .ok()?;
+    let raw = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])
+        .await
+        .unwrap_or_default();
+    for path in raw
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .take(MOST_UNTRACKED)
+    {
+        let bytes = std::fs::read(root.join(path)).unwrap_or_default();
+        out.push_str(&format!(
+            "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n"
+        ));
+        if bytes.len() as u64 > MOST_BYTES || looks_binary(&bytes) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        out.push_str(&format!("@@ -0,0 +1,{} @@\n", text.lines().count()));
+        for line in text.lines() {
+            out.push('+');
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    Some(out)
+}
+
 /// One file's difference from the base, paired into side-by-side rows.
 ///
 /// `path` is relative to the workspace and has already been through a

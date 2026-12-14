@@ -27,8 +27,9 @@ impl Tool for ReportStage {
          `attempt` number from your instructions, `status` `done` when the stage's job is \
          finished or `blocked` when you cannot finish it without help, a short `summary` \
          of what you did or what is in the way, and `evidence`: the commands you ran and \
-         what they showed, or files you wrote. This must be the only tool call in the \
-         response."
+         what they showed, or files you wrote. At a Reproduce stage, also pass `repro`: \
+         the one command that runs the test you wrote, which must fail now and pass once \
+         the problem is fixed. This must be the only tool call in the response."
             .to_string()
     }
 
@@ -43,6 +44,10 @@ impl Tool for ReportStage {
                     "type": "array",
                     "items": { "type": "string" },
                     "description": "Commands run and their results, or files written."
+                },
+                "repro": {
+                    "type": "string",
+                    "description": "Reproduce only: the command that runs your failing test, from the workspace root."
                 }
             },
             "required": ["attempt", "status", "summary"]
@@ -68,6 +73,7 @@ pub struct Report {
     pub status: ReportStatus,
     pub summary: String,
     pub evidence: Vec<String>,
+    pub repro: Option<String>,
 }
 
 fn read(input: &Value) -> Result<Report, Refusal> {
@@ -105,11 +111,17 @@ fn read(input: &Value) -> Result<Report, Refusal> {
             .collect(),
         Some(_) => return Err(bad("`evidence` must be a list of strings")),
     };
+    let repro = match input.get("repro") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        Some(_) => return Err(bad("`repro` must be a command, as a string")),
+    };
     Ok(Report {
         attempt,
         status,
         summary,
         evidence,
+        repro,
     })
 }
 

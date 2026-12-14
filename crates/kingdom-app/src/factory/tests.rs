@@ -12,8 +12,8 @@ use crate::profile::testing::Profile;
 use kingdom_core::flow::Event;
 use kingdom_core::pipeline::{Check, GatePolicy, Stage, StageKind};
 use kingdom_core::{
-    City, CityId, CityKind, ItemState, Kingdom, Pipeline, ReportStatus, StageReport, WorkItem,
-    WorkItemId,
+    City, CityId, CityKind, ItemState, Kingdom, Pipeline, ReportStatus, StageReport, StopKind,
+    WorkItem, WorkItemId,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -232,6 +232,7 @@ async fn an_orphaned_effect_is_picked_up_after_a_restart() {
             status: ReportStatus::Done,
             summary: "Built before the restart.".into(),
             evidence: vec![],
+            repro: None,
         });
     }
 
@@ -253,6 +254,7 @@ async fn an_orphaned_effect_is_picked_up_after_a_restart() {
         &item.id,
         Event::Stop {
             why: "test over".into(),
+            kind: StopKind::Pulled,
         },
     )
     .unwrap();
@@ -465,6 +467,11 @@ async fn an_untrusted_issue_waits_for_the_user_and_then_runs_high() {
     let item = intake::confirm(&first.id, None).unwrap();
     assert_eq!(item.risk, Risk::High);
     assert!(!item.risk_reasons.is_empty());
+    assert_eq!(
+        item.effective_isolation(),
+        kingdom_core::Isolation::Sealed,
+        "a stranger's text is worked on in a machine of its own"
+    );
     assert!(
         item.request.contains("<<<untrusted") && item.request.contains("untrusted >>>"),
         "the body reaches the line fenced, its closer defused:\n{}",
@@ -547,4 +554,261 @@ async fn a_review_request_is_reviewed_on_its_line() {
     )
     .unwrap();
     until(&item.id, "retired", |_| true).await;
+}
+
+/// Reproduce, build, verify and QC, the way a bug is fixed.
+fn bug_line() -> Pipeline {
+    let mut line = line();
+    line.stages.insert(0, Stage::of(StageKind::Reproduce));
+    line
+}
+
+fn stopped_as(item: &WorkItem) -> Option<StopKind> {
+    item.stop_kind()
+}
+
+fn remedy(id: &WorkItemId, kind: kingdom_core::RemedyKind, text: &str) -> WorkItem {
+    engine::apply(id, Event::Remedy(kingdom_core::Remedy::new(kind, text))).unwrap()
+}
+
+/// A bug is shown failing before it is fixed and passing after: the repro is
+/// red when Reproduce reports, and green among the checks QC sees.
+#[tokio::test]
+async fn a_bug_is_shown_red_then_green() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+
+    let item = engine::create(&CityId::new("c1"), "The greeting is missing", bug_line()).unwrap();
+    let waiting = until(&item.id, "QC", |i| {
+        matches!(i.state, ItemState::Waiting(_) | ItemState::Stopped { .. })
+    })
+    .await;
+    assert!(
+        matches!(waiting.state, ItemState::Waiting(_)),
+        "{:?}\n{:#?}",
+        waiting.state,
+        waiting.trail
+    );
+    assert!(waiting
+        .repro
+        .as_deref()
+        .is_some_and(|r| r.contains("repro.sh")));
+    assert_eq!(
+        waiting.repro_red.as_ref().map(|c| c.outcome),
+        Some(kingdom_core::CheckOutcome::Failed),
+        "the repro failed before the fix"
+    );
+    let green = waiting
+        .checks
+        .iter()
+        .find(|c| c.name == super::executors::REPRO_CHECK)
+        .expect("the repro is run again among the checks");
+    assert_eq!(green.outcome, kingdom_core::CheckOutcome::Passed);
+    finish(&item.id).await;
+}
+
+/// A repro that already passes proves nothing: the line stops, and the user
+/// can let it go on without one, once.
+#[tokio::test]
+async fn a_repro_that_passes_before_the_fix_stops_the_line() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+
+    let item = engine::create(
+        &CityId::new("c1"),
+        "The greeting is missing [[scenario:repro-green]]",
+        bug_line(),
+    )
+    .unwrap();
+    let stopped = until(&item.id, "a stop", |i| stopped_as(i).is_some()).await;
+    assert_eq!(
+        stopped_as(&stopped),
+        Some(StopKind::NoRepro),
+        "{:#?}",
+        stopped.trail
+    );
+
+    remedy(
+        &item.id,
+        kingdom_core::RemedyKind::AllowOnce,
+        "Cosmetic; there is nothing to test.",
+    );
+    finish(&item.id).await;
+}
+
+/// Work that skips a test is caught by the guard before QC, whatever the
+/// model said about it, and goes on only when the user allows it.
+#[tokio::test]
+async fn a_skipped_test_is_caught_by_the_guard() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+
+    let item = engine::create(
+        &CityId::new("c1"),
+        "Add a greeting [[scenario:weaken-tests]]",
+        line(),
+    )
+    .unwrap();
+    let stopped = until(&item.id, "a stop", |i| stopped_as(i).is_some()).await;
+    assert_eq!(
+        stopped_as(&stopped),
+        Some(StopKind::TestWeakened),
+        "{:#?}",
+        stopped.trail
+    );
+
+    let refused = engine::apply(
+        &item.id,
+        Event::Remedy(kingdom_core::Remedy::new(
+            kingdom_core::RemedyKind::AllowOnce,
+            "",
+        )),
+    );
+    assert!(refused.is_err(), "allowing it asks for a reason");
+    remedy(
+        &item.id,
+        kingdom_core::RemedyKind::AllowOnce,
+        "The test is flaky upstream; tracked separately.",
+    );
+    let waiting = until(&item.id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    assert!(
+        waiting.risk >= kingdom_core::Risk::Medium,
+        "a waived guard still raises the risk QC sees: {:?}",
+        waiting.risk
+    );
+    finish(&item.id).await;
+}
+
+/// A port nobody can lend.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// Two items wanting one port take turns: the second waits, says what it
+/// waits on, and runs when the first lets go.
+#[tokio::test]
+async fn an_item_waits_for_a_port_another_holds() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+    let port = free_port();
+    let holder = super::leases::acquire(
+        &super::leases::port(port),
+        kingdom_core::LeaseMode::Exclusive,
+        "WO-elsewhere",
+        None,
+        || true,
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    let mut wants = line();
+    wants.ports = vec![port];
+    let item = engine::create(&CityId::new("c1"), "Add a greeting", wants).unwrap();
+    let waiting = until(&item.id, "waiting on the port", |i| i.waiting_on.is_some()).await;
+    assert!(
+        waiting
+            .waiting_on
+            .as_deref()
+            .unwrap()
+            .contains("WO-elsewhere"),
+        "{:?}",
+        waiting.waiting_on
+    );
+    assert_eq!(waiting.state, ItemState::Running);
+
+    drop(holder);
+    let done = until(&item.id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    assert_eq!(done.waiting_on, None);
+    assert!(
+        !super::leases::rows()
+            .iter()
+            .any(|l| l.resource == super::leases::port(port)),
+        "the port is let go once the item stops working"
+    );
+    finish(&item.id).await;
+}
+
+/// Waiting too long for a port stops the line as a collision; given a
+/// network of its own, the item no longer needs the shared port at all.
+#[tokio::test]
+async fn a_port_waited_on_too_long_is_a_collision() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+    let port = free_port();
+    let _holder = super::leases::acquire(
+        &super::leases::port(port),
+        kingdom_core::LeaseMode::Exclusive,
+        "WO-elsewhere",
+        None,
+        || true,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    super::leases::set_patience(Duration::from_millis(200));
+
+    let mut wants = line();
+    wants.ports = vec![port];
+    let item = engine::create(&CityId::new("c1"), "Add a greeting", wants).unwrap();
+    let stopped = until(&item.id, "a stop", |i| stopped_as(i).is_some()).await;
+    super::leases::set_patience(Duration::from_secs(600));
+    assert_eq!(
+        stopped_as(&stopped),
+        Some(StopKind::ResourceCollision),
+        "{:#?}",
+        stopped.trail
+    );
+    assert!(kingdom_core::stop::remedies(&stopped)
+        .iter()
+        .any(|r| r.kind == kingdom_core::RemedyKind::OwnNetwork));
+
+    if crate::namespaces::availability().is_err() {
+        // No namespaces on this machine: the remedy is offered but cannot run.
+        remedy(&item.id, kingdom_core::RemedyKind::Scrap, "test over");
+        return;
+    }
+    let walled = remedy(&item.id, kingdom_core::RemedyKind::OwnNetwork, "");
+    assert!(walled.effective_isolation().is_isolated());
+    assert!(super::leases::ports_for(&walled).is_empty());
+    let waiting = until(&item.id, "QC", |i| {
+        matches!(i.state, ItemState::Waiting(_) | ItemState::Stopped { .. })
+    })
+    .await;
+    assert!(
+        matches!(waiting.state, ItemState::Waiting(_)),
+        "{:?}\n{:#?}",
+        waiting.state,
+        waiting.trail
+    );
+    let run = waiting.run.clone().unwrap();
+    assert!(crate::api::snapshot(&run).is_some_and(|p| p.isolation.is_isolated()));
+    finish(&item.id).await;
+}
+
+/// A run that makes the same call again and again is stopped rather than
+/// left to spend.
+#[tokio::test]
+async fn a_run_going_in_circles_is_stopped() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+
+    let item = engine::create(
+        &CityId::new("c1"),
+        "Add a greeting [[scenario:loop]]",
+        line(),
+    )
+    .unwrap();
+    let stopped = until(&item.id, "a stop", |i| stopped_as(i).is_some()).await;
+    assert_eq!(
+        stopped_as(&stopped),
+        Some(StopKind::LoopDetected),
+        "{:#?}",
+        stopped.trail
+    );
+    remedy(&item.id, kingdom_core::RemedyKind::Scrap, "test over");
 }

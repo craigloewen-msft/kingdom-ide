@@ -184,9 +184,11 @@ pub(crate) async fn converse(
 
     // How far this plan is walled off, read once for the same reason as
     // `city_root` and with a stronger guarantee behind it: `Plan::isolation` is
-    // settled when the plan opens and never changes -- the processes it started
-    // are already in those namespaces, and moving them is not a thing a
-    // namespace lets you do. Three things below must agree about it: the
+    // settled when the plan opens and never changes during a turn -- the
+    // processes it started are already in those namespaces, and moving them is
+    // not a thing a namespace lets you do. (The factory may raise it *between*
+    // turns, after stopping everything the run started; see
+    // `factory::runs::raise_isolation`.) Three things below must agree about it: the
     // namespaces raised for the plan, the sandbox every tool is handed, and the
     // prompt that tells the model what it can see. They used to read it
     // separately, which is how the sandbox came to be the one that did not.

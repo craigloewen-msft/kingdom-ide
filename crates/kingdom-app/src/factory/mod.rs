@@ -4,12 +4,14 @@
 //! here is what it needs from the machine: requests arriving ([`intake`]),
 //! somewhere to keep items ([`store`]), the lines they run on ([`lines`]),
 //! the agent runs that do a stage's work ([`runs`]), the deterministic
-//! stations ([`executors`], [`ship`]) and the loop that drives them all
-//! ([`engine`]).
+//! stations ([`executors`], [`ship`]), the leases that keep items from
+//! colliding over what they share ([`leases`]) and the loop that drives them
+//! all ([`engine`]).
 
 pub mod engine;
 pub mod executors;
 pub mod intake;
+pub mod leases;
 pub mod lines;
 pub mod runs;
 pub mod ship;

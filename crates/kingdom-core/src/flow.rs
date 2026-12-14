@@ -9,6 +9,7 @@
 //! is tested as a table without a server.
 
 use crate::pipeline::{Executor, GatePolicy, StageKind};
+use crate::stop::{self, Remedy, RemedyKind, StopKind};
 use crate::work::{
     CheckOutcome, CheckResult, Effect, Gate, ItemState, Landed, ReportStatus, Risk, StageReport,
     TrailKind, Verdict, WorkItem,
@@ -53,11 +54,30 @@ pub enum Event {
     ShipRefused {
         why: String,
     },
-    /// Pulled the cord.
+    /// Pulled the cord, by the user or by the factory.
     Stop {
         why: String,
+        #[serde(default)]
+        kind: StopKind,
     },
     Resume,
+    /// The user's way out of a stop. Only a remedy [`stop::remedies`] offers
+    /// for the item is taken.
+    Remedy(Remedy),
+    /// The repro Reproduce reported, run before any fix. It must fail.
+    ReproChecked {
+        result: CheckResult,
+    },
+    /// The guards read the change before its checks ran.
+    Guarded {
+        /// Everything they noticed, in the user's words.
+        trips: Vec<String>,
+        /// The ones that weaken tests, which stop the item unless waived.
+        weakened: Vec<String>,
+        /// The risk the change carries now. Never lowers the item's.
+        risk: Risk,
+        reasons: Vec<String>,
+    },
 }
 
 impl Event {
@@ -73,6 +93,9 @@ impl Event {
             }
             Event::Stop { .. } => "stop it",
             Event::Resume => "resume it",
+            Event::Remedy(_) => "apply a remedy to it",
+            Event::ReproChecked { .. } => "take a repro result",
+            Event::Guarded { .. } => "take the guards' findings",
         }
     }
 }
@@ -165,8 +188,12 @@ pub fn advance(
     };
 
     match (&item.state, &event) {
-        (_, Event::Stop { why }) => {
-            stop(&mut next, why.clone(), at);
+        (_, Event::Stop { why, kind }) => {
+            stop(&mut next, why.clone(), *kind, at);
+        }
+
+        (ItemState::Stopped { .. }, Event::Remedy(remedy)) => {
+            apply_remedy(&mut next, item, remedy, policy, at)?;
         }
 
         (ItemState::Stopped { .. }, Event::Resume) => {
@@ -230,15 +257,42 @@ pub fn advance(
             match report.status {
                 ReportStatus::Done => {
                     next.log(at, TrailKind::Reported, report.summary.clone());
-                    if item.stage_kind().is_some_and(|k| k.builds()) {
-                        next.rework = None;
+                    let reproducing = item.stage_kind() == Some(StageKind::Reproduce)
+                        && !item.waives(stop::WAIVE_REPRO);
+                    let repro = report
+                        .repro
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|c| !c.is_empty());
+                    match (reproducing, repro) {
+                        (true, Some(cmd)) => {
+                            next.repro = Some(cmd.to_string());
+                            next.pending_effect = Some(Effect::ConfirmRed {
+                                stage: report.stage,
+                                attempt: report.attempt,
+                            });
+                        }
+                        (true, None) => again_or_stop(
+                            &mut next,
+                            "Reproduce reported without a repro. Report the command that \
+                             runs your failing test as `repro`."
+                                .into(),
+                            StopKind::NoRepro,
+                            at,
+                        ),
+                        (false, _) => {
+                            if item.stage_kind().is_some_and(|k| k.builds()) {
+                                next.rework = None;
+                            }
+                            enter(&mut next, item.stage + 1, policy, at);
+                        }
                     }
-                    enter(&mut next, item.stage + 1, policy, at);
                 }
                 ReportStatus::Blocked => {
                     stop(
                         &mut next,
                         format!("The agent is blocked: {}", report.summary),
+                        StopKind::Question,
                         at,
                     );
                 }
@@ -257,6 +311,7 @@ pub fn advance(
                         item.stage_label(),
                         item.attempts
                     ),
+                    StopKind::NoReport,
                     at,
                 );
             } else {
@@ -265,6 +320,74 @@ pub fn advance(
                     at,
                     TrailKind::Note,
                     format!("Ended without reporting ({why}); it will be started again."),
+                );
+            }
+        }
+
+        (ItemState::Running, Event::ReproChecked { result })
+            if matches!(item.pending_effect, Some(Effect::ConfirmRed { .. })) =>
+        {
+            next.pending_effect = None;
+            let cmd = &result.cmd;
+            match result.outcome {
+                CheckOutcome::Failed => {
+                    next.repro_red = Some(result.clone());
+                    next.rework = None;
+                    next.log(
+                        at,
+                        TrailKind::Note,
+                        format!("The repro fails before the fix, as it should: `{cmd}`."),
+                    );
+                    enter(&mut next, item.stage + 1, policy, at);
+                }
+                CheckOutcome::Passed => again_or_stop(
+                    &mut next,
+                    format!(
+                        "The repro `{cmd}` passed before anything was fixed, so it does not \
+                         show the problem. Write a test that fails because of it, and report \
+                         that test's command as `repro`."
+                    ),
+                    StopKind::NoRepro,
+                    at,
+                ),
+                CheckOutcome::Skipped => again_or_stop(
+                    &mut next,
+                    format!(
+                        "The repro `{cmd}` could not be run at all. Report a command that runs \
+                         in the workspace."
+                    ),
+                    StopKind::NoRepro,
+                    at,
+                ),
+            }
+        }
+
+        (
+            ItemState::Running,
+            Event::Guarded {
+                trips,
+                weakened,
+                risk,
+                reasons,
+            },
+        ) if matches!(item.pending_effect, Some(Effect::RunChecks { .. })) => {
+            if *risk > next.risk {
+                next.risk = *risk;
+            }
+            for reason in reasons {
+                if !next.risk_reasons.contains(reason) {
+                    next.risk_reasons.push(reason.clone());
+                }
+            }
+            if !trips.is_empty() {
+                next.log(at, TrailKind::Guarded, trips.join("; "));
+            }
+            if !weakened.is_empty() && !item.waives(stop::WAIVE_TESTS) {
+                stop(
+                    &mut next,
+                    format!("The change weakens the tests: {}.", weakened.join("; ")),
+                    StopKind::TestWeakened,
+                    at,
                 );
             }
         }
@@ -345,7 +468,7 @@ pub fn advance(
         }
 
         (ItemState::Running, Event::ShipRefused { why }) if executor == Some(Executor::Ship) => {
-            stop(&mut next, why.clone(), at);
+            stop(&mut next, why.clone(), StopKind::ShipRefused, at);
         }
 
         _ => return Err(refuse()),
@@ -409,10 +532,135 @@ pub fn enter(item: &mut WorkItem, s: usize, policy: &Policy, at: Option<Timestam
     }
 }
 
-fn stop(item: &mut WorkItem, why: String, at: Option<Timestamp>) {
+fn stop(item: &mut WorkItem, why: String, kind: StopKind, at: Option<Timestamp>) {
     item.pending_effect = None;
+    item.waiting_on = None;
     item.log(at, TrailKind::Stopped, why.clone());
-    item.state = ItemState::Stopped { why };
+    if let Some(entry) = item.trail.last_mut() {
+        entry.stop = Some(kind);
+    }
+    item.state = ItemState::Stopped { why, kind };
+}
+
+/// Starts the agent stage again with `why` as its note, unless it has had all
+/// its attempts, in which case the item stops as `kind`.
+fn again_or_stop(item: &mut WorkItem, why: String, kind: StopKind, at: Option<Timestamp>) {
+    item.pending_effect = None;
+    if item.attempts >= MOST_ATTEMPTS {
+        let tries = item.attempts;
+        stop(item, format!("{why} (Tried {tries} times.)"), kind, at);
+    } else {
+        item.log(
+            at,
+            TrailKind::Note,
+            format!("{why} It will be started again."),
+        );
+        item.rework = Some(why);
+        item.state = ItemState::Queued;
+    }
+}
+
+/// The user's remedy for a stop: checked against what [`stop::remedies`]
+/// offers for this item, then carried out.
+fn apply_remedy(
+    next: &mut WorkItem,
+    item: &WorkItem,
+    remedy: &Remedy,
+    policy: &Policy,
+    at: Option<Timestamp>,
+) -> Result<(), Refused> {
+    let Some(kind) = item.stop_kind() else {
+        return Err(Refused(format!("{} is not stopped.", item.id)));
+    };
+    let Some(offered) = stop::remedies(item)
+        .into_iter()
+        .find(|o| o.kind == remedy.kind)
+    else {
+        return Err(Refused(format!(
+            "That remedy is not one for a \"{}\" stop at {}.",
+            kind.label(),
+            item.stage_label()
+        )));
+    };
+    let text = remedy.text.trim().to_string();
+    if offered.asks.is_some() && text.is_empty() {
+        return Err(Refused(format!(
+            "\"{}\" needs a few words: {}",
+            offered.label,
+            offered.asks.unwrap_or_default()
+        )));
+    }
+    next.pending_effect = None;
+    next.waiting_on = None;
+    match remedy.kind {
+        RemedyKind::Retry => {
+            next.log(at, TrailKind::Remedied, format!("{}.", offered.label));
+            enter(next, item.stage, policy, at);
+        }
+        RemedyKind::Answer => {
+            next.log(
+                at,
+                TrailKind::Remedied,
+                format!("{}: {text}", offered.label),
+            );
+            next.rework = Some(text);
+            enter(next, item.stage, policy, at);
+        }
+        RemedyKind::SendBack => {
+            let Some(build) = item.line.build_stage_before(item.stage) else {
+                return Err(Refused(
+                    "There is no build stage to send it back to.".into(),
+                ));
+            };
+            next.log(
+                at,
+                TrailKind::Remedied,
+                format!("Sent back to {}: {text}", item.line.stages[build].kind),
+            );
+            next.repairs = 0;
+            next.rework = Some(text);
+            enter(next, build, policy, at);
+        }
+        RemedyKind::AllowOnce => {
+            let Some(rule) = kind.waiver() else {
+                return Err(Refused("There is no rule to waive for this stop.".into()));
+            };
+            if !next.waives(rule) {
+                next.waived.push(rule.to_string());
+            }
+            next.log(at, TrailKind::Remedied, format!("Allowed by you: {text}"));
+            if kind == StopKind::NoRepro {
+                let doubt = format!("no failing repro was kept (allowed: {text})");
+                if !next.doubts.contains(&doubt) {
+                    next.doubts.push(doubt);
+                }
+                next.rework = None;
+                enter(next, item.stage + 1, policy, at);
+            } else {
+                enter(next, item.stage, policy, at);
+            }
+        }
+        RemedyKind::OwnNetwork => {
+            next.isolation = Some(
+                next.isolation
+                    .unwrap_or_default()
+                    .at_least(crate::Isolation::Isolated),
+            );
+            next.log(
+                at,
+                TrailKind::Remedied,
+                "Given a network of its own; its ports are its own now.",
+            );
+            enter(next, item.stage, policy, at);
+        }
+        RemedyKind::Scrap => {
+            next.state = ItemState::Scrapped {
+                reason: text.clone(),
+            };
+            next.log(at, TrailKind::Scrapped, format!("Scrapped: {text}"));
+        }
+    }
+    Ok(())
 }
 
 /// Sends a failure back to Build, unless the repair loops are spent.
@@ -439,9 +687,10 @@ fn send_back(item: &mut WorkItem, why: String, at: Option<Timestamp>) {
         Some(_) => stop(
             item,
             format!("{why} The line's {loops} repair loops are spent, so it stopped."),
+            StopKind::RepairLoopExhausted,
             at,
         ),
-        None => stop(item, why, at),
+        None => stop(item, why, StopKind::RepairLoopExhausted, at),
     }
 }
 
@@ -509,7 +758,7 @@ mod tests {
     use super::*;
     use crate::pipeline::{Autonomy, Pipeline};
     use crate::work::WorkItemId;
-    use crate::CityId;
+    use crate::{CityId, Isolation};
 
     const AT: Option<Timestamp> = Some(Timestamp(1));
 
@@ -537,7 +786,47 @@ mod tests {
             status,
             summary: "done".into(),
             evidence: vec![],
+            repro: None,
         })
+    }
+
+    const REPRO: &str = "cargo test date_picker_month";
+
+    fn repro_result(outcome: CheckOutcome) -> CheckResult {
+        CheckResult {
+            name: "repro".into(),
+            cmd: REPRO.into(),
+            outcome,
+            log: None,
+            millis: 0,
+        }
+    }
+
+    /// Reproduce reports a repro, and it fails before the fix.
+    fn reproduced(i: &WorkItem) -> WorkItem {
+        assert_eq!(i.stage_kind(), Some(StageKind::Reproduce));
+        let i = go(i, Event::Dispatched);
+        let i = go(
+            &i,
+            Event::Reported(StageReport {
+                repro: Some(REPRO.into()),
+                ..report_of(&i)
+            }),
+        );
+        assert!(matches!(i.pending_effect, Some(Effect::ConfirmRed { .. })));
+        go(
+            &i,
+            Event::ReproChecked {
+                result: repro_result(CheckOutcome::Failed),
+            },
+        )
+    }
+
+    fn report_of(item: &WorkItem) -> StageReport {
+        match report(item, ReportStatus::Done) {
+            Event::Reported(r) => r,
+            _ => unreachable!(),
+        }
     }
 
     fn check(outcome: CheckOutcome) -> Vec<CheckResult> {
@@ -556,9 +845,9 @@ mod tests {
         let i = item(Pipeline::bug_fix(), n);
         assert_eq!(i.stage_kind(), Some(StageKind::Reproduce));
         assert_eq!(i.state, ItemState::Queued);
-        let i = go(&i, Event::Dispatched);
-        let i = go(&i, report(&i, ReportStatus::Done));
+        let i = reproduced(&i);
         assert_eq!(i.stage_kind(), Some(StageKind::Build));
+        assert_eq!(i.repro.as_deref(), Some(REPRO));
         let i = go(&i, Event::Dispatched);
         let i = go(&i, report(&i, ReportStatus::Done));
         assert_eq!(i.stage_kind(), Some(StageKind::Verify));
@@ -618,8 +907,7 @@ mod tests {
     #[test]
     fn the_repair_loop_is_bounded() {
         let mut i = item(Pipeline::bug_fix(), 1);
-        i = go(&i, Event::Dispatched);
-        i = go(&i, report(&i, ReportStatus::Done));
+        i = reproduced(&i);
         for repair in 1..=2 {
             i = go(&i, Event::Dispatched);
             i = go(&i, report(&i, ReportStatus::Done));
@@ -679,6 +967,7 @@ mod tests {
             status: ReportStatus::Done,
             summary: "x".into(),
             evidence: vec![],
+            repro: None,
         });
         assert!(advance(&i, stale, &Policy::default(), AT).is_err());
         let done = report(&i, ReportStatus::Done);
@@ -747,8 +1036,7 @@ mod tests {
             line.autonomy = Autonomy(level);
             let mut i = item(line, n);
             i.risk = risk;
-            let mut i = go(&i, Event::Dispatched);
-            i = go(&i, report(&i, ReportStatus::Done));
+            let mut i = reproduced(&i);
             i = go(&i, Event::Dispatched);
             i = go(&i, report(&i, ReportStatus::Done));
             i = go(&i, Event::Dispatched);
@@ -771,8 +1059,7 @@ mod tests {
         let mut line = Pipeline::bug_fix();
         line.autonomy = Autonomy(4);
         let mut i = item(line, 1);
-        i = go(&i, Event::Dispatched);
-        i = go(&i, report(&i, ReportStatus::Done));
+        i = reproduced(&i);
         i = go(&i, Event::Dispatched);
         i = go(&i, report(&i, ReportStatus::Done));
         i = go(&i, Event::Dispatched);
@@ -805,5 +1092,206 @@ mod tests {
             AT
         )
         .is_err());
+    }
+
+    fn stop_kind(i: &WorkItem) -> StopKind {
+        match &i.state {
+            ItemState::Stopped { kind, .. } => *kind,
+            other => panic!("not stopped: {other:?}"),
+        }
+    }
+
+    fn remedy(i: &WorkItem, kind: RemedyKind, text: &str) -> WorkItem {
+        go(i, Event::Remedy(Remedy::new(kind, text)))
+    }
+
+    /// Reproduce reports with no repro, every attempt.
+    fn without_repro(mut i: WorkItem) -> WorkItem {
+        for _ in 0..MOST_ATTEMPTS {
+            i = go(&i, Event::Dispatched);
+            i = go(&i, report(&i, ReportStatus::Done));
+        }
+        i
+    }
+
+    #[test]
+    fn a_repro_that_passes_before_the_fix_is_tried_again_then_stops() {
+        let mut i = item(Pipeline::bug_fix(), 1);
+        for attempt in 1..=MOST_ATTEMPTS {
+            i = go(&i, Event::Dispatched);
+            i = go(
+                &i,
+                Event::Reported(StageReport {
+                    repro: Some(REPRO.into()),
+                    ..report_of(&i)
+                }),
+            );
+            i = go(
+                &i,
+                Event::ReproChecked {
+                    result: repro_result(CheckOutcome::Passed),
+                },
+            );
+            if attempt < MOST_ATTEMPTS {
+                assert_eq!(i.state, ItemState::Queued);
+                assert!(i.rework.as_deref().unwrap().contains("passed before"));
+            }
+        }
+        assert_eq!(stop_kind(&i), StopKind::NoRepro);
+        assert_eq!(i.trail.last().unwrap().stop, Some(StopKind::NoRepro));
+    }
+
+    #[test]
+    fn no_repro_can_be_waived_once() {
+        let i = without_repro(item(Pipeline::bug_fix(), 1));
+        assert_eq!(stop_kind(&i), StopKind::NoRepro);
+        let i = remedy(
+            &i,
+            RemedyKind::AllowOnce,
+            "The flaky test is being replaced.",
+        );
+        assert_eq!(i.stage_kind(), Some(StageKind::Build));
+        assert!(i.waives(stop::WAIVE_REPRO));
+        assert!(!i.doubts.is_empty(), "QC should hear there was no repro");
+        assert!(i.trail.iter().any(|t| t.kind == TrailKind::Remedied));
+    }
+
+    #[test]
+    fn an_answer_goes_back_to_the_agent() {
+        let i = item(Pipeline::bug_fix(), 1);
+        let i = go(&i, Event::Dispatched);
+        let i = go(&i, report(&i, ReportStatus::Blocked));
+        assert_eq!(stop_kind(&i), StopKind::Question);
+        assert!(
+            advance(
+                &i,
+                Event::Remedy(Remedy::new(RemedyKind::Answer, " ")),
+                &Policy::default(),
+                AT
+            )
+            .is_err(),
+            "an answer needs words"
+        );
+        let i = remedy(&i, RemedyKind::Answer, "The month is zero-based.");
+        assert_eq!(i.state, ItemState::Queued);
+        assert_eq!(i.stage_kind(), Some(StageKind::Reproduce));
+        assert!(i.rework.as_deref().unwrap().contains("zero-based"));
+    }
+
+    #[test]
+    fn a_remedy_not_offered_is_refused() {
+        let i = item(Pipeline::bug_fix(), 1);
+        let i = go(&i, Event::Dispatched);
+        let i = go(&i, report(&i, ReportStatus::Blocked));
+        // Nothing has been built yet, so there is nothing to send back.
+        assert!(advance(
+            &i,
+            Event::Remedy(Remedy::new(RemedyKind::SendBack, "x")),
+            &Policy::default(),
+            AT
+        )
+        .is_err());
+        // And a remedy is only for a stopped item.
+        let running = go(&item(Pipeline::bug_fix(), 2), Event::Dispatched);
+        assert!(advance(
+            &running,
+            Event::Remedy(Remedy::new(RemedyKind::Retry, "")),
+            &Policy::default(),
+            AT
+        )
+        .is_err());
+    }
+
+    fn at_verify(n: u64) -> WorkItem {
+        let i = reproduced(&item(Pipeline::bug_fix(), n));
+        let i = go(&i, Event::Dispatched);
+        let i = go(&i, report(&i, ReportStatus::Done));
+        assert_eq!(i.stage_kind(), Some(StageKind::Verify));
+        go(&i, Event::Dispatched)
+    }
+
+    fn guarded(weakened: &[&str], risk: Risk) -> Event {
+        Event::Guarded {
+            trips: weakened.iter().map(|w| w.to_string()).collect(),
+            weakened: weakened.iter().map(|w| w.to_string()).collect(),
+            risk,
+            reasons: vec!["touches the tests".into()],
+        }
+    }
+
+    #[test]
+    fn weakened_tests_stop_until_waived() {
+        let i = at_verify(1);
+        let i = go(
+            &i,
+            guarded(&["deletes the test file tests/a.rs"], Risk::High),
+        );
+        assert_eq!(stop_kind(&i), StopKind::TestWeakened);
+        assert_eq!(i.risk, Risk::High);
+
+        let i = remedy(
+            &i,
+            RemedyKind::AllowOnce,
+            "The flaky test is being replaced.",
+        );
+        assert_eq!(i.stage_kind(), Some(StageKind::Verify));
+        let i = go(&i, Event::Dispatched);
+        let i = go(
+            &i,
+            guarded(&["deletes the test file tests/a.rs"], Risk::High),
+        );
+        assert_eq!(
+            i.state,
+            ItemState::Running,
+            "waived: it carries on to the checks"
+        );
+        let i = go(
+            &i,
+            Event::ChecksPassed {
+                results: check(CheckOutcome::Passed),
+            },
+        );
+        assert!(
+            matches!(i.state, ItemState::Waiting(_)),
+            "High risk still goes to QC"
+        );
+    }
+
+    #[test]
+    fn guards_raise_risk_but_never_lower_it() {
+        let mut i = at_verify(1);
+        i.risk = Risk::Medium;
+        let i = go(&i, guarded(&[], Risk::Low));
+        assert_eq!(i.risk, Risk::Medium);
+        assert_eq!(i.state, ItemState::Running);
+        assert!(i.risk_reasons.contains(&"touches the tests".to_string()));
+    }
+
+    #[test]
+    fn send_back_returns_to_build_with_fresh_repairs() {
+        let mut i = at_verify(1);
+        i.repairs = 2;
+        let i = go(&i, guarded(&["skips a test"], Risk::High));
+        let i = remedy(&i, RemedyKind::SendBack, "Put the test back.");
+        assert_eq!(i.stage_kind(), Some(StageKind::Build));
+        assert_eq!(i.repairs, 0);
+        assert_eq!(i.rework.as_deref(), Some("Put the test back."));
+    }
+
+    #[test]
+    fn own_network_walls_the_item_off() {
+        let mut i = at_verify(1);
+        i = go(
+            &i,
+            Event::Stop {
+                why: "port 3000 stayed busy".into(),
+                kind: StopKind::ResourceCollision,
+            },
+        );
+        assert_eq!(i.effective_isolation(), Isolation::Shared);
+        let i = remedy(&i, RemedyKind::OwnNetwork, "");
+        assert_eq!(i.effective_isolation(), Isolation::Isolated);
+        assert_eq!(i.state, ItemState::Queued);
+        assert_eq!(i.stage_kind(), Some(StageKind::Verify));
     }
 }

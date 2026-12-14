@@ -4,6 +4,7 @@
 //! plan. A plan still opens its conversation; an item opens this page, which
 //! embeds its run's conversation as the logbook.
 
+use super::andon::RemedyBar;
 use super::items::{check_tally, pill_of, whereabouts, Stepper};
 use crate::app::KingdomState;
 use crate::components::conversation::ConversationOf;
@@ -138,15 +139,6 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
             }
         }
     });
-    let resume = Action::new(move |id: &String| {
-        let id = id.clone();
-        async move {
-            match crate::factory_api::resume_item(id).await {
-                Ok(item) => absorb(state, item),
-                Err(e) => state.error.set(Some(e.to_string())),
-            }
-        }
-    });
 
     let callout = move || {
         item.get().map(|i| {
@@ -161,7 +153,7 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
             let stopped = matches!(i.state, ItemState::Stopped { .. });
             let waiting = matches!(i.state, ItemState::Waiting(_));
             let id_now = i.id.to_string();
-            let id_resume = id_now.clone();
+            let for_remedy = StoredValue::new(i.clone());
             view! {
                 <div class=class>
                     <div class="row">
@@ -185,24 +177,11 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
                                 }
                             }
                         </Show>
-                        <Show when=move || stopped>
-                            {
-                                let id = id_resume.clone();
-                                view! {
-                                    <button
-                                        class="btn sm good"
-                                        title="Start it again at the stage it stopped in"
-                                        disabled=move || resume.pending().get()
-                                        on:click=move |_| {
-                                            resume.dispatch(id.clone());
-                                        }
-                                    >
-                                        "Resume"
-                                    </button>
-                                }
-                            }
-                        </Show>
+
                     </div>
+                    <Show when=move || stopped>
+                        <RemedyBar item=for_remedy.get_value()/>
+                    </Show>
                     <Show when=move || waiting>
                         <VerdictBar id=Signal::derive(id)/>
                     </Show>

@@ -99,12 +99,16 @@ pub(crate) fn whereabouts(item: &WorkItem) -> String {
         .unwrap_or_default();
     match &item.state {
         ItemState::Queued => format!("Queued for {stage}"),
+        ItemState::Running if item.waiting_on.is_some() => format!(
+            "{stage}: waiting on {}",
+            item.waiting_on.as_deref().unwrap_or_default()
+        ),
         ItemState::Running if item.attempts > 1 => {
             format!("{stage}, attempt {}", item.attempts)
         }
         ItemState::Running => format!("{stage} in progress"),
         ItemState::Waiting(gate) => gate.why.clone(),
-        ItemState::Stopped { why } => why.clone(),
+        ItemState::Stopped { why, .. } => why.clone(),
         ItemState::Shipped { commit, into } => {
             format!("Shipped to {into} as {}", &commit[..commit.len().min(8)])
         }

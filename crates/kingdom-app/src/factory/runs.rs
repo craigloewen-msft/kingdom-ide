@@ -49,7 +49,7 @@ async fn open(item: &WorkItem) -> Result<PlanId, String> {
         std::path::Path::new(&kingdom.root).join(&city.path)
     };
 
-    let isolation = item.line.isolation;
+    let isolation = item.effective_isolation();
     if isolation.is_isolated() {
         crate::namespaces::availability().map_err(|e| e.to_string())?;
     }
@@ -120,7 +120,7 @@ async fn open_on_pull_request(
         pull_request::review_prompt(&pull, "", discussion.as_ref().ok()),
         choice,
         workspace.clone(),
-        item.line.isolation,
+        item.effective_isolation(),
     );
     if let Ok(d) = discussion {
         plan.pr_discussion = Some(d);
@@ -163,6 +163,19 @@ pub fn stage_prompt(item: &WorkItem, stage: usize, attempt: u32) -> String {
     if let Some(note) = &item.rework {
         out.push_str(&format!("\n\nThis was sent back to you:\n{note}"));
     }
+    if s.kind == kingdom_core::StageKind::Reproduce && !item.waives(kingdom_core::stop::WAIVE_REPRO)
+    {
+        out.push_str(
+            "\n\nLeave a test that fails because of the problem, and pass the one command \
+             that runs it as `repro`. The factory runs it now, where it must fail, and \
+             again after the fix, where it must pass.",
+        );
+    } else if let Some(repro) = &item.repro {
+        out.push_str(&format!(
+            "\n\nThe problem is shown by `{repro}`, which fails now. It must pass when you \
+             are done, and you must not weaken it."
+        ));
+    }
     out.push_str(&format!(
         "\n\nWhen this stage's job is done, call report_stage with attempt {attempt}, \
          status \"done\", a short summary and your evidence. If you cannot finish it, \
@@ -186,6 +199,8 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
         Some(m) => Some(choose(Some(&ModelChoice::new(m.clone(), None))).await),
         None => None,
     };
+
+    raise_isolation(&run, &item).await?;
 
     let prompt = stage_prompt(&item, stage, attempt);
     let (brief, workspace, city_name, choice) = {
@@ -237,6 +252,26 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
             Ok(())
         }
     }
+}
+
+/// Walls the run off further when the item now needs it -- the user gave it a
+/// network of its own after it collided over a port. Only between turns:
+/// what the run already started is on the old network and is stopped first,
+/// because a process cannot be moved into a namespace.
+async fn raise_isolation(run: &PlanId, item: &WorkItem) -> Result<(), String> {
+    let wanted = item.effective_isolation();
+    let current = crate::api::snapshot(run)
+        .map(|p| p.isolation)
+        .unwrap_or_default();
+    if current.at_least(wanted) == current {
+        return Ok(());
+    }
+    crate::namespaces::availability().map_err(|e| e.to_string())?;
+    crate::terminal::shutdown(run);
+    crate::namespaces::shutdown(run);
+    let mut kingdom = lock().map_err(|e| e.to_string())?;
+    update(&mut kingdom, run, |p| p.isolation = wanted);
+    Ok(())
 }
 
 /// Lets go of an item's run without landing it: its work is archived as a

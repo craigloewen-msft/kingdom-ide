@@ -77,7 +77,10 @@ the factory adds):
 | on this machine / a network of its own / a machine of its own | `Isolation::Shared` / `Isolated` / `Sealed` |
 | a sandbox | `Sandbox` |
 | a shared service | `ServiceSpec`, `RunningService`, `SharedService` |
-| plant & resources (the screen) | `SharedResource`, `ResourceInventory`, `wells.rs` |
+| the plant (the screen) | `PlantStatus`, `components/factory/plant.rs` |
+| shared resources (the screen) | `SharedResource`, `ResourceInventory`, `wells.rs` |
+| the andon, a stop, a remedy | `ItemState::Stopped`, `StopKind`, `Remedy`, `stop.rs` |
+| a lease, waiting behind someone | `LeaseBook`, `Leased`, `factory/leases.rs` |
 | a proving ground (fixture) | `FixtureSpec`, `fixtures.rs` |
 | a language | `Language` |
 

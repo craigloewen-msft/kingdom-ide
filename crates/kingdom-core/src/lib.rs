@@ -21,19 +21,23 @@
 
 pub mod discussion;
 pub mod flow;
+pub mod guards;
 pub mod ids;
 pub mod intake;
+pub mod lease;
 pub mod mockdata;
 pub mod model;
 pub mod naming;
 pub mod permissions;
 pub mod pipeline;
+pub mod plant;
 pub mod proposal;
 pub mod pull_request;
 pub mod review;
 pub mod risk;
 pub mod sample;
 pub mod services;
+pub mod stop;
 pub mod work;
 
 pub use discussion::{
@@ -44,12 +48,14 @@ pub use intake::{
     Decision, External, IntakeOverview, Request, RequestId, RequestState, SourceCard, SourceKind,
     SourceSpec, SourcesFile, TriageReport, Trust,
 };
+pub use lease::{Grant, Held, LeaseBook, LeaseMode, Leased};
 pub use model::*;
 pub use permissions::*;
 pub use pipeline::{
     Autonomy, Budget, Check, Executor, GatePolicy, LineError, LineOrigin, Pipeline, Stage,
     StageKind,
 };
+pub use plant::{LineIsolation, Machine, PlantStatus};
 pub use pull_request::{
     comments_to_file, PullRequest, PullRequestList, PullRequestRef, PullRequestReview,
     Recommendation, ReviewComment, ReviewDecision, ReviewEvent,
@@ -59,4 +65,5 @@ pub use services::{
     ManifestError, ManifestTrouble, ResourceInventory, ResourceKind, ServiceManifest, ServiceScope,
     ServiceSpec, ServiceState, SharedResource,
 };
+pub use stop::{Remedy, RemedyKind, RemedyOption, StopKind};
 pub use work::*;

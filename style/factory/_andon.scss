@@ -1,0 +1,50 @@
+// The andon (stopped items and their remedies) and the plant (load, slots,
+// leases, isolation).
+
+.remedy-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+
+  .verdict-note {
+    width: 100%;
+    resize: vertical;
+    font: inherit;
+    color: var(--text);
+    background: var(--panel-2, var(--panel));
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 8px 10px;
+  }
+}
+
+.andon .grid.g-main-side { align-items: start; }
+.andon-list { display: flex; flex-direction: column; gap: 12px; }
+.andon-list .card + .card { margin-top: 0; }
+
+.stop-card {
+  border-left: 3px solid var(--red);
+
+  .stop-why { margin: 8px 0 6px; white-space: pre-wrap; }
+  .trail-tail {
+    list-style: none;
+    margin: 8px 0 0;
+    padding: 6px 0 0;
+    border-top: 1px solid var(--line-soft);
+    color: var(--muted);
+    li { padding: 1px 0; }
+  }
+}
+
+.andon td.num, .plant td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.andon tr.faint td { color: var(--faint); }
+
+.plant {
+  .grid.g3 { margin-bottom: 14px; }
+  .grid.g-main-side { align-items: start; }
+  .kpi .bar { margin: 6px 0 4px; }
+  .callout { margin-bottom: 14px; }
+  table.leases tr.contested td:first-child { color: var(--red); }
+  td.red { color: var(--red); }
+}
