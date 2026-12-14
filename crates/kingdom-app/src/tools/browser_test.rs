@@ -186,6 +186,55 @@ mod tests {
         assert!(sent[0].choice.is_none());
     }
 
+    /// The Reproduce station can prove a bug in the browser, and the clicking
+    /// goes to a cheap model rather than the expensive one planning the work:
+    /// its agent holds `browser_test`, not the raw browser tools, and the tester
+    /// picked from a catalogue offering both is the cheap one.
+    #[test]
+    fn reproducing_in_the_browser_goes_to_a_cheaper_model() {
+        use kingdom_core::pipeline::StageKind;
+        use kingdom_core::ModelOption;
+
+        let at_reproduce = StageKind::Reproduce.default_permissions();
+        let names: Vec<&str> = super::super::all(at_reproduce)
+            .iter()
+            .map(|t| t.name())
+            .collect();
+        assert!(names.contains(&"browser_test"), "Reproduce can test a page");
+        assert!(
+            !names.contains(&"browser_click"),
+            "and does not click at its own model's price"
+        );
+
+        let model = |id: &str| ModelOption {
+            id: id.to_string(),
+            label: id.to_string(),
+            vendor: "Test".to_string(),
+            context_window: 0,
+            recommended: false,
+            efforts: Vec::new(),
+            can_act: true,
+            can_see: false,
+            max_output_tokens: None,
+        };
+        let offered = [
+            model("copilot/claude-opus-4.5"),
+            model("copilot/claude-haiku-4.5"),
+        ];
+        let tester = crate::llm::catalogue::browser_tester_id(&offered, None);
+        assert_eq!(tester.as_deref(), Some("copilot/claude-haiku-4.5"));
+
+        let sent = tests(
+            &json!({ "tasks": [{ "task": "Open http://127.0.0.1:3000, click Save, report the console error" }] }),
+            tester.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(
+            sent[0].choice.as_ref().map(|c| c.model.as_str()),
+            Some("copilot/claude-haiku-4.5")
+        );
+    }
+
     #[test]
     fn nothing_to_test_is_refused() {
         assert!(tests(&json!({ "tasks": [] }), Some("mock")).is_err());
