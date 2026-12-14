@@ -66,9 +66,12 @@ pub async fn ship(item: &WorkItem, attempt: u32) -> Event {
     }
 
     let message = commit_message(item);
-    match crate::worktree::ready_to_land(&city_root, &workspace, &message).await {
-        Ok(crate::worktree::Ready::Land) => {}
-        Ok(crate::worktree::Ready::InPlace(_)) => {}
+    // Whether the base moved since the work was cut. If it did not, the commit
+    // that lands is exactly the tree verify already passed, and running every
+    // check again would only repeat a full build and test for no new answer.
+    let rebased = match crate::worktree::ready_to_land(&city_root, &workspace, &message).await {
+        Ok(crate::worktree::Ready::Land { rebased }) => rebased,
+        Ok(crate::worktree::Ready::InPlace(_)) => false,
         Ok(crate::worktree::Ready::Refused(why)) => return Event::ShipRefused { why },
         Ok(crate::worktree::Ready::Diverged(why)) => {
             return Event::ShipNeedsRework {
@@ -84,9 +87,9 @@ pub async fn ship(item: &WorkItem, attempt: u32) -> Event {
                 why: format!("git failed while preparing to land: {e}"),
             }
         }
-    }
+    };
 
-    if let Some(stage) = super::executors::checks_before_ship(item) {
+    if let Some(stage) = super::executors::checks_before_ship(item).filter(|_| rebased) {
         let bench = match super::executors::Bench::for_item(item) {
             Ok(b) => b,
             Err(why) => return Event::ShipRefused { why },

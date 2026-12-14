@@ -349,7 +349,7 @@ pub async fn merge(
     // folder. Saying so plainly beats pretending to merge (a lie) or refusing
     // (a plan the user cannot close).
     match ready_to_land(city_root, workspace, message).await? {
-        Ready::Land => land(city_root, workspace).await,
+        Ready::Land { .. } => land(city_root, workspace).await,
         Ready::InPlace(outcome) => Ok(Finish::Settled(outcome)),
         Ready::Refused(why) => Ok(Finish::Refused(why)),
         Ready::Diverged(why) => Ok(Finish::Diverged(why)),
@@ -363,7 +363,12 @@ pub async fn merge(
 /// will land, between this and [`land`].
 pub enum Ready {
     /// One commit on top of the base, which is checked out: [`land`] it.
-    Land,
+    /// `rebased` says whether the base had moved, so the work was replayed
+    /// onto commits it was never checked against. When it is false the tree
+    /// that lands is the tree that was built and verified.
+    Land {
+        rebased: bool,
+    },
     /// Working in place: there is nothing to land, it is already there.
     InPlace(Outcome),
     Refused(String),
@@ -408,10 +413,10 @@ pub async fn ready_to_land(
     }
 
     let worktree = PathBuf::from(&workspace.path);
-    if let Squash::Diverged(why) = squash_onto(&worktree, base, message).await? {
-        return Ok(Ready::Diverged(why));
+    match squash_onto(&worktree, base, message).await? {
+        Squash::Diverged(why) => Ok(Ready::Diverged(why)),
+        Squash::Ready { rebased } => Ok(Ready::Land { rebased }),
     }
-    Ok(Ready::Land)
 }
 
 /// Moves the base forward to a plan's work, which [`ready_to_land`] has just
@@ -463,7 +468,8 @@ pub async fn land(city_root: &Path, workspace: &Workspace) -> Result<Finish, Wor
 /// What [`squash_onto`] left behind.
 enum Squash {
     /// The worktree's branch is now at most one commit, sitting on `upstream`.
-    Ready,
+    /// `rebased` is true when `upstream` had moved and the work was replayed.
+    Ready { rebased: bool },
     /// Replaying the work onto `upstream` conflicted. The rebase was aborted,
     /// so the worktree holds the work as one commit on its old base.
     Diverged(String),
@@ -514,7 +520,7 @@ async fn squash_onto(
     }
 
     if is_ancestor(worktree, upstream, "HEAD").await {
-        return Ok(Squash::Ready);
+        return Ok(Squash::Ready { rebased: false });
     }
 
     if let Err(e) = git(worktree, &["rebase", "--quiet", upstream]).await {
@@ -537,7 +543,7 @@ async fn squash_onto(
         }
         return Ok(Squash::Diverged(refusal));
     }
-    Ok(Squash::Ready)
+    Ok(Squash::Ready { rebased: true })
 }
 
 /// Whether `ancestor` is already in `of`'s history.
@@ -1246,6 +1252,33 @@ mod tests {
         git(repo, &["commit", "-m", &format!("edit {name}")])
             .await
             .unwrap();
+    }
+
+    /// Ship re-runs every check only when the base moved under the work; if it
+    /// did not, the tree that lands is the one verify passed. `rebased` is
+    /// what that decision reads, so it must be true exactly when it moved.
+    #[tokio::test]
+    async fn ready_to_land_says_whether_the_base_moved() {
+        let dir = repo().await;
+        let root = dir.path();
+
+        let still = prepare(root, &WorkspaceMode::Fresh, "still").await.unwrap();
+        commit(&PathBuf::from(&still.path), "a.txt", "a").await;
+        let Ready::Land { rebased } = ready_to_land(root, &still, "A").await.unwrap() else {
+            panic!("must be ready to land");
+        };
+        assert!(
+            !rebased,
+            "nothing landed on the base, so nothing to re-check"
+        );
+
+        let moved = prepare(root, &WorkspaceMode::Fresh, "moved").await.unwrap();
+        commit(&PathBuf::from(&moved.path), "b.txt", "b").await;
+        commit(root, "c.txt", "c").await;
+        let Ready::Land { rebased } = ready_to_land(root, &moved, "B").await.unwrap() else {
+            panic!("must be ready to land");
+        };
+        assert!(rebased, "the base moved, so the work must be re-checked");
     }
 
     /// The invariant the whole feature rests on: a merge that cannot be done
