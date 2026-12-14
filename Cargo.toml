@@ -40,6 +40,16 @@ similar = { version = "2", features = ["inline"] }
 # I/O, so it crosses to wasm with `kingdom-core`.
 toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
 
+# Native dev/test builds. Every plan of this repository shares one target dir
+# (`tools::shared_cargo_target`), so concurrent worktrees contend on cargo's
+# lock and on the linker; full DWARF is the bulk of what they write and link.
+# Line tables keep panic backtraces readable for our crates; dependencies get
+# none, since nobody steps through them.
+[profile.dev]
+debug = "line-tables-only"
+[profile.dev.package."*"]
+debug = false
+
 # Release profile for the wasm bundle: optimise for size, since this ships to a browser.
 [profile.wasm-release]
 inherits = "release"

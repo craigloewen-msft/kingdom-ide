@@ -836,11 +836,28 @@ pub fn child_environment(shop: &Sandbox) -> Vec<(String, String)> {
     }
     if let Some(dir) = shared_cargo_target(shop.root()) {
         out.push(("CARGO_TARGET_DIR".to_string(), dir.display().to_string()));
+        if which("sccache") {
+            out.push(("RUSTC_WRAPPER".to_string(), "sccache".to_string()));
+        }
     }
     out
 }
 
-/// One cargo target directory shared by every plan of a Rust project.
+fn which(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
+}
+
+/// A cargo target directory of the plan's own, beside its siblings'.
+///
+/// It used to be one directory shared by every plan, and that was slower in
+/// practice: cargo holds an exclusive lock on a target directory for a whole
+/// build, so concurrent plans queued behind one another ("Blocking waiting for
+/// file lock"), and each worktree's own crates never shared artifacts anyway
+/// because their paths differ. Dependencies are shared instead through
+/// `sccache` when it is installed, which takes no such lock.
+///
+/// Original rationale, still true for the location:
 ///
 /// A plan works in a fresh worktree at `<project>/.kingdom/<plan-id>`, and a
 /// fresh worktree has an empty `target/`, so without this every plan compiled
@@ -863,7 +880,7 @@ pub fn shared_cargo_target(root: &Path) -> Option<std::path::PathBuf> {
         return None;
     }
     let project = parent.parent()?;
-    Some(project.join("target").join("plans"))
+    Some(project.join("target").join("plans").join(root.file_name()?))
 }
 
 /// Where a review's push-refusing git hook is written, relative to its
@@ -1037,7 +1054,7 @@ pub trait Tool: Send + Sync {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn plans_of_a_rust_project_share_one_target_dir() {
+    fn each_plan_of_a_rust_project_gets_its_own_target_dir() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path();
         let ws = project.join(".kingdom").join("plan-1");
@@ -1046,7 +1063,7 @@ mod tests {
         std::fs::write(ws.join("Cargo.toml"), "").unwrap();
         assert_eq!(
             super::shared_cargo_target(&ws),
-            Some(project.join("target").join("plans"))
+            Some(project.join("target").join("plans").join("plan-1"))
         );
         std::fs::write(project.join("Cargo.toml"), "").unwrap();
         assert_eq!(super::shared_cargo_target(project), None, "not a plan");
