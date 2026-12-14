@@ -470,6 +470,9 @@ async fn ensure_one(
 
     // A plan's own copy keeps its data in a volume of its own.
     let mut docker_spec = docker_spec.clone();
+    if let (Some(baseline), Scope::Plan(..)) = (&docker_spec.volume, scope) {
+        start_from_baseline(baseline, &scope.volume_name(baseline), &docker_spec.image).await;
+    }
     docker_spec.volume = docker_spec.volume.map(|v| scope.volume_name(&v));
     let args: Vec<String> = run_argv(&container, network, &host, key, spec, &docker_spec);
 
@@ -480,6 +483,61 @@ async fn ensure_one(
     })?;
 
     ready_service(service).await
+}
+
+/// Starts a plan's new volume as a copy of the project's own, if there is one.
+///
+/// A plan's volume otherwise starts empty, so the project seeds its database
+/// from nothing on every work order -- slow for a project like one whose app
+/// runs every migration and fixture on first boot. The volume the manifest
+/// names (unsuffixed) is the project's main copy; cloning it means the plan's
+/// app applies only what its branch adds on top.
+///
+/// Best effort throughout: no baseline, a baseline a running container is
+/// writing (a hot copy of a database's files can be torn), or a failed copy
+/// all fall back to the empty volume this replaced.
+async fn start_from_baseline(baseline: &str, volume: &str, image: &str) {
+    // Already there: a restart, or a plan that has its own data. Never touch it.
+    if docker(&["volume", "inspect", volume]).await.is_ok() {
+        return;
+    }
+    if docker(&["volume", "inspect", baseline]).await.is_err() {
+        return;
+    }
+    let filter = format!("volume={baseline}");
+    match docker(&["ps", "-q", "--filter", &filter]).await {
+        Ok(busy) if busy.is_empty() => {}
+        _ => return,
+    }
+    let args = clone_argv(baseline, volume, image);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    if docker(&argv).await.is_err() {
+        // A half-copied volume is worse than an empty one.
+        let _ = docker(&["volume", "rm", "-f", volume]).await;
+    }
+}
+
+/// The one-shot container that copies `from` into a new volume `to`.
+///
+/// Run with the service's own image, which is already pulled and has a shell,
+/// rather than pulling another just to run `cp`.
+fn clone_argv(from: &str, to: &str, image: &str) -> Vec<String> {
+    [
+        "run",
+        "--rm",
+        "--volume",
+        &format!("{from}:/from:ro"),
+        "--volume",
+        &format!("{to}:/to"),
+        "--entrypoint",
+        "sh",
+        image,
+        "-c",
+        "cp -a /from/. /to/",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
 }
 
 async fn ready_service(mut service: RunningService) -> Result<RunningService, ServiceError> {
@@ -1003,6 +1061,17 @@ mod tests {
         assert_eq!(third_octet("172.17.0.0/16"), None);
         assert_eq!(third_octet("10.0.0.0/8"), None);
         assert_eq!(third_octet("nonsense"), None);
+    }
+
+    /// A plan's database starts as a copy of the project's, never a live mount.
+    #[test]
+    fn a_plans_volume_is_cloned_read_only_from_the_projects() {
+        let argv = clone_argv("shop-db", "shop-db-0000abcd", "postgres:16");
+        let line = argv.join(" ");
+        assert!(line.contains("--volume shop-db:/from:ro"));
+        assert!(line.contains("--volume shop-db-0000abcd:/to"));
+        assert!(line.contains("--rm"));
+        assert_eq!(argv.last().unwrap(), "cp -a /from/. /to/");
     }
 
     /// The data directory is looked up per image, so a manifest does not have
