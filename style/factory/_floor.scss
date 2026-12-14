@@ -165,4 +165,14 @@ details.card.direct {
 }
 
 .item-actions { margin-bottom: 14px; }
-.card.logbook { margin-top: 14px; }
+.card.logbook {
+  margin-top: 14px;
+  // Held to the screen: the messages scroll inside, the composer stays put.
+  height: calc(100vh - 40px);
+  height: calc(100dvh - 40px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+
+  > .chamber { flex: 1; min-height: 0; }
+}
