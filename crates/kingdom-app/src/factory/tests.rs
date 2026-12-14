@@ -1104,3 +1104,22 @@ fn the_ship_recheck_runs_each_check_once() {
     let names: Vec<_> = stage.checks.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["tests", "lint", super::executors::REPRO_CHECK]);
 }
+
+#[test]
+fn a_sent_back_stage_prompt_leads_with_the_new_comments_not_the_description() {
+    let mut item = WorkItem::new(
+        WorkItemId::new("WO-1"),
+        CityId::new("c1"),
+        "title",
+        Pipeline::bug_fix(),
+        None,
+    );
+    item.request = "ORIGINAL DESCRIPTION".into();
+    item.rework = Some("NEW REVIEW COMMENT".into());
+    let prompt = super::runs::stage_prompt(&item, 0, 2, None);
+    assert!(prompt.contains("NEW REVIEW COMMENT"));
+    assert!(
+        !prompt.contains("ORIGINAL DESCRIPTION"),
+        "a sent-back message must show the user's comments, not the main description again:\n{prompt}"
+    );
+}

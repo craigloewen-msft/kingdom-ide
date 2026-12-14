@@ -163,7 +163,11 @@ pub fn stage_prompt(item: &WorkItem, stage: usize, attempt: u32, charter: Option
         out.push_str("\n\n");
         out.push_str(extra.trim());
     }
-    out.push_str(&format!("\n\nThe request:\n{}", item.request.trim()));
+    // A sent-back attempt leads with what the user said this time; the
+    // request itself is already in this run's conversation.
+    if item.rework.is_none() {
+        out.push_str(&format!("\n\nThe request:\n{}", item.request.trim()));
+    }
     let first_agent_stage = item
         .line
         .stages
