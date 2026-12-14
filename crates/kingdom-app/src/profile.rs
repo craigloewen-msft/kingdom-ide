@@ -316,6 +316,12 @@ pub struct Settings {
     /// is dispatched until it is switched back on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub intake_paused: bool,
+    /// The most agent runs in flight at once. Absent means the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_slots: Option<usize>,
+    /// The most agent-free effects in flight at once. Absent means the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub general_slots: Option<usize>,
 }
 
 fn settings_path() -> PathBuf {
@@ -615,6 +621,19 @@ mod tests {
         .unwrap();
 
         assert_eq!(last_kingdom(), None);
+    }
+
+    #[test]
+    fn slot_caps_round_trip_and_an_older_file_has_none() {
+        let old: Settings = serde_json::from_str(r#"{"last_kingdom":"/x"}"#).unwrap();
+        assert_eq!((old.agent_slots, old.general_slots), (None, None));
+        let s = Settings {
+            agent_slots: Some(3),
+            general_slots: Some(12),
+            ..Settings::default()
+        };
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!((back.agent_slots, back.general_slots), (Some(3), Some(12)));
     }
 
     #[test]

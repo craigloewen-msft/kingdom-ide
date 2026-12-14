@@ -418,7 +418,7 @@ pub enum Effect {
 
 /// Which queue a work item waits in: for an agent, or for anything else
 /// (checks, builds, commands, shipping), which only the machine limits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SlotKind {
     Agent,
     General,

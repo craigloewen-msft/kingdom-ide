@@ -4,7 +4,7 @@
 //! first). Moving an item rewrites priorities so the order the user sees is
 //! the order he set, and nothing else.
 
-use crate::work::{WorkItem, WorkItemId};
+use crate::work::{SlotKind, WorkItem, WorkItemId};
 use serde::{Deserialize, Serialize};
 
 /// What the user asked to do with one item's place in the queue.
@@ -41,6 +41,31 @@ pub fn ordered(items: &[WorkItem]) -> Vec<WorkItem> {
         .collect();
     sort(&mut open);
     open
+}
+
+/// The open items split by the pool they wait in or hold, each in queue order.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Lanes {
+    /// Waiting for, or holding, an agent slot.
+    pub agent: Vec<WorkItem>,
+    /// Waiting for, or holding, a general slot.
+    pub general: Vec<WorkItem>,
+    /// Needing no slot now: stopped, held at a gate, waiting on review.
+    pub other: Vec<WorkItem>,
+}
+
+/// Splits the unfinished `items` into the agent queue, the general queue and
+/// the rest, keeping queue order within each.
+pub fn lanes(items: &[WorkItem]) -> Lanes {
+    let mut out = Lanes::default();
+    for item in ordered(items) {
+        match item.waiting_for() {
+            Some(SlotKind::Agent) => out.agent.push(item),
+            Some(SlotKind::General) => out.general.push(item),
+            None => out.other.push(item),
+        }
+    }
+    out
 }
 
 /// The new priority of every open item whose priority changes when `id`
@@ -132,5 +157,26 @@ mod tests {
         assert_eq!(order(&it), ["WO-2"]);
         assert!(reorder(&it, &WorkItemId::numbered(1), Move::Down).is_empty());
         assert!(reorder(&it, &WorkItemId::numbered(2), Move::Top).is_empty());
+    }
+
+    #[test]
+    fn lanes_split_by_slot_and_keep_order() {
+        let mut it = items(4);
+        // WO-1, WO-2: first stage of a bug fix, queued for whatever it needs.
+        it[2].state = ItemState::Stopped {
+            why: "x".into(),
+            kind: crate::StopKind::Pulled,
+        };
+        let l = lanes(&it);
+        let ids = |v: &[WorkItem]| v.iter().map(|i| i.id.to_string()).collect::<Vec<_>>();
+        assert!(ids(&l.other).contains(&"WO-3".to_string()));
+        let all = [ids(&l.agent), ids(&l.general), ids(&l.other)].concat();
+        assert_eq!(all.len(), 4);
+        // Within a lane, queue order holds.
+        for lane in [&l.agent, &l.general, &l.other] {
+            let mut sorted = lane.clone();
+            sort(&mut sorted);
+            assert_eq!(ids(lane), ids(&sorted));
+        }
     }
 }

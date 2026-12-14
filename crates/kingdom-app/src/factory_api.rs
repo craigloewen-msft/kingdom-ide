@@ -97,6 +97,16 @@ pub async fn move_in_queue(
     Ok(crate::api::lock()?.items.clone())
 }
 
+/// Sets how many slots of `kind` the factory runs at once, and returns the
+/// cap actually set (held inside its allowed range).
+#[server(SetSlotCap, "/api")]
+pub async fn set_slot_cap(
+    kind: kingdom_core::work::SlotKind,
+    n: usize,
+) -> Result<usize, ServerFnError> {
+    crate::factory::engine::set_most(kind, n).map_err(|e| fail(e.to_string()))
+}
+
 /// Pulls the cord on one item: whatever it is doing stops, and it waits.
 #[server(StopItem, "/api")]
 pub async fn stop_item(id: String, why: Option<String>) -> Result<WorkItem, ServerFnError> {
@@ -189,12 +199,12 @@ pub async fn plant_status(
     Ok(PlantStatus {
         machine: machine(),
         slots_used: crate::factory::engine::busy(&root, kingdom_core::work::SlotKind::Agent),
-        slots_total: crate::factory::engine::MOST_AGENTS,
+        slots_total: crate::factory::engine::most(kingdom_core::work::SlotKind::Agent),
         general_slots_used: crate::factory::engine::busy(
             &root,
             kingdom_core::work::SlotKind::General,
         ),
-        general_slots_total: crate::factory::engine::MOST_GENERAL,
+        general_slots_total: crate::factory::engine::most(kingdom_core::work::SlotKind::General),
         leases: crate::factory::leases::rows(),
         lines,
         namespaces_problem: crate::namespaces::availability()

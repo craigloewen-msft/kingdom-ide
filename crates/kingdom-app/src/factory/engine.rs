@@ -25,22 +25,82 @@ use kingdom_core::{
     StageKind, StageReport, StopKind, Timestamp, WorkItem, WorkItemId,
 };
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::Notify;
 
-/// The most agent runs in flight at once, across the whole factory.
-pub const MOST_AGENTS: usize = 4;
-/// The most agent-free effects (checks, commands, shipping) in flight at once.
-pub const MOST_GENERAL: usize = 10;
+/// The most agent runs in flight at once, unless the user set otherwise.
+pub const DEFAULT_AGENTS: usize = 4;
+/// The most agent-free effects (checks, commands, shipping) in flight at
+/// once, unless the user set otherwise.
+pub const DEFAULT_GENERAL: usize = 10;
 
-/// The cap on the pool `kind`.
-pub fn most(kind: SlotKind) -> usize {
+static AGENT_CAP: AtomicUsize = AtomicUsize::new(0);
+static GENERAL_CAP: AtomicUsize = AtomicUsize::new(0);
+
+fn cap_of(kind: SlotKind) -> &'static AtomicUsize {
     match kind {
-        SlotKind::Agent => MOST_AGENTS,
-        SlotKind::General => MOST_GENERAL,
+        SlotKind::Agent => &AGENT_CAP,
+        SlotKind::General => &GENERAL_CAP,
     }
+}
+
+/// The range a cap on the pool `kind` may take.
+pub fn cap_range(kind: SlotKind) -> (usize, usize) {
+    match kind {
+        SlotKind::Agent => (1, 32),
+        SlotKind::General => (1, 64),
+    }
+}
+
+/// `n` held inside the range allowed for `kind`.
+pub fn clamp_cap(kind: SlotKind, n: usize) -> usize {
+    let (lo, hi) = cap_range(kind);
+    n.clamp(lo, hi)
+}
+
+/// The cap a pool starts with: what the user saved, else the default.
+fn initial(kind: SlotKind, saved: Option<usize>) -> usize {
+    let default = match kind {
+        SlotKind::Agent => DEFAULT_AGENTS,
+        SlotKind::General => DEFAULT_GENERAL,
+    };
+    clamp_cap(kind, saved.unwrap_or(default))
+}
+
+/// The cap on the pool `kind`, across the whole factory.
+pub fn most(kind: SlotKind) -> usize {
+    let cap = cap_of(kind);
+    match cap.load(Ordering::SeqCst) {
+        0 => {
+            let s = crate::profile::settings();
+            let saved = match kind {
+                SlotKind::Agent => s.agent_slots,
+                SlotKind::General => s.general_slots,
+            };
+            let n = initial(kind, saved);
+            cap.store(n, Ordering::SeqCst);
+            n
+        }
+        n => n,
+    }
+}
+
+/// Sets the cap on the pool `kind`, remembers it, and wakes the engine so a
+/// raised cap starts waiting work now. Lowering it interrupts nothing: the
+/// pool drains down to the new cap. Returns the cap actually set.
+pub fn set_most(kind: SlotKind, n: usize) -> std::io::Result<usize> {
+    let n = clamp_cap(kind, n);
+    let mut s = crate::profile::settings();
+    match kind {
+        SlotKind::Agent => s.agent_slots = Some(n),
+        SlotKind::General => s.general_slots = Some(n),
+    }
+    crate::profile::save_settings(&s)?;
+    cap_of(kind).store(n, Ordering::SeqCst);
+    nudge();
+    Ok(n)
 }
 
 /// How often the engine looks without being nudged.
@@ -301,9 +361,26 @@ pub fn note_doing(id: &WorkItemId, doing: Option<String>) {
 
 /// Whether the pool `kind` has a free slot, given how many of each are busy.
 fn has_room(kind: SlotKind, agents: usize, general: usize) -> bool {
+    room_within(
+        kind,
+        agents,
+        general,
+        most(SlotKind::Agent),
+        most(SlotKind::General),
+    )
+}
+
+/// Whether the pool `kind` has a free slot under the caps given.
+fn room_within(
+    kind: SlotKind,
+    agents: usize,
+    general: usize,
+    most_agents: usize,
+    most_general: usize,
+) -> bool {
     match kind {
-        SlotKind::Agent => agents < most(kind),
-        SlotKind::General => general < most(kind),
+        SlotKind::Agent => agents < most_agents,
+        SlotKind::General => general < most_general,
     }
 }
 
@@ -797,10 +874,24 @@ mod tests {
 
     #[test]
     fn a_full_pool_leaves_the_other_open() {
-        assert!(!has_room(SlotKind::Agent, MOST_AGENTS, 0));
-        assert!(has_room(SlotKind::General, MOST_AGENTS, 0));
-        assert!(has_room(SlotKind::Agent, 0, MOST_GENERAL));
-        assert!(!has_room(SlotKind::General, 0, MOST_GENERAL));
-        assert_eq!((MOST_AGENTS, MOST_GENERAL), (4, 10));
+        let (a, g) = (DEFAULT_AGENTS, DEFAULT_GENERAL);
+        assert!(!room_within(SlotKind::Agent, a, 0, a, g));
+        assert!(room_within(SlotKind::General, a, 0, a, g));
+        assert!(room_within(SlotKind::Agent, 0, g, a, g));
+        assert!(!room_within(SlotKind::General, 0, g, a, g));
+        assert_eq!((DEFAULT_AGENTS, DEFAULT_GENERAL), (4, 10));
+    }
+
+    #[test]
+    fn a_changed_cap_is_respected_and_clamped() {
+        assert!(!room_within(SlotKind::Agent, 2, 0, 2, 10));
+        assert!(room_within(SlotKind::Agent, 2, 0, 6, 10));
+        assert_eq!(clamp_cap(SlotKind::Agent, 0), 1);
+        assert_eq!(clamp_cap(SlotKind::Agent, 500), 32);
+        assert_eq!(clamp_cap(SlotKind::General, 500), 64);
+        assert_eq!(initial(SlotKind::Agent, None), 4);
+        assert_eq!(initial(SlotKind::General, None), 10);
+        assert_eq!(initial(SlotKind::Agent, Some(7)), 7);
+        assert_eq!(initial(SlotKind::Agent, Some(0)), 1);
     }
 }

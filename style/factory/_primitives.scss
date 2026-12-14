@@ -248,3 +248,9 @@ table.t tr.sel td { background: var(--amber-soft); }
 .spec ul { margin: 4px 0; padding-left: 22px; }
 
 }
+
+// The queue page: the two slot pools and the lanes under them.
+.queue-pools { margin-bottom: 16px; }
+.queue-pools .pool .pool-size { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+.queue-pools .pool .pool-size input { width: 6em; }
+.factory-page.queue .lane-head { font-size: 1rem; margin: 18px 0 8px; }
