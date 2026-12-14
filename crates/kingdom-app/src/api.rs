@@ -153,7 +153,7 @@ pub fn city_root_in(kingdom: &Kingdom, id: &PlanId) -> Option<std::path::PathBuf
 /// so a function that is ever consumed server-side is an obvious exception
 /// rather than a silent one. Nothing here changes what is stored.
 #[cfg(feature = "ssr")]
-fn to_browser(plan: Plan) -> Plan {
+pub(crate) fn to_browser(plan: Plan) -> Plan {
     let city_root = city_root_of(&plan.id);
     crate::events::on_the_wire(&plan, city_root.as_deref())
 }
@@ -422,9 +422,16 @@ pub(crate) fn assemble(
         cities,
         plans,
         sandbox: crate::mock::is_proving_ground(root),
+        // Work items, like plans, are history disk cannot tell us again.
+        items: crate::factory::store::load(root),
     };
 
     *lock()? = kingdom.clone();
+
+    // The engine picks up from what was recorded: anything that was mid-stage
+    // when the server stopped is carried on. Tests drive it by hand instead.
+    #[cfg(not(test))]
+    crate::factory::engine::start();
 
     // Recorded here rather than in each caller, so the real-folder and
     // proving-ground paths cannot drift -- and only ever *after* a folder has
@@ -695,7 +702,7 @@ pub async fn begin_plan(
 /// city's wells are raised -- and a review that skipped one of them would be a
 /// plan quietly different from every other.
 #[cfg(feature = "ssr")]
-fn open_plan(
+pub(crate) fn open_plan(
     mut plan: Plan,
     mounts: Option<Vec<kingdom_core::services::MountSpec>>,
 ) -> Result<Plan, ServerFnError> {
@@ -1676,6 +1683,13 @@ pub async fn draft_plan(plan: String) -> Result<Plan, ServerFnError> {
             return Ok(existing);
         }
 
+        // A factory run is driven by the engine, one stage at a time; the
+        // conversation mounts the same way for it, and words said to it are
+        // heard at the start of its next stage.
+        if existing.managed_by.is_some() {
+            return Ok(existing);
+        }
+
         let Some(city) = kingdom.city(&existing.city).cloned() else {
             return Err(ServerFnError::new("That work order's project is gone."));
         };
@@ -1754,9 +1768,21 @@ pub async fn draft_plan(plan: String) -> Result<Plan, ServerFnError> {
         .ok_or_else(|| ServerFnError::new("That work order is no longer in the records."))
 }
 
+/// Turns away a change the factory makes itself, for a run it manages.
+#[cfg(feature = "ssr")]
+fn refuse_managed(kingdom: &Kingdom, plan_id: &PlanId) -> Result<(), ServerFnError> {
+    match kingdom.plan(plan_id).and_then(|p| p.managed_by.as_ref()) {
+        Some(item) => Err(ServerFnError::new(format!(
+            "This run belongs to {item}, and the factory moves it on. Use {item}'s \
+             own controls instead."
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Clears the busy mark a panicked turn left behind and says so on the plan.
 #[cfg(feature = "ssr")]
-fn repair_after_panic(plan_id: &PlanId) {
+pub(crate) fn repair_after_panic(plan_id: &PlanId) {
     let Ok(mut kingdom) = lock() else { return };
     update(&mut kingdom, plan_id, |p| {
         p.working_on = None;
@@ -1820,6 +1846,7 @@ pub async fn approve_plan(plan: String) -> Result<Plan, ServerFnError> {
     let plan_id = PlanId::new(plan);
     let mut kingdom = lock()?;
     let root = std::path::PathBuf::from(&kingdom.root);
+    refuse_managed(&kingdom, &plan_id)?;
 
     // Checked before the grant rather than inside it, so the refusal can say
     // *why*. A stale tab is the ordinary case here: the King left a proposal
@@ -1920,6 +1947,7 @@ pub async fn approve_plan(plan: String) -> Result<Plan, ServerFnError> {
 pub async fn set_aside_plan(plan: String) -> Result<Plan, ServerFnError> {
     let plan_id = PlanId::new(plan);
     let mut kingdom = lock()?;
+    refuse_managed(&kingdom, &plan_id)?;
 
     update(&mut kingdom, &plan_id, |p| p.set_aside_proposal())
         .map(|p| to_browser_in(&kingdom, p))
@@ -2371,8 +2399,6 @@ fn file_notes_as_decree(notes: &[kingdom_core::ReviewNote]) -> String {
 /// plan's log. `Err` means the server could not do the work at all.
 #[server(FinishPlan, "/api")]
 pub async fn finish_plan(plan: String, how: Disposition) -> Result<Plan, ServerFnError> {
-    use crate::worktree::Finish;
-
     let plan_id = PlanId::new(plan);
 
     let (workspace, city_root, root, message) = {
@@ -2411,6 +2437,13 @@ pub async fn finish_plan(plan: String, how: Disposition) -> Result<Plan, ServerF
                  that started it -- it has nothing of its own to merge or archive. \
                  Finish the work order that started it instead.",
             ));
+        }
+
+        if let Some(item) = &existing.managed_by {
+            return Err(ServerFnError::new(format!(
+                "This run belongs to {item}, and the factory lands or scraps it from \
+                 there. Accept, rework or scrap {item} instead."
+            )));
         }
 
         let Some(city) = kingdom.city(&existing.city) else {
@@ -2475,6 +2508,27 @@ pub async fn finish_plan(plan: String, how: Disposition) -> Result<Plan, ServerF
     }
     .map_err(|e| ServerFnError::new(e.to_string()))?;
 
+    conclude(&plan_id, &workspace, &root, draft, finish)
+        .await
+        .map(to_browser)
+}
+
+/// Records how a plan's work was disposed of, and lets go of everything it
+/// held once it is over -- the half of [`finish_plan`] after git has spoken.
+///
+/// Shared with the factory, whose ship station lands work by the same steps
+/// with a re-check in between (see `factory::ship`), so a plan the factory
+/// lands is settled exactly as one the user merged.
+#[cfg(feature = "ssr")]
+pub(crate) async fn conclude(
+    plan_id: &PlanId,
+    workspace: &kingdom_core::Workspace,
+    root: &std::path::Path,
+    draft: Option<String>,
+    finish: crate::worktree::Finish,
+) -> Result<Plan, ServerFnError> {
+    use crate::worktree::Finish;
+
     // Read before `finish` is consumed by the `update` below, so both the
     // teardown above and the artifact sweep further down can ask the same
     // question of the same answer.
@@ -2488,13 +2542,13 @@ pub async fn finish_plan(plan: String, how: Disposition) -> Result<Plan, ServerF
     // settled plan's Chrome is holding nine processes and most of a gigabyte on
     // behalf of work that is over.
     if settled {
-        crate::tools::tmux::dismiss(&plan_id).await;
-        crate::tools::browser::dismiss(&plan_id).await;
+        crate::tools::tmux::dismiss(plan_id).await;
+        crate::tools::browser::dismiss(plan_id).await;
     }
 
     let mut kingdom = lock()?;
     let mut filed = false;
-    let plan = update(&mut kingdom, &plan_id, |p| match finish {
+    let plan = update(&mut kingdom, plan_id, |p| match finish {
         Finish::Settled(outcome) => {
             // The plan's document outlives the checkout it was written in.
             // Usually this is a no-op -- `file_plan` is write-once and an
@@ -2506,7 +2560,7 @@ pub async fn finish_plan(plan: String, how: Disposition) -> Result<Plan, ServerF
             // A plan that never drafted files nothing, and that is not a
             // failure: it is what an abandoned plan looks like.
             if let Some(body) = &draft {
-                match crate::store::file_plan(&root, p, body) {
+                match crate::store::file_plan(root, p, body) {
                     Ok(path) => {
                         filed = true;
                         p.note(
@@ -2547,7 +2601,7 @@ pub async fn finish_plan(plan: String, how: Disposition) -> Result<Plan, ServerF
     // is and the note above says why -- a file the King has to tidy up himself
     // is a far better outcome than a plan deleted twice over.
     if filed {
-        crate::tools::propose_plan::discard_draft(&workspace);
+        crate::tools::propose_plan::discard_draft(workspace);
     }
 
     // The pictures the court took go here, and *only* here. They are kept for
@@ -2561,7 +2615,7 @@ pub async fn finish_plan(plan: String, how: Disposition) -> Result<Plan, ServerF
     // A worktree is already gone by now, so this is really about a plan working
     // in place. See `tools::discard_artifacts`.
     if settled {
-        crate::tools::discard_artifacts(&workspace);
+        crate::tools::discard_artifacts(workspace);
     }
 
     // Now that the plan is settled -- and only now -- the wells are reconciled
@@ -2575,7 +2629,7 @@ pub async fn finish_plan(plan: String, how: Disposition) -> Result<Plan, ServerF
     // and its database standing, which is right: he is going to try again.
     reconcile_wells(&kingdom);
 
-    Ok(to_browser_in(&kingdom, plan))
+    Ok(plan)
 }
 
 /// The one commit a plan's work lands as: its title, as the King read it in
@@ -3286,7 +3340,7 @@ pub(crate) mod tests {
     /// tests would race each other for it.
     /// Serialises the tests that reach the process-global kingdom through
     /// `lock()`: each replaces its plans wholesale, so two at once would race.
-    static GLOBAL_KINGDOM: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(crate) static GLOBAL_KINGDOM: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// `draft_plan` must answer once the turn has *started*, not once it ends.
     ///

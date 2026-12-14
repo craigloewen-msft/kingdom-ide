@@ -1,0 +1,220 @@
+//! The agent runs that do a work item's stages.
+//!
+//! One run (a [`Plan`] with `managed_by` set) per item, opened the first time
+//! an agent stage starts and kept for the item's life. The worktree and the
+//! conversation carry over from stage to stage, so the builder can read what
+//! reproduce found, and the user reads one log per item.
+//!
+//! A stage attempt is one turn: the run's remit is set from the stage, it is
+//! told what the stage is for and which attempt this is, and the turn ends
+//! when it calls `report_stage` (or runs out of rounds). The engine reads the
+//! report afterwards; nothing here decides what happens next.
+
+use crate::api::{lock, update};
+use kingdom_core::{ModelChoice, Plan, PlanId, Speaker, WorkItem, WorkItemId, WorkspaceMode};
+
+/// The run an item's stages happen in, opened if it has none yet.
+pub async fn ensure(item: &WorkItem) -> Result<PlanId, String> {
+    if let Some(run) = &item.run {
+        let kingdom = lock().map_err(|e| e.to_string())?;
+        match kingdom.plan(run) {
+            Some(plan) if !plan.status.is_settled() => return Ok(run.clone()),
+            Some(_) => {
+                return Err(format!(
+                    "{}'s workspace has already been closed, so there is nowhere to work.",
+                    item.id
+                ))
+            }
+            // Forgotten from the records -- open a fresh one below.
+            None => {}
+        }
+    }
+    open(item).await
+}
+
+async fn open(item: &WorkItem) -> Result<PlanId, String> {
+    let wanted = item
+        .line
+        .stages
+        .iter()
+        .find_map(|s| s.model.clone())
+        .map(|m| ModelChoice::new(m, None));
+    let choice = choose(wanted.as_ref()).await;
+
+    let city_root = {
+        let kingdom = lock().map_err(|e| e.to_string())?;
+        let city = kingdom
+            .city(&item.project)
+            .ok_or_else(|| format!("{}'s project is no longer in this factory.", item.id))?;
+        std::path::Path::new(&kingdom.root).join(&city.path)
+    };
+
+    let workspace = crate::worktree::prepare(
+        &city_root,
+        &WorkspaceMode::default(),
+        &kingdom_core::slug_for_prompt(&item.title),
+    )
+    .await
+    .map_err(|e| format!("Could not cut a workspace for {}: {e}", item.id))?;
+
+    let isolation = item.line.isolation;
+    if isolation.is_isolated() {
+        crate::namespaces::availability().map_err(|e| e.to_string())?;
+    }
+
+    let id = PlanId::new(format!("plan-{}", crate::api::next_plan_number()));
+    let mut plan = Plan::opened(
+        id.clone(),
+        item.project.clone(),
+        &item.request,
+        &choice,
+        workspace,
+        isolation,
+    );
+    plan.title = item.title.clone();
+    plan.managed_by = Some(item.id.clone());
+    crate::api::open_plan(plan, None).map_err(|e| e.to_string())?;
+
+    super::engine::set_run(&item.id, &id)?;
+    Ok(id)
+}
+
+/// The model a stage names, checked against what is on offer. The mock is
+/// always served, so naming it needs no round trip to every provider.
+async fn choose(wanted: Option<&ModelChoice>) -> ModelChoice {
+    match wanted {
+        Some(c) if c.model == crate::llm::mock::MODEL_ID => c.clone(),
+        _ => crate::llm::catalogue::catalogue().await.resolve(wanted),
+    }
+}
+
+/// What the run is told at the start of a stage attempt.
+pub fn stage_prompt(item: &WorkItem, stage: usize, attempt: u32) -> String {
+    let Some(s) = item.line.stages.get(stage) else {
+        return String::new();
+    };
+    let mut out = format!(
+        "[{} {} -- {}, attempt {attempt}]\n\n{}",
+        item.id,
+        item.title,
+        s.kind.label(),
+        s.kind.brief()
+    );
+    if let Some(extra) = s.instructions.as_deref().filter(|t| !t.trim().is_empty()) {
+        out.push_str("\n\n");
+        out.push_str(extra.trim());
+    }
+    out.push_str(&format!("\n\nThe request:\n{}", item.request.trim()));
+    if let Some(note) = &item.rework {
+        out.push_str(&format!("\n\nThis was sent back to you:\n{note}"));
+    }
+    out.push_str(&format!(
+        "\n\nWhen this stage's job is done, call report_stage with attempt {attempt}, \
+         status \"done\", a short summary and your evidence. If you cannot finish it, \
+         call report_stage with status \"blocked\" and say what is in the way."
+    ));
+    out
+}
+
+/// Runs one attempt at an agent stage, to the end of its turn.
+///
+/// `Ok` means the turn ran; whether it reported is for the caller to read off
+/// the item. `Err` is a stage that could not even start.
+pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<(), String> {
+    let item = super::engine::item(id).ok_or_else(|| format!("{id} is gone."))?;
+    let run = ensure(&item).await?;
+    let Some(spec) = item.line.stages.get(stage).cloned() else {
+        return Err(format!("{id} has no stage {stage}."));
+    };
+
+    let model_override = match &spec.model {
+        Some(m) => Some(choose(Some(&ModelChoice::new(m.clone(), None))).await),
+        None => None,
+    };
+
+    let prompt = stage_prompt(&item, stage, attempt);
+    let (brief, workspace, city_name, choice) = {
+        let mut kingdom = lock().map_err(|e| e.to_string())?;
+        let plan = kingdom
+            .plan(&run)
+            .cloned()
+            .ok_or_else(|| format!("{id}'s run is gone."))?;
+        let city = kingdom
+            .city(&plan.city)
+            .cloned()
+            .ok_or_else(|| format!("{id}'s project is gone."))?;
+        let brief = crate::llm::CityBrief::from_city(&city, &plan.workspace);
+        update(&mut kingdom, &run, |p| {
+            p.permissions = spec.permissions;
+            p.hear_queued();
+            p.status = kingdom_core::PlanStatus::Drafting;
+            p.working_on = Some(format!("{}, attempt {attempt}", spec.kind.label()));
+            p.say(Speaker::User, prompt);
+        });
+        (
+            brief,
+            plan.workspace.clone(),
+            city.name,
+            model_override.unwrap_or_else(|| plan.choice()),
+        )
+    };
+
+    // Spawned so a panic inside the turn is caught here rather than taking
+    // the engine's task down with it; see `api::draft_plan`.
+    let handle = tokio::spawn({
+        let run = run.clone();
+        async move {
+            crate::turn::converse(
+                run,
+                brief,
+                workspace,
+                city_name,
+                choice,
+                crate::turn::MOST_ROUNDS,
+            )
+            .await
+        }
+    });
+    match handle.await {
+        Ok(_) => Ok(()),
+        Err(_) => {
+            crate::api::repair_after_panic(&run);
+            Ok(())
+        }
+    }
+}
+
+/// Lets go of an item's run without landing it: its work is archived as a
+/// patch, as a user's archived plan is. For an item scrapped, or done without
+/// anything to land.
+pub async fn retire(item: &WorkItem) {
+    let Some(run) = &item.run else { return };
+    let found = {
+        let Ok(kingdom) = lock() else { return };
+        kingdom
+            .plan(run)
+            .filter(|p| !p.status.is_settled())
+            .and_then(|p| {
+                let city = kingdom.city(&p.city)?;
+                Some((
+                    p.workspace.clone(),
+                    std::path::Path::new(&kingdom.root).join(&city.path),
+                    std::path::PathBuf::from(&kingdom.root),
+                ))
+            })
+    };
+    let Some((workspace, city_root, root)) = found else {
+        return;
+    };
+    if crate::turns::is_running(run) {
+        crate::turns::halt(run);
+    }
+    crate::terminal::shutdown(run);
+    crate::namespaces::shutdown(run);
+    let patch = crate::store::archive_patch(&root, run);
+    let finish = match crate::worktree::archive(&city_root, &workspace, &patch, &item.title).await {
+        Ok(f) => f,
+        Err(e) => crate::worktree::Finish::Refused(e.to_string()),
+    };
+    let _ = crate::api::conclude(run, &workspace, &root, None, finish).await;
+}

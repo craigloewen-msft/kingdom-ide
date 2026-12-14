@@ -1,0 +1,456 @@
+//! The engine: what moves work items down their lines.
+//!
+//! A loop that wakes on a nudge or every couple of seconds, finds items that
+//! want a slot, dispatches them through the state machine
+//! (`kingdom_core::flow`), and performs the effect the machine asked for in a
+//! task of its own -- an agent turn, a set of checks, a ship. Whatever comes
+//! back is fed to the machine as the next event. The machine decides; this
+//! only carries out.
+//!
+//! Every item the machine marks Running carries the effect it is waiting on
+//! (`pending_effect`), and the engine keeps an in-memory set of the ones it is
+//! actually performing. An item Running with an effect nobody is performing --
+//! after a restart, or a task that died -- is picked up again on the next tick:
+//! a report already filed for that attempt is read, work already landed is
+//! recognised, and anything else is simply done again.
+//!
+//! The kingdom lock is a plain mutex: it is never held across an await here.
+
+use super::store;
+use crate::api::lock;
+use kingdom_core::flow::{self, Event, Policy};
+use kingdom_core::{
+    CheckOutcome, CityId, Effect, ItemState, PlanId, PlanStatus, StageReport, Timestamp, WorkItem,
+    WorkItemId,
+};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+use tokio::sync::Notify;
+
+/// The most effects in flight at once, across the whole factory.
+pub const MOST_RUNNING: usize = 4;
+
+/// How often the engine looks without being nudged.
+const TICK: Duration = Duration::from_secs(2);
+
+/// An item being worked on, by the root of the factory it belongs to: item
+/// numbers start again in every factory, so `WO-1` alone is ambiguous once
+/// the user has opened another folder.
+type Slot = (String, WorkItemId);
+
+struct Engine {
+    wake: Notify,
+    in_flight: Mutex<HashSet<Slot>>,
+    started: AtomicBool,
+}
+
+fn engine() -> &'static Engine {
+    static ENGINE: OnceLock<Engine> = OnceLock::new();
+    ENGINE.get_or_init(|| Engine {
+        wake: Notify::new(),
+        in_flight: Mutex::new(HashSet::new()),
+        started: AtomicBool::new(false),
+    })
+}
+
+fn in_flight() -> std::sync::MutexGuard<'static, HashSet<Slot>> {
+    engine().in_flight.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Starts the engine, once. Safe to call from anywhere on the server; outside
+/// a tokio runtime it does nothing.
+pub fn start() {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    if engine().started.swap(true, Ordering::SeqCst) {
+        nudge();
+        return;
+    }
+    runtime.spawn(async {
+        loop {
+            tick();
+            tokio::select! {
+                _ = engine().wake.notified() => {}
+                _ = tokio::time::sleep(TICK) => {}
+            }
+        }
+    });
+}
+
+/// Asks the engine to look now rather than at its next tick.
+pub fn nudge() {
+    engine().wake.notify_one();
+}
+
+/// One item, as the factory has it now.
+pub fn item(id: &WorkItemId) -> Option<WorkItem> {
+    lock().ok()?.item(id).cloned()
+}
+
+/// One pass: dispatch what can be, and pick up anything orphaned.
+pub fn tick() {
+    let (root, items): (String, Vec<WorkItem>) = match lock() {
+        Ok(k) => (k.root.clone(), k.items.clone()),
+        Err(_) => return,
+    };
+
+    // Orphans first: an effect the machine is waiting on that nobody is
+    // performing. They already hold a slot, by the machine's reckoning.
+    for item in &items {
+        let Some(effect) = item.pending_effect.clone() else {
+            continue;
+        };
+        if item.state != ItemState::Running || !claim(&root, &item.id) {
+            continue;
+        }
+        spawn(root.clone(), item.id.clone(), effect, true);
+    }
+
+    let mut busy = in_flight().iter().filter(|(r, _)| *r == root).count();
+    for item in items.iter().filter(|i| flow::wants_slot(i)) {
+        if busy >= MOST_RUNNING {
+            break;
+        }
+        if let Some(wip) = item.line.wip.filter(|w| *w > 0) {
+            let on_line = items
+                .iter()
+                .filter(|o| {
+                    o.line.id == item.line.id
+                        && o.project == item.project
+                        && o.state == ItemState::Running
+                })
+                .count();
+            if on_line >= wip as usize {
+                continue;
+            }
+        }
+        if !claim(&root, &item.id) {
+            continue;
+        }
+        match apply(&item.id, Event::Dispatched) {
+            Ok(next) => match next.pending_effect.clone() {
+                Some(effect) => {
+                    busy += 1;
+                    spawn(root.clone(), item.id.clone(), effect, false);
+                }
+                None => release(&root, &item.id),
+            },
+            Err(_) => release(&root, &item.id),
+        }
+    }
+}
+
+fn claim(root: &str, id: &WorkItemId) -> bool {
+    in_flight().insert((root.to_string(), id.clone()))
+}
+
+fn release(root: &str, id: &WorkItemId) {
+    in_flight().remove(&(root.to_string(), id.clone()));
+}
+
+/// Whether the factory at `root` is still the one open.
+fn still_open(root: &str) -> bool {
+    lock().is_ok_and(|k| k.root == root)
+}
+
+fn spawn(root: String, id: WorkItemId, effect: Effect, resumed: bool) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        release(&root, &id);
+        return;
+    };
+    runtime.spawn(async move {
+        // In a task of its own, so a panic in the effect still releases the
+        // slot and the item is picked up again rather than held forever.
+        let work = tokio::spawn({
+            let id = id.clone();
+            let effect = effect.clone();
+            async move { perform(&id, effect, resumed).await }
+        });
+        let event = match work.await {
+            Ok(Some(event)) => Some(event),
+            Ok(None) => None,
+            Err(_) => Some(Event::Stop {
+                why: "The factory hit an internal error carrying this out.".into(),
+            }),
+        };
+        release(&root, &id);
+        // Another folder opened meanwhile: this answer is for an item that
+        // is not on the floor any more, and its own file restarts it.
+        if let Some(event) = event.filter(|_| still_open(&root)) {
+            // Refused is ordinary here: the item was stopped or scrapped
+            // while the effect ran, and its answer no longer applies.
+            let _ = apply(&id, event);
+        }
+        nudge();
+    });
+}
+
+/// Carries out one effect and says what happened. `None` means "nothing to
+/// say yet" -- the item is left as it is and looked at again next tick.
+async fn perform(id: &WorkItemId, effect: Effect, resumed: bool) -> Option<Event> {
+    let item = item(id)?;
+    match effect {
+        Effect::StartRun { stage, attempt } => {
+            if resumed {
+                if let Some(event) = reported(&item, stage, attempt) {
+                    return Some(event);
+                }
+                if item.run.as_ref().is_some_and(crate::turns::is_running) {
+                    return None;
+                }
+            }
+            if let Err(why) = super::runs::run_stage(id, stage, attempt).await {
+                return Some(Event::Stop { why });
+            }
+            let after = self::item(id)?;
+            Some(
+                reported(&after, stage, attempt).unwrap_or_else(|| Event::NoReport {
+                    why: why_silent(&after),
+                }),
+            )
+        }
+        Effect::RunChecks { stage, attempt } => {
+            let spec = item.line.stages.get(stage)?.clone();
+            let bench = match super::executors::Bench::for_item(&item) {
+                Ok(b) => b,
+                Err(why) => return Some(Event::Stop { why }),
+            };
+            let results = super::executors::run_checks(
+                &bench,
+                &spec,
+                &format!("{}-{attempt}", spec.kind.key()),
+            )
+            .await;
+            Some(
+                if results.iter().any(|r| r.outcome == CheckOutcome::Failed) {
+                    Event::ChecksFailed { results }
+                } else {
+                    Event::ChecksPassed { results }
+                },
+            )
+        }
+        Effect::Ship { attempt, .. } => {
+            if resumed {
+                if let Some(event) = landed_already(&item) {
+                    return Some(event);
+                }
+            }
+            Some(super::ship::ship(&item, attempt).await)
+        }
+    }
+}
+
+/// The report the run filed for this attempt, as an event.
+fn reported(item: &WorkItem, stage: usize, attempt: u32) -> Option<Event> {
+    item.report
+        .as_ref()
+        .filter(|r| r.stage == stage && r.attempt == attempt)
+        .map(|r| Event::Reported(r.clone()))
+}
+
+fn why_silent(item: &WorkItem) -> String {
+    let plan = item
+        .run
+        .as_ref()
+        .and_then(|r| lock().ok()?.plan(r).cloned());
+    match plan {
+        Some(p) if p.status == PlanStatus::Failed && !p.summary.is_empty() => p.summary,
+        _ => "the turn ended without calling report_stage".into(),
+    }
+}
+
+/// A ship interrupted after git landed the work but before the item heard.
+fn landed_already(item: &WorkItem) -> Option<Event> {
+    let k = lock().ok()?;
+    let plan = k.plan(item.run.as_ref()?)?;
+    match &plan.outcome {
+        Some(kingdom_core::Outcome::Merged { commit, into }) => Some(Event::Shipped {
+            commit: commit.clone(),
+            into: into.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// Feeds one event to the machine for one item, and records the result.
+///
+/// The single funnel for item changes, as `api::update` is for plans: the
+/// item is saved, the transition is appended to the event log, and the engine
+/// is nudged, in one place.
+pub fn apply(id: &WorkItemId, event: Event) -> Result<WorkItem, String> {
+    let (before, next) = {
+        let mut k = lock().map_err(|e| e.to_string())?;
+        let root = std::path::PathBuf::from(&k.root);
+        let index = k
+            .items
+            .iter()
+            .position(|i| &i.id == id)
+            .ok_or_else(|| format!("There is no {id} in this factory."))?;
+        let before = k.items[index].clone();
+        let policy = Policy::for_item(&before);
+        let next =
+            flow::advance(&before, event.clone(), &policy, Timestamp::now()).map_err(|r| r.0)?;
+        k.items[index] = next.clone();
+        if let Err(e) = store::save(&root, &next) {
+            leptos::logging::warn!("could not save {id}: {e}");
+        }
+        let _ = store::append_event(
+            &root,
+            &store::EventRecord {
+                at: Timestamp::now(),
+                item: id.clone(),
+                line: next.line.id.clone(),
+                stage: before.stage,
+                event,
+                state: next.state.clone(),
+                to_stage: next.stage,
+            },
+        );
+        (before, next)
+    };
+
+    // A run whose item is over without landing has nothing left to do: its
+    // work is set aside as a patch, the way an archived plan's is.
+    let ended = !before.state.is_settled() && next.state.is_settled();
+    if ended && !matches!(next.state, ItemState::Shipped { .. }) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let item = next.clone();
+            runtime.spawn(async move { super::runs::retire(&item).await });
+        }
+    }
+
+    // A stopped item's turn is told to stop too, so a run the user halted
+    // does not go on working.
+    if matches!(next.state, ItemState::Stopped { .. }) {
+        if let Some(run) = &next.run {
+            crate::turns::halt(run);
+        }
+    }
+
+    nudge();
+    Ok(next)
+}
+
+/// Opens a new item on `line` for `project`. The line is snapshotted: an item
+/// finishes on the line it started on, whatever is edited meanwhile.
+pub fn create(
+    project: &CityId,
+    request: &str,
+    line: kingdom_core::Pipeline,
+) -> Result<WorkItem, String> {
+    let request = request.trim();
+    if request.is_empty() {
+        return Err("A request cannot be empty.".into());
+    }
+    let item = {
+        let mut k = lock().map_err(|e| e.to_string())?;
+        if k.city(project).is_none() {
+            return Err("No such project in this factory.".into());
+        }
+        let root = std::path::PathBuf::from(&k.root);
+        let number = store::next_number(&k.items);
+        let at = Timestamp::now();
+        let mut item = WorkItem::new(
+            WorkItemId::new(format!("{}{number}", WorkItemId::PREFIX)),
+            project.clone(),
+            request,
+            line,
+            at,
+        );
+        let policy = Policy::for_item(&item);
+        flow::enter(&mut item, 0, &policy, at);
+        store::save(&root, &item).map_err(|e| format!("Could not record the order: {e}"))?;
+        k.items.push(item.clone());
+        item
+    };
+    nudge();
+    Ok(item)
+}
+
+/// Keeps a report from a run's `report_stage` call against its item, if it
+/// is the report the item is waiting for. Called from the tool, outside any
+/// lock; the engine turns it into an event once the turn has ended.
+pub fn accept_report(
+    run: &PlanId,
+    report: crate::tools::report_stage::Report,
+) -> Result<(), String> {
+    let mut k = lock().map_err(|e| e.to_string())?;
+    let root = std::path::PathBuf::from(&k.root);
+    let Some(id) = k.plan(run).and_then(|p| p.managed_by.clone()) else {
+        return Err(
+            "This work is not on a factory line, so there is no stage to report. Answer in \
+             your reply instead."
+                .into(),
+        );
+    };
+    let item = k
+        .items
+        .iter_mut()
+        .find(|i| i.id == id)
+        .ok_or_else(|| format!("{id} is no longer in the factory."))?;
+    let Some(Effect::StartRun { stage, attempt }) = item.pending_effect.clone() else {
+        return Err(format!(
+            "{id} is not waiting on a stage report right now ({}).",
+            item.state.label().to_lowercase()
+        ));
+    };
+    if report.attempt != attempt {
+        return Err(format!(
+            "That report is for attempt {}, but this is attempt {attempt}. Report again \
+             with attempt {attempt}.",
+            report.attempt
+        ));
+    }
+    if item
+        .report
+        .as_ref()
+        .is_some_and(|r| r.stage == stage && r.attempt == attempt)
+    {
+        // The first report stands; saying it again is harmless, and refusing
+        // would only keep the turn going.
+        return Ok(());
+    }
+    item.report = Some(StageReport {
+        stage,
+        attempt,
+        status: report.status,
+        summary: report.summary,
+        evidence: report.evidence,
+    });
+    let saved = item.clone();
+    store::save(&root, &saved).map_err(|e| format!("Could not keep the report: {e}"))?;
+    Ok(())
+}
+
+/// Records which run an item's stages happen in.
+pub fn set_run(id: &WorkItemId, run: &PlanId) -> Result<(), String> {
+    let mut k = lock().map_err(|e| e.to_string())?;
+    let root = std::path::PathBuf::from(&k.root);
+    let item = k
+        .items
+        .iter_mut()
+        .find(|i| &i.id == id)
+        .ok_or_else(|| format!("{id} is gone."))?;
+    item.run = Some(run.clone());
+    let saved = item.clone();
+    store::save(&root, &saved).map_err(|e| e.to_string())
+}
+
+/// Rolls a run's model usage up into its item's cost.
+pub fn note_usage(run: &PlanId, tokens_in: u64, tokens_out: u64) {
+    let Ok(mut k) = lock() else { return };
+    let root = std::path::PathBuf::from(&k.root);
+    let Some(id) = k.plan(run).and_then(|p| p.managed_by.clone()) else {
+        return;
+    };
+    if let Some(item) = k.items.iter_mut().find(|i| i.id == id) {
+        item.cost.requests += 1;
+        item.cost.tokens_in += tokens_in;
+        item.cost.tokens_out += tokens_out;
+        let saved = item.clone();
+        let _ = store::save(&root, &saved);
+    }
+}

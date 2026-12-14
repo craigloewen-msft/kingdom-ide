@@ -38,6 +38,8 @@ pub mod profile;
 pub mod propose_plan;
 pub mod read_file;
 pub mod read_image;
+// Ending a stage of a run the factory manages. Offered only to such a run.
+pub mod report_stage;
 pub mod search;
 pub mod skill;
 pub mod spawn_agents;
@@ -223,6 +225,13 @@ pub fn all(permissions: Permissions) -> Vec<Box<dyn Tool>> {
     if matches!(permissions, Permissions::Review) {
         tools.push(Box::new(patch::Patch::for_report(propose_plan::DRAFT)));
         tools.push(Box::new(submit_review::SubmitReview));
+    }
+
+    // Ending a factory stage: wherever a stage can run. `turn::converse` offers
+    // it only to a run the factory manages, and the call itself refuses one
+    // that is not -- it is listed here so `invoke` can find it.
+    if !matches!(permissions, Permissions::Browse) {
+        tools.push(Box::new(report_stage::ReportStage));
     }
 
     // Changing the project: only once the user has said so.

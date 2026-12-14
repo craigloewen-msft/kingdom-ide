@@ -9,8 +9,10 @@
 #![recursion_limit = "512"]
 
 pub mod api;
+// The factory's server functions, on both targets like `api`.
 pub mod app;
 pub mod components;
+pub mod factory_api;
 
 // Taking turns with the model. Carved out of `api`, which was holding both the
 // `#[server]` wire and the agent loop; see the module's own note on the seam
@@ -24,6 +26,9 @@ pub mod artifact;
 
 #[cfg(feature = "ssr")]
 pub mod events;
+// Work items moving down lines, and the engine that moves them.
+#[cfg(feature = "ssr")]
+pub mod factory;
 // Pull requests, read through `gh`. Server-only: it spawns a process.
 #[cfg(feature = "ssr")]
 pub mod github;

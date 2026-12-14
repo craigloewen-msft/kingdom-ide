@@ -169,6 +169,25 @@ move across the floor → QC → accept → merged. Then the same with Rework. K
 the server mid-Build: on restart WO-1 resumes where it was, with no duplicate
 run and no double merge.
 
+**Status:** done. `factory::tests` drives an order through Build → Verify →
+QC → accept → one commit on main in a temp repo, refuses a stale report, and
+picks up an orphaned effect after a restart; the same flow was driven through
+the browser. Where it differs from the steps above:
+
+- Items live per factory (`kingdoms/<key>/items/`), not per project, so
+  `WO-n` names one thing whichever project filter is on.
+- Managed runs do not get `ask_user_question`; a stuck agent reports
+  `blocked`, which stops the item. (M3.6 routes questions to Andon.)
+- Checks run in the worktree but not yet inside an isolated line's
+  namespace (M3.12).
+- Evidence is the check logs; diff snapshots and screenshots come with M3.3.
+- The floor polls items every 2s instead of an `ItemPulse` on the bus.
+- The order page shows the logbook inline; QC shows the diff summary. The
+  tabbed Diff / Evidence / Terminal view is not built.
+- Cost counts requests and input tokens; the price table is not built.
+- Restart reconciliation is tested for an interrupted agent stage; ship
+  reconciles from the plan's recorded outcome but has no kill test.
+
 ---
 
 ## M2: Real intake and triage

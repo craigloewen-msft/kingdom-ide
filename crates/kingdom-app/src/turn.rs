@@ -283,7 +283,7 @@ pub(crate) async fn converse(
         // the remit, and the very next pass must offer the tools that grant
         // implies. Resolving the tools once before the loop -- as this used to
         // -- would have left an approved plan holding a counsellor's toolbox.
-        let (turns, permissions, approved, after_silence) = {
+        let (turns, permissions, approved, after_silence, managed) = {
             let mut kingdom = lock()?;
 
             // The user spoke while the court was working. Their words join the
@@ -312,6 +312,7 @@ pub(crate) async fn converse(
                 plan.permissions,
                 plan.approved_proposal().is_some(),
                 follows_silence(plan),
+                plan.managed_by.is_some(),
             )
         };
 
@@ -326,7 +327,21 @@ pub(crate) async fn converse(
         // narrower remit is not offered the tools it may not run. All three
         // narrowings live in `ToolSpec::for_model`, so the reasoning is in one
         // place and no caller has to remember any of them.
-        let tools = ToolSpec::for_model(model.as_ref(), permissions);
+        let mut tools = ToolSpec::for_model(model.as_ref(), permissions);
+        // A run the factory manages ends each stage by reporting, and has no
+        // one waiting on it to read a proposal, findings or a question: when it
+        // is stuck it reports `blocked`, and the item stops on the line. Every
+        // other plan never sees `report_stage`.
+        tools.retain(|t| {
+            if managed {
+                !matches!(
+                    t.name.as_str(),
+                    "propose_plan" | "submit_review" | "ask_user_question"
+                )
+            } else {
+                t.name != "report_stage"
+            }
+        });
         let shop = Sandbox::new(workspace.clone())
             .for_plan(plan_id.clone())
             .under(permissions)
@@ -486,6 +501,9 @@ pub(crate) async fn converse(
             });
         }
 
+        // A run on a factory line rolls what it cost up into its work item.
+        crate::factory::engine::note_usage(&plan_id, answer.tokens.unwrap_or(0) as u64, 0);
+
         match answer.reply {
             Reply::Spoke(draft) => {
                 // Prose with no tool call ends the turn, as it does in Phoenix.
@@ -632,6 +650,7 @@ pub(crate) async fn converse(
 
                     let mut kingdom = lock()?;
                     let mut proposed = None;
+                    let mut reported = None;
                     update(&mut kingdom, &plan_id, |p| {
                         if !p.settle_tool_call(&act.id, outcome.clone()) {
                             // Cannot happen -- the tool call was recorded a
@@ -676,7 +695,26 @@ pub(crate) async fn converse(
                             p.status = kingdom_core::PlanStatus::AwaitingReview;
                             proposed = Some(p.clone());
                         }
+
+                        // A factory stage reported ends the turn too. The
+                        // report itself was kept by the tool, against the item;
+                        // the engine reads it once this returns.
+                        let stage_reported = matches!(&outcome, ToolOutcome::Done { output, .. }
+                            if output == crate::tools::report_stage::REPORTED);
+                        if stage_reported {
+                            p.working_on = None;
+                            p.status = kingdom_core::PlanStatus::AwaitingReview;
+                            reported = Some(p.clone());
+                        }
                     });
+
+                    // Unlike a proposal, words queued meanwhile do not keep the
+                    // turn going: they are heard at the start of the next
+                    // stage, which is briefed with them.
+                    if let Some(plan) = reported {
+                        halt.stand_down();
+                        return Ok(plan);
+                    }
 
                     // Nothing is parked and no request stays open: the plan is
                     // on disk with its proposal, and the chamber has been told.

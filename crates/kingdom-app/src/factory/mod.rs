@@ -1,0 +1,17 @@
+//! The factory: work items moving down lines, driven by an engine.
+//!
+//! The state machine is pure and lives in `kingdom_core::flow`. Everything
+//! here is what it needs from the machine: somewhere to keep items
+//! ([`store`]), the lines they run on ([`lines`]), the agent runs that do a
+//! stage's work ([`runs`]), the deterministic stations ([`executors`],
+//! [`ship`]) and the loop that drives them all ([`engine`]).
+
+pub mod engine;
+pub mod executors;
+pub mod lines;
+pub mod runs;
+pub mod ship;
+pub mod store;
+
+#[cfg(test)]
+mod tests;

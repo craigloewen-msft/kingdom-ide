@@ -1,7 +1,7 @@
 //! The application shell and root component.
 
 use crate::api::{get_kingdom, open_kingdom};
-use crate::components::factory::{Floor, Shell, Upcoming};
+use crate::components::factory::{Floor, OrderPage, QcInbox, Shell, Upcoming};
 use crate::components::{Conversation, PullRequestsView, SharedResourcesView};
 use kingdom_core::{Attention, CityId, Isolation, Kingdom, ModelChoice, Plan, WorkspaceMode};
 use leptos::prelude::*;
@@ -101,6 +101,13 @@ pub struct KingdomState {
     /// button is in the composer, not in the picker, and it is Start that sends
     /// this.
     pub mounts: RwSignal<Option<Vec<kingdom_core::services::MountSpec>>>,
+    /// Every work item in the factory, as the server last said.
+    ///
+    /// Its own signal rather than read from `kingdom.items`, because it is
+    /// refreshed on a timer (`components::factory::items::watch_items`) and
+    /// replacing the kingdom every two seconds would re-run everything that
+    /// reads a plan.
+    pub items: RwSignal<Vec<kingdom_core::WorkItem>>,
     /// What each plan wants of the King, as the server last said.
     ///
     /// A cache beside the kingdom rather than a field on `Plan`, and the reason
@@ -157,6 +164,7 @@ impl KingdomState {
             workspace: RwSignal::new(WorkspaceMode::default()),
             isolation: RwSignal::new(Isolation::default()),
             mounts: RwSignal::new(None),
+            items: RwSignal::new(Vec::new()),
             attention: RwSignal::new(std::collections::HashMap::new()),
             last_activity: RwSignal::new(std::collections::HashMap::new()),
         }
@@ -550,7 +558,7 @@ pub fn App() -> impl IntoView {
                     <ParentRoute path=path!("") view=Shell>
                         <Route path=path!("") view=|| view! { <Redirect path="/floor"/> }/>
                         <Route path=path!("floor") view=Floor/>
-                        <Route path=path!("order/:id") view=Conversation/>
+                        <Route path=path!("order/:id") view=OrderPage/>
                         // The old address of a plan, kept so links and
                         // bookmarks from before the factory still resolve.
                         <Route path=path!("plan/:id") view=Conversation/>
@@ -567,16 +575,7 @@ pub fn App() -> impl IntoView {
                                 />
                             }
                         />
-                        <Route
-                            path=path!("qc")
-                            view=|| view! {
-                                <Upcoming
-                                    title="Quality control"
-                                    blurb="Finished work that needs your judgement, each with the reason it needs it."
-                                    milestone="M1"
-                                />
-                            }
-                        />
+                        <Route path=path!("qc") view=QcInbox/>
                         <Route
                             path=path!("andon")
                             view=|| view! {

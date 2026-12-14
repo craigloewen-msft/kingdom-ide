@@ -6,7 +6,7 @@
 //! something.
 
 use crate::app::KingdomState;
-use kingdom_core::{Attention, CityId, PlanStatus};
+use kingdom_core::{Attention, CityId, ItemState, PlanStatus};
 use leptos::prelude::*;
 use leptos_router::components::Outlet;
 use leptos_router::hooks::{use_location, use_navigate, use_query_map};
@@ -112,11 +112,33 @@ pub fn Shell() -> impl IntoView {
         }
     });
 
+    super::items::watch_items(state);
+
     let tally = Memo::new(move |_| {
         let project = state.project.get();
-        state.kingdom.with(|k| {
+        let mut tally = state.items.with(|items| {
             let mut tally = Tally::default();
-            for plan in k.plans.iter().filter(|p| !p.is_subagent()) {
+            for item in items {
+                if project.as_ref().is_some_and(|c| &item.project != c) {
+                    continue;
+                }
+                match item.state {
+                    ItemState::Queued | ItemState::Running => tally.working += 1,
+                    ItemState::Waiting(_) => tally.awaiting += 1,
+                    ItemState::Stopped { .. } => tally.stopped += 1,
+                    _ => {}
+                }
+            }
+            tally
+        });
+        // Plans a line manages are counted through their item, above.
+        let plans = state.kingdom.with(|k| {
+            let mut tally = Tally::default();
+            for plan in k
+                .plans
+                .iter()
+                .filter(|p| !p.is_subagent() && p.managed_by.is_none())
+            {
                 if project.as_ref().is_some_and(|c| &plan.city != c) {
                     continue;
                 }
@@ -130,7 +152,11 @@ pub fn Shell() -> impl IntoView {
                 }
             }
             tally
-        })
+        });
+        tally.working += plans.working;
+        tally.awaiting += plans.awaiting;
+        tally.stopped += plans.stopped;
+        tally
     });
 
     let projects = move || {
@@ -240,17 +266,17 @@ pub fn Shell() -> impl IntoView {
                     }}
                 </select>
                 <div class="spacer"></div>
-                <span class="stat" title="Plans with an agent working right now">
+                <span class="stat" title="Work with an agent on it, or queued for one">
                     <span class="dot green" class:pulse=move || { tally.get().working > 0 }></span>
                     <b>{move || tally.get().working}</b>
                     " working"
                 </span>
-                <span class="stat" title="Plans waiting on your judgement">
+                <span class="stat" title="Work waiting on your judgement">
                     <span class="dot blue"></span>
                     <b>{move || tally.get().awaiting}</b>
                     " awaiting you"
                 </span>
-                <span class="stat" title="Plans that have stopped and need you to unblock them">
+                <span class="stat" title="Work that has stopped and needs you to unblock it">
                     <span class="dot red"></span>
                     <b>{move || tally.get().stopped}</b>
                     " stopped"

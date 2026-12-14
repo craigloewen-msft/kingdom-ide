@@ -161,10 +161,16 @@ fn browsing(transcript: &[Entry]) -> Option<ToolCall> {
 
 #[component]
 pub fn Conversation() -> impl IntoView {
-    let state = expect_context::<KingdomState>();
     let params = use_params_map();
-
     let plan_id = Memo::new(move |_| params.get().get("id").map(PlanId::new));
+    view! { <ConversationOf plan_id=plan_id/> }
+}
+
+/// The conversation for whichever plan `plan_id` names: the route's, or a
+/// work item's run when the item page embeds it as its logbook.
+#[component]
+pub fn ConversationOf(plan_id: Memo<Option<PlanId>>) -> impl IntoView {
+    let state = expect_context::<KingdomState>();
 
     let plan = Memo::new(move |_| {
         let id = plan_id.get()?;
@@ -433,6 +439,7 @@ fn ConversationBody(
     let (showing_done, set_showing_done) = signal(false);
 
     let id = StoredValue::new(plan.id.clone());
+    let managed = plan.managed_by.is_some();
     let workspace_label = plan.workspace.mode.label();
     let workspace_path = plan.workspace.path.clone();
     let workspace_isolated = plan.workspace.is_isolated();
@@ -1581,16 +1588,20 @@ fn ConversationBody(
                             </Show>
 
                             // Closing the plan sits beside sending to it, because they are
-                            // the two things the user does from here.
-                            <button
-                                class="done-btn"
-                                title="Finish this work order"
-                                disabled={move || drafting.get() || finish.pending().get()}
-                                on:click=move |_| set_showing_done.update(|s| *s = !*s)
-                            >
-                                {move || if finish.pending().get() { "Closing\u{2026}" } else { "Done" }}
-                                <span class="chip-chevron">"\u{2304}"</span>
-                            </button>
+                            // the two things the user does from here. A run on a factory
+                            // line is closed by its line -- QC and the ship stage -- so it
+                            // has no Done of its own.
+                            <Show when=move || !managed>
+                                <button
+                                    class="done-btn"
+                                    title="Finish this work order"
+                                    disabled={move || drafting.get() || finish.pending().get()}
+                                    on:click=move |_| set_showing_done.update(|s| *s = !*s)
+                                >
+                                    {move || if finish.pending().get() { "Closing\u{2026}" } else { "Done" }}
+                                    <span class="chip-chevron">"\u{2304}"</span>
+                                </button>
+                            </Show>
                         </div>
 
                         // Two rows and no confirmation dialog: both endings are recoverable

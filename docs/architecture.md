@@ -35,6 +35,12 @@ crates/
                     restarts, but two live plans are NEVER the same colour
     services.rs     The services/mounts manifest, its validation, the scopes,
                     and rendering a block back out. Pure and wasm-safe
+    work.rs         The factory's unit of work: WorkItem ("WO-n"), its
+                    state, trail, report, checks, verdicts and cost. Pure
+    pipeline.rs     A line: its stages, checks, gates, autonomy and risk
+                    rules, and the built-in lines. Pure
+    flow.rs         The item state machine: advance(item, event) is the ONLY
+                    way an item changes. Pure, table-tested
     sample.rs       Placeholder starter plans
     mockdata/       The Proving Grounds: synthetic fixtures, in Rust.
                     fixtures.rs is THE FAKE DATA
@@ -61,6 +67,21 @@ crates/
                     the review comments the King picked (post_review,
                     event COMMENT, only on his press). Pushing a finished
                     fix is plain git, in worktree::push_fix      (ssr)
+    factory/        The engine that moves work items down lines   (ssr)
+      engine.rs     The loop: dispatch within slot and WIP limits, perform
+                    each item's pending effect, feed the answer to
+                    flow::advance (`apply`, the single funnel), and on
+                    restart pick up effects nobody is performing
+      runs.rs       One managed Plan per item (`managed_by`), one turn per
+                    stage attempt, ended by the report_stage tool
+      executors.rs  Running a stage's checks, logs kept as evidence
+      ship.rs       Landing an item: squash onto the base, re-run checks on
+                    that commit, then fast-forward. One ship per project
+      store.rs      items/WO-n.json and events.jsonl in the profile
+      lines.rs      Lines from .factory/lines/*.toml, ~/.factory/lines/,
+                    then the built-ins
+    factory_api.rs  The work-item server fns the floor, order and QC
+                    screens use                          (both targets)
     events.rs       Publishing a plan's changes to its watchers, and a digest
                     of every plan to the rail                 (ssr)
     watch.rs        The chamber's push socket, and the rail's
@@ -594,6 +615,9 @@ he opened:
     kingdom.json                 which root this folder is for
     plans/<plan-id>.json         one document per plan
     plans/<id>--<slug>.md        the plan itself, filed when its worktree goes
+    items/WO-n.json              one document per work item
+    events.jsonl                 every item transition, appended
+    evidence/WO-n/               check logs, kept after the worktree goes
     archive/<plan-id>.patch      the work an archived plan set aside
   realms/<name>/                 the proving grounds
 ```

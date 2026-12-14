@@ -1,17 +1,21 @@
 //! The floor: every piece of work in the factory, grouped by where it stands.
 //!
-//! This is the M0 floor. It lists today's plans in four columns rather than
-//! work orders moving across stations, because work orders do not exist yet.
-//! M1.13 replaces the columns with stations; the composer at the top stays.
+//! Work orders stand in station columns, one per kind of stage. Below them,
+//! the conversations the user holds with one agent directly -- the pre-factory
+//! way of working, kept for the jobs that are a conversation rather than an
+//! order.
 
+use super::items::{filtered, station_of, ItemCard};
+use super::order::absorb;
 use super::{badge_for, project_href, rail_clock, since};
 use crate::app::KingdomState;
 use crate::components::conversation::clock;
 use crate::components::PromptBar;
-use kingdom_core::{Attention, Plan, PlanStatus};
+use kingdom_core::flow::FLOOR_STATIONS;
+use kingdom_core::{Attention, CityId, Plan, PlanStatus, StageKind, WorkItem};
 use leptos::prelude::*;
 
-/// Which column of the M0 floor a plan stands in.
+/// Which column of the direct-conversations board a plan stands in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Column {
     /// An agent is on it, or it is queued to be.
@@ -73,13 +77,64 @@ pub fn Floor() -> impl IntoView {
         }
     });
 
+    let items = Memo::new(move |_| filtered(state));
+
+    let stations = FLOOR_STATIONS
+        .iter()
+        .map(|&kind| {
+            let here = Memo::new(move |_| {
+                items.with(|items| {
+                    items
+                        .iter()
+                        .filter(|i| station_of(i) == Some(kind))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+            });
+            let gate = kind == StageKind::Qc;
+            view! {
+                <section class="station" class:gate=gate>
+                    <header>
+                        <div class="name">
+                            {kind.label()}
+                            <span class="n">{move || here.with(|h| h.len())}</span>
+                        </div>
+                        <div class="meta">{station_blurb(kind)}</div>
+                    </header>
+                    <div class="items">
+                        <For
+                            each=move || here.get()
+                            key=|i: &WorkItem| (i.id.clone(), i.state.key(), i.stage, i.trail.len())
+                            let:item
+                        >
+                            <ItemCard item=item/>
+                        </For>
+                    </div>
+                </section>
+            }
+        })
+        .collect_view();
+
+    let finished = Memo::new(move |_| {
+        let mut done: Vec<WorkItem> = items.with(|items| {
+            items
+                .iter()
+                .filter(|i| i.state.is_settled())
+                .cloned()
+                .collect()
+        });
+        done.sort_by_key(|i| std::cmp::Reverse(i.updated_at));
+        done.truncate(SETTLED_SHOWN);
+        done
+    });
+
     let plans_in = move |column: Column| {
         let project = state.project.get();
         state.kingdom.with(|k| {
             let mut plans: Vec<Plan> = k
                 .plans
                 .iter()
-                .filter(|p| !p.is_subagent())
+                .filter(|p| !p.is_subagent() && p.managed_by.is_none())
                 .filter(|p| project.as_ref().is_none_or(|c| &p.city == c))
                 .filter(|p| column_of(p, state.attention_of(p)) == column)
                 .cloned()
@@ -143,22 +198,201 @@ pub fn Floor() -> impl IntoView {
                 <div>
                     <h1>"Floor"</h1>
                     <p>
-                        "Every piece of work in "
+                        "Every work order in "
                         {move || project_name().unwrap_or_else(|| "every project".into())}
-                        ", grouped by where it stands. You don't drive the agents \u{2014} \
-                         you watch the work, clear stops, and judge what reaches you."
+                        ", at the station it is at. You don't drive the agents \u{2014} \
+                         you file the work, clear stops, and judge what reaches you."
                     </p>
                 </div>
             </div>
             <div id="new-order" class="card new-order">
                 <h2>"New work order"</h2>
-                <p class="sub small">
-                    "Describe the problem or the change. Pick the project on the left of the box; \
-                     the filter above picks it for you."
-                </p>
-                <PromptBar/>
+                <OrderComposer/>
             </div>
-            <div class="line floor-columns">{columns}</div>
+            <div class="line stations">{stations}</div>
+            <Show when=move || !finished.with(|f| f.is_empty())>
+                <div class="card finished">
+                    <h2>"Recently finished"</h2>
+                    <div class="finished-list">
+                        <For
+                            each=move || finished.get()
+                            key=|i: &WorkItem| (i.id.clone(), i.state.key())
+                            let:item
+                        >
+                            <ItemCard item=item/>
+                        </For>
+                    </div>
+                </div>
+            </Show>
+            <details class="card direct">
+                <summary>
+                    <b>"Direct conversations"</b>
+                    <span class="muted small">
+                        " \u{2014} talk to one agent yourself, outside any line"
+                    </span>
+                </summary>
+                <PromptBar/>
+                <div class="line floor-columns">{columns}</div>
+            </details>
+        </div>
+    }
+}
+
+/// What a station does, under its name.
+fn station_blurb(kind: StageKind) -> &'static str {
+    match kind {
+        StageKind::Triage => "Sorted and routed",
+        StageKind::Reproduce => "Proved broken first",
+        StageKind::Build => "An agent makes the change",
+        StageKind::Verify => "Checks run, no agent",
+        StageKind::Review => "A second agent reads it",
+        StageKind::Qc => "Waiting for you",
+        StageKind::Ship => "Rebased, re-checked, landed",
+        _ => "",
+    }
+}
+
+/// Files a request on a line.
+///
+/// "Automatic" leaves the line to the factory -- for now that is the bug-fix
+/// line; intake's triage chooses once it exists. Lines that work on a pull
+/// request are not offered: they start from the pull requests screen.
+#[component]
+fn OrderComposer() -> impl IntoView {
+    let state = expect_context::<KingdomState>();
+    let navigate = leptos_router::hooks::use_navigate();
+    let (request, set_request) = signal(String::new());
+    let (line, set_line) = signal(String::new());
+    let (project, set_project) = signal(None::<CityId>);
+
+    // The project follows the filter until the user picks one here.
+    let target = Memo::new(move |_| {
+        project.get().or_else(|| state.project.get()).or_else(|| {
+            state
+                .kingdom
+                .with(|k| k.cities.first().map(|c| c.id.clone()))
+        })
+    });
+    let lines = LocalResource::new(move || {
+        let target = target.get();
+        async move {
+            match target {
+                Some(p) => crate::factory_api::list_lines(p.to_string())
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|l| !l.needs_pull_request())
+                    .map(|l| (l.id, l.name))
+                    .collect::<Vec<_>>(),
+                None => Vec::new(),
+            }
+        }
+    });
+
+    let file = Action::new(move |(project, request, line): &(CityId, String, String)| {
+        let (project, request, line) = (project.to_string(), request.clone(), line.clone());
+        let navigate = navigate.clone();
+        async move {
+            let line = (!line.is_empty()).then_some(line);
+            match crate::factory_api::create_work_item(project, request, line).await {
+                Ok(item) => {
+                    set_request.set(String::new());
+                    state.error.set(None);
+                    let href = project_href(
+                        &format!("/order/{}", item.id),
+                        state.project.get_untracked().as_ref(),
+                    );
+                    absorb(state, item);
+                    navigate(&href, Default::default());
+                }
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+        }
+    });
+    let submit = move || {
+        let text = request.get_untracked();
+        let Some(project) = target.get_untracked() else {
+            state
+                .error
+                .set(Some("Open a folder with a project in it first.".into()));
+            return;
+        };
+        if text.trim().is_empty() || file.pending().get_untracked() {
+            return;
+        }
+        file.dispatch((project, text, line.get_untracked()));
+    };
+
+    view! {
+        <div class="order-composer">
+            <textarea
+                rows="3"
+                placeholder="Describe the problem or the change. The line reproduces, builds, checks and brings it to you."
+                prop:value=move || request.get()
+                on:input=move |ev| set_request.set(event_target_value(&ev))
+                on:keydown=move |ev| {
+                    if ev.key() == "Enter" && (ev.ctrl_key() || ev.meta_key()) {
+                        ev.prevent_default();
+                        submit();
+                    }
+                }
+            ></textarea>
+            <div class="row">
+                <label class="small muted">"Project"</label>
+                <select
+                    prop:value=move || target.get().map(|p| p.to_string()).unwrap_or_default()
+                    on:change=move |ev| {
+                        let v = event_target_value(&ev);
+                        set_project.set((!v.is_empty()).then(|| CityId::new(v)));
+                    }
+                >
+                    {move || {
+                        state
+                            .kingdom
+                            .with(|k| {
+                                k.cities
+                                    .iter()
+                                    .map(|c| {
+                                        let id = c.id.clone();
+                                        let selected = move || target.get().as_ref() == Some(&id);
+                                        view! {
+                                            <option value=c.id.to_string() selected=selected>
+                                                {c.name.clone()}
+                                            </option>
+                                        }
+                                    })
+                                    .collect_view()
+                            })
+                    }}
+                </select>
+                <label class="small muted">"Line"</label>
+                <select
+                    prop:value=move || line.get()
+                    on:change=move |ev| set_line.set(event_target_value(&ev))
+                >
+                    <option value="">"Automatic"</option>
+                    <Suspense>
+                        {move || {
+                            lines
+                                .get()
+                                .map(|ls| {
+                                    ls.into_iter()
+                                        .map(|(id, name)| view! { <option value=id>{name}</option> })
+                                        .collect_view()
+                                })
+                        }}
+                    </Suspense>
+                </select>
+                <span class="right"></span>
+                <button
+                    class="btn primary"
+                    disabled=move || file.pending().get() || request.with(|r| r.trim().is_empty())
+                    on:click=move |_| submit()
+                >
+                    {move || if file.pending().get() { "Filing\u{2026}" } else { "File work order" }}
+                </button>
+            </div>
+            {move || state.error.get().map(|e| view! { <div class="callout red small">{e}</div> })}
         </div>
     }
 }

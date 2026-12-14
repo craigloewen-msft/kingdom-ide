@@ -36,6 +36,12 @@ pub struct Kingdom {
     /// about what is real versus faked, applied to the running UI.
     #[serde(default)]
     pub sandbox: bool,
+    /// Every work item the factory has taken in, oldest first.
+    ///
+    /// Kept beside the plans, under the same lock, because an item and the
+    /// run working on it change together.
+    #[serde(default)]
+    pub items: Vec<crate::work::WorkItem>,
 }
 
 impl Kingdom {
@@ -47,7 +53,12 @@ impl Kingdom {
             cities: Vec::new(),
             plans: Vec::new(),
             sandbox: false,
+            items: Vec::new(),
         }
+    }
+
+    pub fn item(&self, id: &crate::work::WorkItemId) -> Option<&crate::work::WorkItem> {
+        self.items.iter().find(|i| &i.id == id)
     }
 
     pub fn is_open(&self) -> bool {
@@ -846,6 +857,13 @@ pub struct Plan {
     /// module docs on [`Plan::spawned`] for what that buys and what it costs.
     #[serde(default)]
     pub spawned_by: Option<SpawnedBy>,
+    /// The work item this plan is the run for, when the factory opened it.
+    ///
+    /// A managed run is driven stage by stage by the factory engine: the user
+    /// does not approve, finish or set it aside directly, they judge the item
+    /// at QC and the engine ships it.
+    #[serde(default)]
+    pub managed_by: Option<crate::work::WorkItemId>,
     /// What this plan is allowed to do to the world, right now.
     ///
     /// The one field on a plan the user changes directly, and they change it
@@ -1247,6 +1265,7 @@ impl Plan {
             working_on: None,
             queued: Vec::new(),
             spawned_by: None,
+            managed_by: None,
             // A prompt opens under Propose: the model draws up a plan and puts
             // it to the user before it touches anything. This one line is what
             // inverts the product's stance -- the user reviews a proposal
@@ -1511,6 +1530,7 @@ impl Plan {
             // A subagent answers to the model that sent it and renders no
             // composer, so nobody can queue anything against it.
             queued: Vec::new(),
+            managed_by: None,
             spawned_by: Some(SpawnedBy {
                 parent: parent.id.clone(),
                 tool_call: tool_call.to_string(),
@@ -2189,7 +2209,7 @@ pub fn slug_for_prompt(prompt: &str) -> String {
 
 /// A first-line title for a freshly opened plan, before the model has proposed
 /// a better one. Keeps the sidebar readable during the seconds a draft takes.
-fn title_from_prompt(prompt: &str) -> String {
+pub fn title_from_prompt(prompt: &str) -> String {
     let trimmed = prompt.trim();
     if trimmed.chars().count() <= 60 {
         return trimmed.to_string();
@@ -4519,6 +4539,7 @@ mod transcript_tests {
             cities: Vec::new(),
             plans: vec![parent.clone(), first, second, later],
             sandbox: false,
+            items: Vec::new(),
         };
 
         assert_eq!(

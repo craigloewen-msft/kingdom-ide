@@ -1,0 +1,852 @@
+//! Lines: the route a kind of work takes through the factory.
+//!
+//! A [`Pipeline`] is an ordered list of [`Stage`]s with the policy that runs
+//! them: how much it may do unseen ([`Autonomy`]), how far its agents are
+//! walled off ([`Isolation`]), and how many times Verify may send work back to
+//! Build before the item stops.
+//!
+//! Lines are TOML files (SPEC §4.3). A project's `.factory/lines/` wins over the
+//! user's `~/.factory/lines/`, which wins over the built-in lines compiled in
+//! here. Reading the directories is the server's job; parsing and validating a
+//! file is here, so the rules are the same wherever a line comes from.
+
+use crate::{CityKind, Isolation, Permissions};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// What a station does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StageKind {
+    Triage,
+    Reproduce,
+    Spec,
+    Build,
+    Integrate,
+    Verify,
+    Review,
+    Qc,
+    Ship,
+    Watch,
+}
+
+/// How the engine carries a stage out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Executor {
+    /// An agent works it, and finishes with `report_stage`.
+    Agent,
+    /// Commands run in the item's worktree.
+    Checks,
+    /// The user decides, if policy says a person is needed.
+    Gate,
+    /// Rebase, re-check, fast-forward.
+    Ship,
+    /// Not built yet: the item walks straight through, and the trail says so.
+    Pass,
+}
+
+impl StageKind {
+    pub const ALL: [StageKind; 10] = [
+        StageKind::Triage,
+        StageKind::Reproduce,
+        StageKind::Spec,
+        StageKind::Build,
+        StageKind::Integrate,
+        StageKind::Verify,
+        StageKind::Review,
+        StageKind::Qc,
+        StageKind::Ship,
+        StageKind::Watch,
+    ];
+
+    pub fn key(&self) -> &'static str {
+        match self {
+            StageKind::Triage => "triage",
+            StageKind::Reproduce => "reproduce",
+            StageKind::Spec => "spec",
+            StageKind::Build => "build",
+            StageKind::Integrate => "integrate",
+            StageKind::Verify => "verify",
+            StageKind::Review => "review",
+            StageKind::Qc => "qc",
+            StageKind::Ship => "ship",
+            StageKind::Watch => "watch",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            StageKind::Triage => "Triage",
+            StageKind::Reproduce => "Reproduce",
+            StageKind::Spec => "Spec",
+            StageKind::Build => "Build",
+            StageKind::Integrate => "Integrate",
+            StageKind::Verify => "Verify",
+            StageKind::Review => "Review",
+            StageKind::Qc => "QC",
+            StageKind::Ship => "Ship",
+            StageKind::Watch => "Watch",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.key() == key)
+    }
+
+    pub fn executor(&self) -> Executor {
+        match self {
+            StageKind::Reproduce | StageKind::Build | StageKind::Integrate | StageKind::Review => {
+                Executor::Agent
+            }
+            StageKind::Verify => Executor::Checks,
+            StageKind::Qc => Executor::Gate,
+            StageKind::Ship => Executor::Ship,
+            StageKind::Triage | StageKind::Spec | StageKind::Watch => Executor::Pass,
+        }
+    }
+
+    /// What an agent at this station may do unless the line says otherwise.
+    pub fn default_permissions(&self) -> Permissions {
+        match self {
+            StageKind::Review => Permissions::Review,
+            StageKind::Triage | StageKind::Watch => Permissions::ReadOnly,
+            StageKind::Spec => Permissions::Propose,
+            _ => Permissions::Full,
+        }
+    }
+
+    /// Whether an agent at this station changes the work, so Verify's failures
+    /// and QC's rework notes come back to it.
+    pub fn builds(&self) -> bool {
+        matches!(self, StageKind::Build | StageKind::Integrate)
+    }
+
+    /// The job an agent at this station is given, before the item's request.
+    pub fn brief(&self) -> &'static str {
+        match self {
+            StageKind::Reproduce => {
+                "Reproduce the problem before anything is fixed. Write a failing test (or a \
+                 recorded browser reproduction) that shows it, and run it to prove it fails. \
+                 Do not fix the problem yet."
+            }
+            StageKind::Build => {
+                "Make the change. Keep it as small as the request allows, add or update tests \
+                 for it, and run the project's tests before you report."
+            }
+            StageKind::Integrate => {
+                "Bring the work together on the latest base branch, resolve any conflicts, \
+                 and make sure the tests pass."
+            }
+            StageKind::Review => {
+                "Review the change. Build it, run it, read it, and hand back your findings."
+            }
+            _ => "",
+        }
+    }
+}
+
+impl fmt::Display for StageKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// When a gate stops for the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum GatePolicy {
+    /// Every item stops here.
+    Always,
+    /// The line's autonomy and the item's risk decide (SPEC §5).
+    #[default]
+    Policy,
+    /// Never stops, except that HIGH risk always does.
+    Never,
+}
+
+impl GatePolicy {
+    pub fn key(&self) -> &'static str {
+        match self {
+            GatePolicy::Always => "always",
+            GatePolicy::Policy => "policy",
+            GatePolicy::Never => "never",
+        }
+    }
+}
+
+/// How much a line may do without a person (SPEC §5.1): L0 to L4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Autonomy(pub u8);
+
+impl Autonomy {
+    pub const MAX: u8 = 4;
+
+    pub fn name(&self) -> &'static str {
+        match self.0 {
+            0 => "Suggest",
+            1 => "Propose",
+            2 => "Build to review",
+            3 => "Ship with sampling",
+            _ => "Lights-out",
+        }
+    }
+}
+
+impl Default for Autonomy {
+    fn default() -> Self {
+        Autonomy(2)
+    }
+}
+
+impl fmt::Display for Autonomy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "L{} {}", self.0, self.name())
+    }
+}
+
+/// One check Verify runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Check {
+    pub name: String,
+    /// `None` for a named check, resolved by the server (see
+    /// [`Check::resolve`]); a check that resolves to nothing is skipped and
+    /// makes the item uncertain.
+    #[serde(default)]
+    pub cmd: Option<String>,
+}
+
+impl Check {
+    pub fn named(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            cmd: None,
+        }
+    }
+
+    pub fn command(name: impl Into<String>, cmd: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            cmd: Some(cmd.into()),
+        }
+    }
+
+    /// The command to run in a project of `kind`, if there is one.
+    ///
+    /// `tests` is the one named check today: the project's ordinary test
+    /// command, guessed from its stack. Anything else named and not given a
+    /// `cmd` has nothing to run yet.
+    pub fn resolve(&self, kind: CityKind) -> Option<String> {
+        if let Some(cmd) = &self.cmd {
+            return Some(cmd.clone());
+        }
+        match self.name.as_str() {
+            "tests" => match kind {
+                CityKind::Rust => Some("cargo test --quiet".into()),
+                CityKind::Node => Some("npm test --silent".into()),
+                CityKind::Python => Some("python -m pytest -q".into()),
+                CityKind::Go => Some("go test ./...".into()),
+                CityKind::Mixed | CityKind::Unknown => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Stage {
+    pub kind: StageKind,
+    /// The model for this station's agent; `None` uses the factory default.
+    #[serde(default)]
+    pub model: Option<String>,
+    pub permissions: Permissions,
+    #[serde(default)]
+    pub gate: GatePolicy,
+    #[serde(default)]
+    pub checks: Vec<Check>,
+    /// Extra words for this station's agent, after its standard brief.
+    #[serde(default)]
+    pub instructions: Option<String>,
+}
+
+impl Stage {
+    pub fn of(kind: StageKind) -> Self {
+        Self {
+            kind,
+            model: None,
+            permissions: kind.default_permissions(),
+            gate: GatePolicy::default(),
+            checks: Vec::new(),
+            instructions: None,
+        }
+    }
+
+    fn gated(mut self, gate: GatePolicy) -> Self {
+        self.gate = gate;
+        self
+    }
+
+    fn checking(mut self, checks: Vec<Check>) -> Self {
+        self.checks = checks;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct Budget {
+    #[serde(default)]
+    pub usd: Option<f64>,
+    #[serde(default)]
+    pub wall_minutes: Option<u32>,
+}
+
+/// Where a line was read from.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LineOrigin {
+    #[default]
+    BuiltIn,
+    /// The user's own, from `~/.factory/lines/`.
+    Profile(String),
+    /// The project's, from `<project>/.factory/lines/`.
+    Project(String),
+}
+
+impl LineOrigin {
+    pub fn label(&self) -> String {
+        match self {
+            LineOrigin::BuiltIn => "built in".into(),
+            LineOrigin::Profile(p) | LineOrigin::Project(p) => p.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pipeline {
+    /// The file stem: `bug-fix` for `bug-fix.toml`.
+    pub id: String,
+    pub name: String,
+    /// Request kinds this line takes: `bug`, `feature`, `pr`.
+    #[serde(default)]
+    pub accepts: Vec<String>,
+    #[serde(default)]
+    pub autonomy: Autonomy,
+    #[serde(default)]
+    pub isolation: Isolation,
+    #[serde(default)]
+    pub budget: Budget,
+    /// How many times Verify may send work back to Build before it stops.
+    #[serde(default = "default_repair_loops")]
+    pub repair_loops: u32,
+    /// At L3, one item in this many goes to QC anyway.
+    #[serde(default = "default_sample_every")]
+    pub sample_every: u32,
+    /// Most items of this line running at once.
+    #[serde(default)]
+    pub wip: Option<u32>,
+    pub stages: Vec<Stage>,
+    #[serde(default)]
+    pub origin: LineOrigin,
+}
+
+fn default_repair_loops() -> u32 {
+    2
+}
+
+fn default_sample_every() -> u32 {
+    5
+}
+
+impl Pipeline {
+    fn built_in(id: &str, name: &str, accepts: &[&str], stages: Vec<Stage>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            accepts: accepts.iter().map(|s| s.to_string()).collect(),
+            autonomy: Autonomy::default(),
+            isolation: Isolation::Shared,
+            budget: Budget::default(),
+            repair_loops: default_repair_loops(),
+            sample_every: default_sample_every(),
+            wip: None,
+            stages,
+            origin: LineOrigin::BuiltIn,
+        }
+    }
+
+    /// Reproduce, fix, verify, review, ship.
+    pub fn bug_fix() -> Self {
+        Self::built_in(
+            "bug-fix",
+            "Bug fix",
+            &["bug"],
+            vec![
+                Stage::of(StageKind::Triage),
+                Stage::of(StageKind::Reproduce),
+                Stage::of(StageKind::Build),
+                Stage::of(StageKind::Verify).checking(vec![Check::named("tests")]),
+                Stage::of(StageKind::Qc),
+                Stage::of(StageKind::Ship),
+            ],
+        )
+    }
+
+    /// A small feature or chore: build, verify, review, ship.
+    pub fn change() -> Self {
+        Self::built_in(
+            "change",
+            "Small change",
+            &["feature", "chore"],
+            vec![
+                Stage::of(StageKind::Triage),
+                Stage::of(StageKind::Build),
+                Stage::of(StageKind::Verify).checking(vec![Check::named("tests")]),
+                Stage::of(StageKind::Qc),
+                Stage::of(StageKind::Ship),
+            ],
+        )
+    }
+
+    /// Today's review flow: findings, then the user decides what to post.
+    pub fn pr_review() -> Self {
+        let mut line = Self::built_in(
+            "pr-review",
+            "PR review",
+            &["pr"],
+            vec![
+                Stage::of(StageKind::Triage),
+                Stage::of(StageKind::Review),
+                Stage::of(StageKind::Qc).gated(GatePolicy::Always),
+            ],
+        );
+        line.autonomy = Autonomy(1);
+        line
+    }
+
+    /// Today's fix flow: fix a review's findings and push to the PR.
+    pub fn fix_pr() -> Self {
+        Self::built_in(
+            "fix-pr",
+            "Fix PR findings",
+            &["pr-findings"],
+            vec![
+                Stage::of(StageKind::Build),
+                Stage::of(StageKind::Verify).checking(vec![Check::named("tests")]),
+                Stage::of(StageKind::Qc).gated(GatePolicy::Always),
+                Stage::of(StageKind::Ship),
+            ],
+        )
+    }
+
+    pub fn built_ins() -> Vec<Pipeline> {
+        vec![
+            Self::bug_fix(),
+            Self::change(),
+            Self::pr_review(),
+            Self::fix_pr(),
+        ]
+    }
+
+    /// Whether the line works on a pull request rather than a plain request,
+    /// and so can only be fed from the pull requests screen or intake.
+    pub fn needs_pull_request(&self) -> bool {
+        self.accepts.iter().any(|a| a == "pr" || a == "pr-findings")
+    }
+
+    /// The nearest stage at or before `from` whose agent changes the work:
+    /// where failures and rework notes are sent.
+    pub fn build_stage_before(&self, from: usize) -> Option<usize> {
+        let end = from.min(self.stages.len().saturating_sub(1));
+        (0..=end).rev().find(|&i| self.stages[i].kind.builds())
+    }
+
+    /// Parses a line file. `id` is the file stem and `file` the name used in
+    /// errors.
+    pub fn from_toml(
+        id: &str,
+        file: &str,
+        text: &str,
+        origin: LineOrigin,
+    ) -> Result<Pipeline, LineError> {
+        let raw: RawLine = toml::from_str(text).map_err(|e| LineError {
+            file: file.into(),
+            field: e
+                .span()
+                .map(|s| format!("line {}", line_of(text, s.start)))
+                .unwrap_or_default(),
+            message: e.message().to_string(),
+        })?;
+        raw.validate(id, file, origin)
+    }
+}
+
+/// A line file that could not be used, naming where.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineError {
+    pub file: String,
+    /// `stage[2].kind`, or `line 12` when only the position is known.
+    pub field: String,
+    pub message: String,
+}
+
+impl fmt::Display for LineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.field.is_empty() {
+            write!(f, "{}: {}", self.file, self.message)
+        } else {
+            write!(f, "{}: {}: {}", self.file, self.field, self.message)
+        }
+    }
+}
+
+fn line_of(text: &str, offset: usize) -> usize {
+    text[..offset.min(text.len())].matches('\n').count() + 1
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLine {
+    name: String,
+    #[serde(default)]
+    accepts: Vec<String>,
+    #[serde(default)]
+    autonomy: Option<u8>,
+    #[serde(default)]
+    isolation: Option<String>,
+    #[serde(default)]
+    budget: Option<Budget>,
+    #[serde(default)]
+    repair_loops: Option<u32>,
+    #[serde(default)]
+    sample_every: Option<u32>,
+    #[serde(default)]
+    wip: Option<u32>,
+    #[serde(default, rename = "stage")]
+    stages: Vec<RawStage>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStage {
+    kind: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    permissions: Option<String>,
+    #[serde(default)]
+    gate: Option<String>,
+    #[serde(default)]
+    checks: Vec<RawCheck>,
+    #[serde(default)]
+    instructions: Option<String>,
+    // Read by stations that are not built yet. Accepted so a line written to
+    // the SPEC parses today, and so a typo next to them is still caught.
+    #[serde(default)]
+    #[allow(dead_code)]
+    judge_model: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    via: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    window: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    signals: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawCheck {
+    Named(String),
+    Command {
+        #[serde(default)]
+        name: Option<String>,
+        cmd: String,
+    },
+}
+
+impl RawLine {
+    fn validate(self, id: &str, file: &str, origin: LineOrigin) -> Result<Pipeline, LineError> {
+        let bad = |field: String, message: String| LineError {
+            file: file.into(),
+            field,
+            message,
+        };
+
+        if self.name.trim().is_empty() {
+            return Err(bad("name".into(), "a line needs a name".into()));
+        }
+        let autonomy = match self.autonomy {
+            None => Autonomy::default(),
+            Some(n) if n <= Autonomy::MAX => Autonomy(n),
+            Some(n) => {
+                return Err(bad(
+                    "autonomy".into(),
+                    format!("{n} is not a level; use 0 to {}", Autonomy::MAX),
+                ))
+            }
+        };
+        let isolation = match self.isolation.as_deref().map(str::to_ascii_lowercase) {
+            None => Isolation::Shared,
+            Some(s) if s == "shared" => Isolation::Shared,
+            Some(s) if s == "isolated" => Isolation::Isolated,
+            Some(s) if s == "sealed" => Isolation::Sealed,
+            Some(s) => {
+                return Err(bad(
+                    "isolation".into(),
+                    format!("\"{s}\" is not one of shared, isolated, sealed"),
+                ))
+            }
+        };
+        if self.sample_every == Some(0) {
+            return Err(bad(
+                "sample_every".into(),
+                "must be at least 1 (1 samples every item)".into(),
+            ));
+        }
+        if self.stages.is_empty() {
+            return Err(bad(
+                "stage".into(),
+                "a line needs at least one [[stage]]".into(),
+            ));
+        }
+
+        let mut stages = Vec::with_capacity(self.stages.len());
+        for (i, raw) in self.stages.into_iter().enumerate() {
+            let at = |f: &str| format!("stage[{i}].{f}");
+            let Some(kind) = StageKind::from_key(&raw.kind.to_ascii_lowercase()) else {
+                let known: Vec<&str> = StageKind::ALL.iter().map(StageKind::key).collect();
+                return Err(bad(
+                    at("kind"),
+                    format!(
+                        "unknown stage kind \"{}\" (known: {})",
+                        raw.kind,
+                        known.join(", ")
+                    ),
+                ));
+            };
+            let permissions = match raw.permissions.as_deref().map(str::to_ascii_lowercase) {
+                None => kind.default_permissions(),
+                Some(p) => match p.as_str() {
+                    "read_only" | "readonly" => Permissions::ReadOnly,
+                    "browse" => Permissions::Browse,
+                    "propose" => Permissions::Propose,
+                    "review" => Permissions::Review,
+                    "full" => Permissions::Full,
+                    _ => {
+                        return Err(bad(
+                            at("permissions"),
+                            format!(
+                                "\"{p}\" is not one of read_only, browse, propose, review, full"
+                            ),
+                        ))
+                    }
+                },
+            };
+            let gate = match raw.gate.as_deref().map(str::to_ascii_lowercase) {
+                None => GatePolicy::default(),
+                Some(g) => {
+                    if kind != StageKind::Qc {
+                        return Err(bad(
+                            at("gate"),
+                            format!("only a qc stage has a gate, and this is {}", kind.key()),
+                        ));
+                    }
+                    match g.as_str() {
+                        "always" => GatePolicy::Always,
+                        "policy" => GatePolicy::Policy,
+                        "never" => GatePolicy::Never,
+                        _ => {
+                            return Err(bad(
+                                at("gate"),
+                                format!("\"{g}\" is not one of always, policy, never"),
+                            ))
+                        }
+                    }
+                }
+            };
+            if !raw.checks.is_empty() && kind != StageKind::Verify {
+                return Err(bad(
+                    at("checks"),
+                    format!(
+                        "only a verify stage runs checks, and this is {}",
+                        kind.key()
+                    ),
+                ));
+            }
+            let checks = raw
+                .checks
+                .into_iter()
+                .enumerate()
+                .map(|(n, c)| match c {
+                    RawCheck::Named(name) => Check::named(name),
+                    RawCheck::Command { name, cmd } => Check {
+                        name: name.unwrap_or_else(|| format!("check {}", n + 1)),
+                        cmd: Some(cmd),
+                    },
+                })
+                .collect();
+            stages.push(Stage {
+                kind,
+                model: raw.model,
+                permissions,
+                gate,
+                checks,
+                instructions: raw.instructions,
+            });
+        }
+
+        Ok(Pipeline {
+            id: id.into(),
+            name: self.name,
+            accepts: self.accepts,
+            autonomy,
+            isolation,
+            budget: self.budget.unwrap_or_default(),
+            repair_loops: self.repair_loops.unwrap_or_else(default_repair_loops),
+            sample_every: self.sample_every.unwrap_or_else(default_sample_every),
+            wip: self.wip,
+            stages,
+            origin,
+        })
+    }
+}
+
+/// Picks the lines in force: earlier lists win by id. Pass the project's,
+/// then the user's, then [`Pipeline::built_ins`].
+pub fn layered(layers: Vec<Vec<Pipeline>>) -> Vec<Pipeline> {
+    let mut out: Vec<Pipeline> = Vec::new();
+    for layer in layers {
+        for line in layer {
+            if !out.iter().any(|l| l.id == line.id) {
+                out.push(line);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SPEC_EXAMPLE: &str = r#"
+name = "Bug fix"
+accepts = ["bug"]
+autonomy = 3
+isolation = "isolated"
+budget = { usd = 4.00, wall_minutes = 90 }
+repair_loops = 2
+
+[[stage]]
+kind = "triage"
+[[stage]]
+kind = "reproduce"
+model = "sonnet-5.5"
+permissions = "full"
+[[stage]]
+kind = "build"
+[[stage]]
+kind = "verify"
+checks = ["ci", { name = "unit", cmd = "cargo test" }]
+judge_model = "gpt-6.2-sol"
+[[stage]]
+kind = "qc"
+gate = "policy"
+[[stage]]
+kind = "ship"
+via = "pr+merge_queue"
+[[stage]]
+kind = "watch"
+window = "48h"
+signals = ["issue_reopened"]
+"#;
+
+    #[test]
+    fn the_spec_example_parses() {
+        let line =
+            Pipeline::from_toml("bug", "bug.toml", SPEC_EXAMPLE, LineOrigin::BuiltIn).unwrap();
+        assert_eq!(line.name, "Bug fix");
+        assert_eq!(line.autonomy, Autonomy(3));
+        assert_eq!(line.isolation, Isolation::Isolated);
+        assert_eq!(line.budget.wall_minutes, Some(90));
+        assert_eq!(line.stages.len(), 7);
+        assert_eq!(line.stages[1].model.as_deref(), Some("sonnet-5.5"));
+        assert_eq!(line.stages[3].checks[0], Check::named("ci"));
+        assert_eq!(
+            line.stages[3].checks[1],
+            Check::command("unit", "cargo test")
+        );
+    }
+
+    #[test]
+    fn an_unknown_stage_kind_is_refused_by_field() {
+        let text = "name = \"x\"\n[[stage]]\nkind = \"build\"\n[[stage]]\nkind = \"deploy\"\n";
+        let err = Pipeline::from_toml("x", "x.toml", text, LineOrigin::BuiltIn).unwrap_err();
+        assert_eq!(err.field, "stage[1].kind");
+        assert!(err.message.contains("deploy"), "{err}");
+        assert!(err.to_string().starts_with("x.toml: stage[1].kind:"));
+    }
+
+    #[test]
+    fn a_typo_is_refused_with_its_line() {
+        let text = "name = \"x\"\n[[stage]]\nkind = \"build\"\nmodle = \"y\"\n";
+        let err = Pipeline::from_toml("x", "x.toml", text, LineOrigin::BuiltIn).unwrap_err();
+        assert!(err.message.contains("modle"), "{err}");
+        assert!(err.field.starts_with("line "), "{err}");
+    }
+
+    #[test]
+    fn misplaced_settings_are_refused() {
+        for (text, field) in [
+            (
+                "name = \"x\"\n[[stage]]\nkind = \"build\"\ngate = \"always\"\n",
+                "stage[0].gate",
+            ),
+            (
+                "name = \"x\"\n[[stage]]\nkind = \"qc\"\nchecks = [\"ci\"]\n",
+                "stage[0].checks",
+            ),
+            (
+                "name = \"x\"\nautonomy = 9\n[[stage]]\nkind = \"qc\"\n",
+                "autonomy",
+            ),
+            ("name = \"x\"\n", "stage"),
+        ] {
+            let err = Pipeline::from_toml("x", "x.toml", text, LineOrigin::BuiltIn).unwrap_err();
+            assert_eq!(err.field, field, "{err}");
+        }
+    }
+
+    #[test]
+    fn project_lines_win_over_profile_and_built_in() {
+        let mut mine = Pipeline::bug_fix();
+        mine.name = "Our bug fix".into();
+        let lines = layered(vec![vec![mine], vec![], Pipeline::built_ins()]);
+        assert_eq!(lines.len(), Pipeline::built_ins().len());
+        assert_eq!(lines[0].name, "Our bug fix");
+    }
+
+    #[test]
+    fn build_stage_is_found_behind_verify() {
+        let line = Pipeline::bug_fix();
+        assert_eq!(line.build_stage_before(3), Some(2));
+        assert_eq!(line.build_stage_before(1), None);
+    }
+
+    #[test]
+    fn the_tests_check_resolves_by_stack() {
+        let check = Check::named("tests");
+        assert_eq!(
+            check.resolve(CityKind::Rust).as_deref(),
+            Some("cargo test --quiet")
+        );
+        assert_eq!(check.resolve(CityKind::Unknown), None);
+        assert_eq!(Check::named("ci").resolve(CityKind::Rust), None);
+    }
+
+    #[test]
+    fn built_ins_survive_a_round_trip() {
+        for line in Pipeline::built_ins() {
+            let json = serde_json::to_string(&line).unwrap();
+            assert_eq!(serde_json::from_str::<Pipeline>(&json).unwrap(), line);
+        }
+    }
+}

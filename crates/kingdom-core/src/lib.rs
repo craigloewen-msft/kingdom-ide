@@ -20,16 +20,19 @@
 //! See `AGENTS.md` at the repository root for the philosophy behind this.
 
 pub mod discussion;
+pub mod flow;
 pub mod ids;
 pub mod mockdata;
 pub mod model;
 pub mod naming;
 pub mod permissions;
+pub mod pipeline;
 pub mod proposal;
 pub mod pull_request;
 pub mod review;
 pub mod sample;
 pub mod services;
+pub mod work;
 
 pub use discussion::{
     discussion_brief, Discussion, DiscussionDelta, ReviewThread, SubmittedReview, ThreadComment,
@@ -37,6 +40,10 @@ pub use discussion::{
 pub use ids::*;
 pub use model::*;
 pub use permissions::*;
+pub use pipeline::{
+    Autonomy, Budget, Check, Executor, GatePolicy, LineError, LineOrigin, Pipeline, Stage,
+    StageKind,
+};
 pub use pull_request::{
     comments_to_file, PullRequest, PullRequestList, PullRequestRef, PullRequestReview,
     Recommendation, ReviewComment, ReviewDecision, ReviewEvent,
@@ -46,3 +53,4 @@ pub use services::{
     ManifestError, ManifestTrouble, ResourceInventory, ResourceKind, ServiceManifest, ServiceScope,
     ServiceSpec, ServiceState, SharedResource,
 };
+pub use work::*;

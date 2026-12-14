@@ -1,0 +1,531 @@
+//! Work items: the unit the factory moves.
+//!
+//! A [`WorkItem`] is one request travelling down a [`crate::pipeline::Pipeline`]
+//! -- "a work order" in the UI. It carries a snapshot of the line it runs on,
+//! so a line edited mid-flight cannot shift the stage it is standing at, and
+//! a trail of everything that happened to it, which is what the traveler and
+//! the ledger read.
+//!
+//! The item holds no I/O and no clock of its own: every timestamp is handed in
+//! by the server. Pure, so it compiles to wasm and the browser reads the same
+//! type the engine writes.
+
+use crate::pipeline::{Pipeline, StageKind};
+use crate::{CityId, PlanId, Timestamp};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// `WO-<n>`, numbered per factory.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct WorkItemId(pub String);
+
+impl WorkItemId {
+    pub const PREFIX: &'static str = "WO-";
+
+    pub fn numbered(n: u64) -> Self {
+        Self(format!("{}{n}", Self::PREFIX))
+    }
+
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The number, when the id is well formed.
+    pub fn number(&self) -> Option<u64> {
+        self.0.strip_prefix(Self::PREFIX)?.parse().ok()
+    }
+
+    /// Whether a route segment names a work item rather than a plan.
+    pub fn looks_like(id: &str) -> bool {
+        id.strip_prefix(Self::PREFIX)
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    }
+}
+
+impl fmt::Display for WorkItemId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// How much is riding on an item. Computed, never chosen by the builder
+/// (SPEC §5.2); until triage exists it is set when the item is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+pub enum Risk {
+    #[default]
+    Low,
+    Medium,
+    High,
+}
+
+impl Risk {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Risk::Low => "LOW",
+            Risk::Medium => "MED",
+            Risk::High => "HIGH",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+pub enum Size {
+    S,
+    #[default]
+    M,
+    L,
+    XL,
+}
+
+impl Size {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Size::S => "S",
+            Size::M => "M",
+            Size::L => "L",
+            Size::XL => "XL",
+        }
+    }
+}
+
+/// Why an item is waiting on a person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gate {
+    /// In the user's words: "This line reviews every item", "HIGH risk".
+    pub why: String,
+}
+
+/// Where an item is in its life. The stage it is at is [`WorkItem::stage`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ItemState {
+    /// Waiting for a free slot at its stage.
+    Queued,
+    /// Its stage's executor is working on it.
+    Running,
+    /// At a gate, waiting for the user.
+    Waiting(Gate),
+    /// Stopped: something went wrong that the factory will not retry on its
+    /// own. Resumed by the user.
+    Stopped { why: String },
+    /// Landed on its base branch.
+    Shipped { commit: String, into: String },
+    /// Finished on a line that has nothing to land, such as a review.
+    Done { note: String },
+    /// Thrown away by the user.
+    Scrapped { reason: String },
+}
+
+impl ItemState {
+    /// Whether nothing more will happen to the item.
+    pub fn is_settled(&self) -> bool {
+        matches!(
+            self,
+            ItemState::Shipped { .. } | ItemState::Done { .. } | ItemState::Scrapped { .. }
+        )
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            ItemState::Queued => "Queued",
+            ItemState::Running => "Running",
+            ItemState::Waiting(_) => "Needs you",
+            ItemState::Stopped { .. } => "Stopped",
+            ItemState::Shipped { .. } => "Shipped",
+            ItemState::Done { .. } => "Done",
+            ItemState::Scrapped { .. } => "Scrapped",
+        }
+    }
+
+    /// A lowercase key for CSS and filters.
+    pub fn key(&self) -> &'static str {
+        match self {
+            ItemState::Queued => "queued",
+            ItemState::Running => "running",
+            ItemState::Waiting(_) => "waiting",
+            ItemState::Stopped { .. } => "stopped",
+            ItemState::Shipped { .. } => "shipped",
+            ItemState::Done { .. } => "done",
+            ItemState::Scrapped { .. } => "scrapped",
+        }
+    }
+}
+
+/// The user's judgement at QC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Verdict {
+    Accept,
+    Rework { note: String },
+    Split,
+    Scrap { reason: String },
+}
+
+impl Verdict {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Verdict::Accept => "Accepted",
+            Verdict::Rework { .. } => "Sent back for rework",
+            Verdict::Split => "Split",
+            Verdict::Scrap { .. } => "Scrapped",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReportStatus {
+    /// The stage's job is done.
+    Done,
+    /// The agent cannot finish it without help.
+    Blocked,
+}
+
+/// What an agent hands back at the end of a stage, through `report_stage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageReport {
+    /// Which stage the report is for: its index in the item's line.
+    pub stage: usize,
+    /// Which attempt at that stage. A report for an older attempt is stale.
+    pub attempt: u32,
+    pub status: ReportStatus,
+    pub summary: String,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+}
+
+/// One check run at Verify (or again before shipping).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckResult {
+    pub name: String,
+    /// The command, or empty for a named check that has no command yet.
+    #[serde(default)]
+    pub cmd: String,
+    pub outcome: CheckOutcome,
+    /// The log's file name in the item's evidence folder, if one was kept.
+    #[serde(default)]
+    pub log: Option<String>,
+    #[serde(default)]
+    pub millis: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CheckOutcome {
+    Passed,
+    Failed,
+    /// Could not be run, so it proves nothing either way. Makes the item
+    /// "uncertain", which sends it to QC.
+    Skipped,
+}
+
+/// What the item's runs have cost so far.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct Cost {
+    #[serde(default)]
+    pub tokens_in: u64,
+    #[serde(default)]
+    pub tokens_out: u64,
+    #[serde(default)]
+    pub requests: u64,
+    /// Dollars, where a price is known for the models used.
+    #[serde(default)]
+    pub usd: Option<f64>,
+}
+
+impl Cost {
+    pub fn tokens(&self) -> u64 {
+        self.tokens_in + self.tokens_out
+    }
+}
+
+/// Side effects the engine has promised to carry out for an item.
+///
+/// Written to the item *before* the effect starts (the outbox), so a restart
+/// knows exactly what was in flight and can check whether it happened before
+/// doing it again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Effect {
+    /// Run the agent for `stage`, attempt `attempt`.
+    StartRun { stage: usize, attempt: u32 },
+    /// Run the stage's checks.
+    RunChecks { stage: usize, attempt: u32 },
+    /// Rebase, re-check and fast-forward.
+    Ship { stage: usize, attempt: u32 },
+}
+
+impl Effect {
+    pub fn stage(&self) -> usize {
+        match self {
+            Effect::StartRun { stage, .. }
+            | Effect::RunChecks { stage, .. }
+            | Effect::Ship { stage, .. } => *stage,
+        }
+    }
+
+    pub fn attempt(&self) -> u32 {
+        match self {
+            Effect::StartRun { attempt, .. }
+            | Effect::RunChecks { attempt, .. }
+            | Effect::Ship { attempt, .. } => *attempt,
+        }
+    }
+}
+
+/// Where shipped work landed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Landed {
+    pub commit: String,
+    pub into: String,
+}
+
+/// What kind of thing happened, for the trail and `events.jsonl`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrailKind {
+    Created,
+    Entered,
+    Skipped,
+    Dispatched,
+    Reported,
+    ChecksPassed,
+    ChecksFailed,
+    Gated,
+    Verdict,
+    Shipped,
+    Stopped,
+    Resumed,
+    Scrapped,
+    Note,
+}
+
+/// One line of an item's history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrailEntry {
+    #[serde(default)]
+    pub at: Option<Timestamp>,
+    /// The stage it happened at, by index.
+    pub stage: usize,
+    pub kind: TrailKind,
+    pub note: String,
+}
+
+/// One request travelling down a line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkItem {
+    pub id: WorkItemId,
+    pub project: CityId,
+    pub title: String,
+    /// What was asked for, as it was asked.
+    pub request: String,
+    /// The line, as it stood when the item was made.
+    pub line: Pipeline,
+    #[serde(default)]
+    pub risk: Risk,
+    #[serde(default)]
+    pub size: Size,
+    /// Index into `line.stages`. Equal to the length once past the last one.
+    pub stage: usize,
+    pub state: ItemState,
+    /// Attempts made at the current stage.
+    #[serde(default)]
+    pub attempts: u32,
+    /// Times Verify (or Ship's re-check) has sent the item back to Build.
+    #[serde(default)]
+    pub repairs: u32,
+    /// The agent conversation this item's work happens in.
+    #[serde(default)]
+    pub run: Option<PlanId>,
+    /// The effect the engine has promised and not yet seen finish.
+    #[serde(default)]
+    pub pending_effect: Option<Effect>,
+    /// What the next Build prompt must address: a failed check, a QC note.
+    #[serde(default)]
+    pub rework: Option<String>,
+    /// The latest report from an agent stage.
+    #[serde(default)]
+    pub report: Option<StageReport>,
+    /// The latest checks, from Verify or Ship.
+    #[serde(default)]
+    pub checks: Vec<CheckResult>,
+    /// Reasons a human should look even if policy would let it through.
+    #[serde(default)]
+    pub doubts: Vec<String>,
+    /// Where Ship landed the work, once it has.
+    #[serde(default)]
+    pub landed: Option<Landed>,
+    #[serde(default)]
+    pub trail: Vec<TrailEntry>,
+    #[serde(default)]
+    pub cost: Cost,
+    #[serde(default)]
+    pub created_at: Option<Timestamp>,
+    #[serde(default)]
+    pub updated_at: Option<Timestamp>,
+}
+
+impl WorkItem {
+    /// A new item at the first stage of `line`.
+    pub fn new(
+        id: WorkItemId,
+        project: CityId,
+        request: impl Into<String>,
+        line: Pipeline,
+        at: Option<Timestamp>,
+    ) -> Self {
+        let request = request.into();
+        let title = crate::title_from_prompt(&request);
+        let mut item = Self {
+            id,
+            project,
+            title,
+            request,
+            line,
+            risk: Risk::default(),
+            size: Size::default(),
+            stage: 0,
+            state: ItemState::Queued,
+            attempts: 0,
+            repairs: 0,
+            run: None,
+            pending_effect: None,
+            rework: None,
+            report: None,
+            checks: Vec::new(),
+            doubts: Vec::new(),
+            landed: None,
+            trail: Vec::new(),
+            cost: Cost::default(),
+            created_at: at,
+            updated_at: at,
+        };
+        let note = format!("Opened on the {} line.", item.line.name);
+        item.log(at, TrailKind::Created, note);
+        item
+    }
+
+    pub fn log(&mut self, at: Option<Timestamp>, kind: TrailKind, note: impl Into<String>) {
+        self.trail.push(TrailEntry {
+            at,
+            stage: self.stage,
+            kind,
+            note: note.into(),
+        });
+        if at.is_some() {
+            self.updated_at = at;
+        }
+    }
+
+    /// The stage the item is at, unless it is past the end.
+    pub fn current_stage(&self) -> Option<&crate::pipeline::Stage> {
+        self.line.stages.get(self.stage)
+    }
+
+    pub fn stage_kind(&self) -> Option<StageKind> {
+        self.current_stage().map(|s| s.kind)
+    }
+
+    /// The stage's name as shown, or the final state's.
+    pub fn stage_label(&self) -> &str {
+        match self.current_stage() {
+            Some(s) => s.kind.label(),
+            None => self.state.label(),
+        }
+    }
+
+    pub fn number(&self) -> u64 {
+        self.id.number().unwrap_or(0)
+    }
+
+    /// What the agent says it delivered, from its latest Done report.
+    pub fn delivered(&self) -> Option<&str> {
+        self.report
+            .as_ref()
+            .filter(|r| r.status == ReportStatus::Done)
+            .map(|r| r.summary.as_str())
+    }
+
+    /// The gate's reason, while it is waiting on one.
+    pub fn waiting_because(&self) -> Option<&str> {
+        match &self.state {
+            ItemState::Waiting(g) => Some(&g.why),
+            _ => None,
+        }
+    }
+}
+
+/// Lightweight notice that an item changed, for the floor's live view.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ItemPulse {
+    pub id: WorkItemId,
+    pub project: CityId,
+    pub stage: usize,
+    pub state: ItemState,
+    pub title: String,
+    #[serde(default)]
+    pub at: Option<Timestamp>,
+}
+
+impl ItemPulse {
+    pub fn of(item: &WorkItem) -> Self {
+        Self {
+            id: item.id.clone(),
+            project: item.project.clone(),
+            stage: item.stage,
+            state: item.state.clone(),
+            title: item.title.clone(),
+            at: item.updated_at,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_number_and_are_recognised() {
+        let id = WorkItemId::numbered(12);
+        assert_eq!(id.as_str(), "WO-12");
+        assert_eq!(id.number(), Some(12));
+        assert!(WorkItemId::looks_like("WO-12"));
+        assert!(!WorkItemId::looks_like("WO-"));
+        assert!(!WorkItemId::looks_like("plan-3"));
+    }
+
+    #[test]
+    fn an_item_survives_a_round_trip() {
+        let mut item = WorkItem::new(
+            WorkItemId::numbered(1),
+            CityId::new("web"),
+            "The date picker shows the wrong month",
+            Pipeline::bug_fix(),
+            Some(Timestamp(5)),
+        );
+        item.state = ItemState::Waiting(Gate {
+            why: "This line reviews every item.".into(),
+        });
+        item.pending_effect = Some(Effect::Ship {
+            stage: 4,
+            attempt: 1,
+        });
+        item.report = Some(StageReport {
+            stage: 1,
+            attempt: 2,
+            status: ReportStatus::Done,
+            summary: "Fixed the off-by-one".into(),
+            evidence: vec!["test output".into()],
+        });
+        item.checks.push(CheckResult {
+            name: "tests".into(),
+            cmd: "cargo test".into(),
+            outcome: CheckOutcome::Passed,
+            log: Some("check-1.log".into()),
+            millis: 10,
+        });
+        let json = serde_json::to_string(&item).unwrap();
+        let back: WorkItem = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, item);
+        assert_eq!(back.trail[0].kind, TrailKind::Created);
+        assert_eq!(back.delivered(), Some("Fixed the off-by-one"));
+    }
+}

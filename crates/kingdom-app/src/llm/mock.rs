@@ -150,6 +150,13 @@ impl Scenario {
         }
     }
 
+    /// The raw `[[scenario:NAME]]` marker in a prompt, if any.
+    fn marker(prompt: &str) -> Option<String> {
+        let start = prompt.find("[[scenario:")? + "[[scenario:".len();
+        let end = prompt[start..].find("]]")? + start;
+        Some(prompt[start..end].trim().to_string())
+    }
+
     fn from_marker(prompt: &str) -> Option<Scenario> {
         let start = prompt.find("[[scenario:")? + "[[scenario:".len();
         let rest = &prompt[start..];
@@ -201,6 +208,15 @@ impl MockModel {
         // hash to. Without this the mock falls out of the scenario the moment
         // they ask for a change -- and the revision loop, which is half of what
         // this scenario exists to rehearse, could never be exercised offline.
+        // A run on a factory line answers to the stage it was given, whatever
+        // its request hashes to: act once, then report. See `managed_reply`.
+        // Told apart by the stage header too, since a plain conversation's
+        // full tool list includes `report_stage` before `turn` filters it.
+        if brief.tools.iter().any(|t| t.name == "report_stage")
+            && prompt.starts_with(&format!("[{}", kingdom_core::WorkItemId::PREFIX))
+        {
+            return Ok(managed_reply(brief, &prompt));
+        }
         let reviewing = brief.tools.iter().any(|t| t.name == "submit_review");
         // A plan fixing a review's findings is the propose-approve-work path
         // whatever its prompt hashes to, so that path can be rehearsed offline
@@ -670,6 +686,142 @@ impl MockModel {
             })),
         }
     }
+}
+
+/// A factory run's reply to one stage.
+///
+/// Read from the transcript since the stage's prompt, like every other
+/// scenario: the first pass acts (a build stage writes a file, so there is
+/// something to ship), the second reports. Markers in the request rehearse
+/// what goes wrong:
+///
+/// - `[[scenario:report-blocked]]` -- reports `blocked` at once.
+/// - `[[scenario:report-stale]]` -- reports the wrong attempt first, is
+///   refused, then reports the right one.
+/// - `[[scenario:no-report]]` -- ends the turn in prose, never reporting.
+fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
+    let header = prompt.lines().next().unwrap_or_default();
+    let attempt: u64 = header
+        .rsplit("attempt ")
+        .next()
+        .and_then(|t| t.trim_end_matches(']').trim().parse().ok())
+        .unwrap_or(1);
+    let item = header
+        .trim_start_matches('[')
+        .split_whitespace()
+        .next()
+        .unwrap_or("WO-0")
+        .to_string();
+    let building = header.contains(" -- Build,");
+    let marker = Scenario::marker(prompt).unwrap_or_default();
+
+    let since: Vec<&kingdom_core::ToolCall> = brief
+        .turns
+        .iter()
+        .rev()
+        .take_while(|t| !matches!(t, Turn::Message(u) if u.speaker == Speaker::User))
+        .filter_map(|t| match t {
+            Turn::Tool(d) if !d.in_flight() => Some(d),
+            _ => None,
+        })
+        .collect();
+
+    let report = |id: &str, attempt: u64, status: &str, summary: String, evidence: Vec<String>| {
+        Reply::Acts(Acts::plain(vec![Act {
+            id: id.to_string(),
+            tool: "report_stage".to_string(),
+            input: serde_json::json!({
+                "attempt": attempt,
+                "status": status,
+                "summary": summary,
+                "evidence": evidence,
+            }),
+        }]))
+    };
+
+    match marker.as_str() {
+        "report-blocked" => {
+            return report(
+                "mock-report-blocked",
+                attempt,
+                "blocked",
+                "I cannot tell which of two behaviours the request wants; it needs a decision."
+                    .into(),
+                vec![],
+            )
+        }
+        "no-report" => {
+            return Reply::Spoke(Draft {
+                summary: "Finished without reporting.".into(),
+                body: "I looked into it and stopped here. (The mock model was asked never to \
+                       report: scenario no-report.)"
+                    .into(),
+            })
+        }
+        "report-stale" if since.is_empty() => {
+            return report(
+                "mock-report-stale",
+                attempt + 7,
+                "done",
+                "A report for an attempt that is not this one.".into(),
+                vec![],
+            )
+        }
+        _ => {}
+    }
+
+    if !since.iter().any(|d| d.tool != "report_stage") {
+        let act = if building {
+            let file = format!(".factory-demo/{item}.md");
+            Act {
+                id: "mock-build-1".to_string(),
+                tool: "bash".to_string(),
+                input: serde_json::json!({
+                    "op": "run",
+                    "cmd": format!(
+                        "mkdir -p .factory-demo && printf '%s\\n' 'Work for {item}, attempt {attempt}.' > {file} && cat {file}"
+                    ),
+                    "wait_seconds": 30,
+                }),
+            }
+        } else {
+            Act {
+                id: "mock-think-1".to_string(),
+                tool: "think".to_string(),
+                input: serde_json::json!({
+                    "thoughts": format!("Working through {header} before reporting.")
+                }),
+            }
+        };
+        return Reply::Acts(Acts::plain(vec![act]));
+    }
+
+    let evidence = since
+        .iter()
+        .filter(|d| d.tool != "report_stage")
+        .map(|d| {
+            format!(
+                "{}: {}",
+                d.tool,
+                d.report().lines().next().unwrap_or("").trim()
+            )
+        })
+        .collect();
+    report(
+        "mock-report-1",
+        attempt,
+        "done",
+        format!(
+            "{} done for {item} (attempt {attempt}). Drafted by the mock model; no real \
+             work was judged.",
+            header
+                .split(" -- ")
+                .nth(1)
+                .and_then(|t| t.split(',').next())
+                .unwrap_or("Stage")
+        ),
+        evidence,
+    )
 }
 
 /// The last thing the user *asked for*, which is what a scenario is chosen from.

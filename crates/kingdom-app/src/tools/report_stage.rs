@@ -1,0 +1,135 @@
+//! Handing a stage's result back to the factory.
+//!
+//! The sibling of `propose_plan` and `submit_review` for a run the factory
+//! manages: it ends the turn, and what it carries is read by the engine rather
+//! than by the user. Only offered to a managed run -- see `turn::converse`.
+//!
+//! The report is checked against what the engine is waiting for (stage and
+//! attempt) before it is kept, so a report from an earlier attempt, or a
+//! second report in one turn, cannot move the work on twice.
+
+use super::{Refusal, Sandbox, Tool};
+use kingdom_core::{ReportStatus, ToolOutcome};
+use serde_json::{json, Value};
+
+pub const REPORTED: &str = "Report received. Your turn ends here; the factory moves the work on.";
+
+pub struct ReportStage;
+
+#[async_trait::async_trait]
+impl Tool for ReportStage {
+    fn name(&self) -> &'static str {
+        "report_stage"
+    }
+
+    fn description(&self) -> String {
+        "Report the result of the stage you were given, and end your turn. Pass the \
+         `attempt` number from your instructions, `status` `done` when the stage's job is \
+         finished or `blocked` when you cannot finish it without help, a short `summary` \
+         of what you did or what is in the way, and `evidence`: the commands you ran and \
+         what they showed, or files you wrote. This must be the only tool call in the \
+         response."
+            .to_string()
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "attempt": { "type": "integer", "description": "The attempt number you were given." },
+                "status": { "type": "string", "enum": ["done", "blocked"] },
+                "summary": { "type": "string", "description": "What you did, or what is in the way." },
+                "evidence": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Commands run and their results, or files written."
+                }
+            },
+            "required": ["attempt", "status", "summary"]
+        })
+    }
+
+    async fn run(&self, input: Value, shop: &Sandbox) -> ToolOutcome {
+        let report = match read(&input) {
+            Ok(r) => r,
+            Err(refusal) => return refusal.into(),
+        };
+        match crate::factory::engine::accept_report(shop.plan(), report) {
+            Ok(()) => ToolOutcome::done(REPORTED),
+            Err(why) => Refusal::Refused(why).into(),
+        }
+    }
+}
+
+/// A report as the agent gave it, before the stage it is for is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    pub attempt: u32,
+    pub status: ReportStatus,
+    pub summary: String,
+    pub evidence: Vec<String>,
+}
+
+fn read(input: &Value) -> Result<Report, Refusal> {
+    let bad = |detail: &str| Refusal::BadArguments {
+        tool: "report_stage".to_string(),
+        detail: detail.to_string(),
+    };
+    let attempt = input
+        .get("attempt")
+        .and_then(Value::as_u64)
+        .filter(|n| *n >= 1 && *n <= u32::MAX as u64)
+        .ok_or_else(|| bad("`attempt` must be the attempt number you were given"))?
+        as u32;
+    let status = match input.get("status").and_then(Value::as_str) {
+        Some("done") => ReportStatus::Done,
+        Some("blocked") => ReportStatus::Blocked,
+        _ => return Err(bad("`status` must be `done` or `blocked`")),
+    };
+    let summary = input
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if summary.is_empty() {
+        return Err(bad("`summary` must say what you did or what is in the way"));
+    }
+    let evidence = match input.get("evidence") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Some(_) => return Err(bad("`evidence` must be a list of strings")),
+    };
+    Ok(Report {
+        attempt,
+        status,
+        summary,
+        evidence,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_report_needs_an_attempt_a_status_and_a_summary() {
+        assert!(read(&json!({"status": "done", "summary": "x"})).is_err());
+        assert!(read(&json!({"attempt": 1, "status": "finished", "summary": "x"})).is_err());
+        assert!(read(&json!({"attempt": 1, "status": "done", "summary": "  "})).is_err());
+        let ok = read(&json!({
+            "attempt": 2, "status": "blocked", "summary": " no db ",
+            "evidence": ["psql: refused", ""]
+        }))
+        .unwrap();
+        assert_eq!(ok.attempt, 2);
+        assert_eq!(ok.status, ReportStatus::Blocked);
+        assert_eq!(ok.summary, "no db");
+        assert_eq!(ok.evidence, vec!["psql: refused".to_string()]);
+    }
+}

@@ -69,3 +69,100 @@
   .meta .age { margin-left: auto; }
 }
 .factory-page .floor-columns .station { min-height: 240px; }
+
+// ---------- work orders (M1) ----------
+
+.order-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+
+  textarea {
+    width: 100%;
+    resize: vertical;
+    font: inherit;
+    color: var(--text);
+    background: var(--panel-2, var(--panel));
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 8px 10px;
+  }
+  select {
+    font: inherit;
+    color: var(--text);
+    background: var(--panel-2, var(--panel));
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 4px 6px;
+  }
+}
+
+.factory-page .line.stations { margin-bottom: 14px; grid-auto-columns: minmax(132px, 1fr); }
+.factory-page .line.stations .station { min-height: 200px; }
+
+.finished-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+details.card.direct {
+  margin-top: 14px;
+  > summary {
+    cursor: pointer;
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    list-style: none;
+  }
+  > summary::-webkit-details-marker { display: none; }
+  > summary::before { content: "▸"; color: var(--faint); }
+  &[open] > summary::before { content: "▾"; }
+  &[open] > summary { margin-bottom: 12px; }
+}
+
+.traveler .request {
+  white-space: pre-wrap;
+  margin: 0 0 10px;
+}
+
+.evidence {
+  white-space: pre-wrap;
+  color: var(--muted);
+  border-left: 2px solid var(--line);
+  padding-left: 8px;
+  margin: 4px 0;
+}
+
+.check-log {
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  font-family: var(--mono, monospace);
+  font-size: 11px;
+  background: var(--panel-3, var(--panel));
+  border-radius: 6px;
+  padding: 8px;
+  margin: 4px 0 8px;
+}
+
+.verdict {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+
+  .verdict-note {
+    width: 100%;
+    resize: vertical;
+    font: inherit;
+    color: var(--text);
+    background: var(--panel-2, var(--panel));
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 8px 10px;
+  }
+}
+
+.item-actions { margin-bottom: 14px; }
+.card.logbook { margin-top: 14px; }

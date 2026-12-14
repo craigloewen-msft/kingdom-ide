@@ -348,19 +348,44 @@ pub async fn merge(
     // Working in place, there is nothing to merge -- the work is already in the
     // folder. Saying so plainly beats pretending to merge (a lie) or refusing
     // (a plan the user cannot close).
-    let Some(branch) = workspace
-        .branch
-        .as_deref()
-        .filter(|_| workspace.is_isolated())
-    else {
-        return Ok(Finish::Settled(Outcome::Merged {
+    match ready_to_land(city_root, workspace, message).await? {
+        Ready::Land => land(city_root, workspace).await,
+        Ready::InPlace(outcome) => Ok(Finish::Settled(outcome)),
+        Ready::Refused(why) => Ok(Finish::Refused(why)),
+        Ready::Diverged(why) => Ok(Finish::Diverged(why)),
+    }
+}
+
+/// Whether a plan's work can land, once it has been made one commit on top of
+/// its base -- the first half of [`merge`].
+///
+/// Split out so the factory can re-run its checks on exactly the commit that
+/// will land, between this and [`land`].
+pub enum Ready {
+    /// One commit on top of the base, which is checked out: [`land`] it.
+    Land,
+    /// Working in place: there is nothing to land, it is already there.
+    InPlace(Outcome),
+    Refused(String),
+    Diverged(String),
+}
+
+/// Squashes an isolated plan's work onto the tip of its base, and checks the
+/// base is what the project has checked out. Changes nothing in the project.
+pub async fn ready_to_land(
+    city_root: &Path,
+    workspace: &Workspace,
+    message: &str,
+) -> Result<Ready, WorktreeError> {
+    if workspace.branch.is_none() || !workspace.is_isolated() {
+        return Ok(Ready::InPlace(Outcome::Merged {
             commit: head_of(city_root).await.unwrap_or_default(),
             into: "this folder".to_string(),
         }));
-    };
+    }
 
     let Some(base) = workspace.base.as_deref() else {
-        return Ok(Finish::Refused(
+        return Ok(Ready::Refused(
             "This plan does not record which branch it was cut from, so there is \
              nowhere certain to merge it. Merge it by hand."
                 .to_string(),
@@ -375,7 +400,7 @@ pub async fn merge(
         .trim()
         .to_string();
     if on != base {
-        return Ok(Finish::Refused(format!(
+        return Ok(Ready::Refused(format!(
             "This plan was cut from {base}, but {} has {on} checked out. \
              Switch back to {base} and try again.",
             city_root.file_name().unwrap_or_default().to_string_lossy(),
@@ -384,8 +409,21 @@ pub async fn merge(
 
     let worktree = PathBuf::from(&workspace.path);
     if let Squash::Diverged(why) = squash_onto(&worktree, base, message).await? {
-        return Ok(Finish::Diverged(why));
+        return Ok(Ready::Diverged(why));
     }
+    Ok(Ready::Land)
+}
+
+/// Moves the base forward to a plan's work, which [`ready_to_land`] has just
+/// made ready, and removes the plan's worktree and branch -- the second half
+/// of [`merge`].
+pub async fn land(city_root: &Path, workspace: &Workspace) -> Result<Finish, WorktreeError> {
+    let (Some(branch), Some(base)) = (workspace.branch.as_deref(), workspace.base.as_deref())
+    else {
+        return Ok(Finish::Refused(
+            "This plan has no branch and base to land.".to_string(),
+        ));
+    };
 
     // Only ever a fast-forward: the plan's branch is now one commit on top of
     // `base`. git still refuses if the King's own uncommitted edits are in the
