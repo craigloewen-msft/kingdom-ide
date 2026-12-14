@@ -309,17 +309,21 @@ mod tests {
         assert!(!rows().iter().any(|r| r.resource == port(p)));
 
         drop(listener);
-        let held = acquire(
+        let after = acquire(
             &port(p),
             LeaseMode::Exclusive,
             "WO-test-outside",
-            Some(Duration::from_millis(300)),
+            Some(Duration::from_secs(2)),
             || true,
             |_| {},
         )
-        .await
-        .unwrap();
-        drop(held);
+        .await;
+        // Once let go it is granted -- unless a test running alongside was
+        // handed the same ephemeral port meanwhile, which is still "taken".
+        match after {
+            Ok(held) => drop(held),
+            Err(why) => assert!(why.contains(OUTSIDE) && port_taken(p), "{why}"),
+        }
     }
 
     #[tokio::test]

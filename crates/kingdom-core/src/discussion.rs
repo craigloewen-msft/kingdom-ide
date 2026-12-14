@@ -132,6 +132,38 @@ impl Discussion {
             )
             .collect();
         let fresh = |id: &str| !seen.contains(id);
+        // Bodies as last read, so a comment edited on GitHub since is seen.
+        let mut bodies: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        for c in older
+            .comments
+            .iter()
+            .chain(older.threads.iter().flat_map(|t| t.comments.iter()))
+        {
+            bodies.insert(&c.id, &c.body);
+        }
+        for r in &older.reviews {
+            bodies.insert(&r.id, &r.body);
+        }
+        let changed =
+            |id: &str, body: &str| bodies.get(id).is_some_and(|old| old.trim() != body.trim());
+        let mut edited: Vec<ThreadComment> = self
+            .comments
+            .iter()
+            .chain(self.threads.iter().flat_map(|t| t.comments.iter()))
+            .filter(|c| changed(&c.id, &c.body))
+            .cloned()
+            .collect();
+        edited.extend(
+            self.reviews
+                .iter()
+                .filter(|r| changed(&r.id, &r.body))
+                .map(|r| ThreadComment {
+                    id: r.id.clone(),
+                    author: r.author.clone(),
+                    body: r.body.clone(),
+                    created_at: r.created_at.clone(),
+                }),
+        );
 
         let comments = self
             .comments
@@ -147,6 +179,7 @@ impl Discussion {
             .collect();
         let mut threads = Vec::new();
         let mut resolved = Vec::new();
+        let mut reopened = Vec::new();
         for thread in &self.threads {
             let new: Vec<ThreadComment> = thread
                 .comments
@@ -164,6 +197,9 @@ impl Discussion {
             if thread.resolved && before.is_some_and(|b| !b.resolved) {
                 resolved.push(thread.location());
             }
+            if !thread.resolved && before.is_some_and(|b| b.resolved) {
+                reopened.push(thread.location());
+            }
         }
         let head_moved = !older.head_sha.is_empty()
             && !self.head_sha.is_empty()
@@ -173,6 +209,8 @@ impl Discussion {
             reviews,
             threads,
             resolved,
+            reopened,
+            edited,
             head_moved: head_moved.then(|| (older.head_sha.clone(), self.head_sha.clone())),
         }
     }
@@ -209,6 +247,11 @@ pub struct DiscussionDelta {
     pub threads: Vec<ThreadUpdate>,
     /// Locations of threads resolved since.
     pub resolved: Vec<String>,
+    /// Locations of threads unresolved again since.
+    pub reopened: Vec<String>,
+    /// Comments (and review bodies) already seen whose text was edited since,
+    /// as they read now.
+    pub edited: Vec<ThreadComment>,
     /// `(old, new)` tip, when somebody pushed.
     pub head_moved: Option<(String, String)>,
 }
@@ -219,6 +262,8 @@ impl DiscussionDelta {
             && self.reviews.is_empty()
             && self.threads.is_empty()
             && self.resolved.is_empty()
+            && self.reopened.is_empty()
+            && self.edited.is_empty()
             && self.head_moved.is_none()
     }
 
@@ -258,6 +303,18 @@ impl DiscussionDelta {
             out.push_str("\n## Threads resolved since\n");
             for at in &self.resolved {
                 out.push_str(&format!("- `{at}`\n"));
+            }
+        }
+        if !self.reopened.is_empty() {
+            out.push_str("\n## Threads reopened since\n");
+            for at in &self.reopened {
+                out.push_str(&format!("- `{at}`\n"));
+            }
+        }
+        if !self.edited.is_empty() {
+            out.push_str("\n## Comments edited since you read them\n");
+            for c in &self.edited {
+                push_comment(&mut out, c, " (edited)");
             }
         }
         out.push_str(
@@ -499,5 +556,23 @@ mod tests {
         assert!(text.contains("New commits were pushed"));
         assert!(text.contains("**@eve** approved"));
         assert!(text.contains("submit_review"));
+    }
+
+    #[test]
+    fn edited_comments_and_reopened_threads_are_seen() {
+        let mut older = base();
+        older.threads[0].resolved = true;
+        let mut now = older.clone();
+        now.threads[0].resolved = false;
+        now.threads[0].comments[0].body = "Off by two, actually".into();
+        let delta = now.new_since(&older);
+        assert!(!delta.is_empty());
+        assert_eq!(delta.reopened, vec!["src/a.rs:12".to_string()]);
+        assert_eq!(delta.edited.len(), 1);
+        assert!(delta.threads.is_empty(), "an edit is not a new reply");
+        let text = delta.brief();
+        assert!(text.contains("Comments edited since"));
+        assert!(text.contains("(edited):\n> Off by two, actually"));
+        assert!(text.contains("Threads reopened since"));
     }
 }
