@@ -80,8 +80,11 @@ crates/
       store.rs      items/WO-n.json and events.jsonl in the profile
       lines.rs      Lines from .factory/lines/*.toml, ~/.factory/lines/,
                     then the built-ins
-    factory_api.rs  The work-item server fns the floor, order and QC
-                    screens use                          (both targets)
+      intake.rs     Requests: sources from ~/.factory/sources.toml polled
+                    through gh, a one-shot triage call per request, and
+                    dispatch onto a line (or "needs you")
+    factory_api.rs  The work-item and intake server fns the floor, order,
+                    intake and QC screens use            (both targets)
     events.rs       Publishing a plan's changes to its watchers, and a digest
                     of every plan to the rail                 (ssr)
     watch.rs        The chamber's push socket, and the rail's
@@ -133,8 +136,8 @@ crates/
 
     app.rs          Shell, routes, shared UI state
     components/     factory/ (the shell: brand, top bar with the project
-                    filter, left nav; the floor; badges; placeholders for
-                    screens not yet built), prompt_bar.rs, conversation.rs
+                    filter, left nav; the floor; intake; QC; badges;
+                    placeholders for screens not yet built), prompt_bar.rs, conversation.rs
                     (a work order's page),
                     pull_requests.rs (`/pulls`: open pull requests and asking
                     for a review), review_report.rs (the findings card),
@@ -611,11 +614,13 @@ he opened:
 ~/.factory/
   settings.json                  durable IDE settings: last kingdom, model, effort, isolation
   services.toml                  shared resources the King keeps for every project
+  sources.toml                   where requests come from, and the triage model
   kingdoms/<key>/
     kingdom.json                 which root this folder is for
     plans/<plan-id>.json         one document per plan
     plans/<id>--<slug>.md        the plan itself, filed when its worktree goes
     items/WO-n.json              one document per work item
+    requests/RQ-n.json           one document per request intake took in
     events.jsonl                 every item transition, appended
     evidence/WO-n/               check logs, kept after the worktree goes
     archive/<plan-id>.patch      the work an archived plan set aside

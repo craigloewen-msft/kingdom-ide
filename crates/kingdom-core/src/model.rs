@@ -42,6 +42,9 @@ pub struct Kingdom {
     /// run working on it change together.
     #[serde(default)]
     pub items: Vec<crate::work::WorkItem>,
+    /// Every request intake has received, oldest first.
+    #[serde(default)]
+    pub requests: Vec<crate::intake::Request>,
 }
 
 impl Kingdom {
@@ -54,7 +57,12 @@ impl Kingdom {
             plans: Vec::new(),
             sandbox: false,
             items: Vec::new(),
+            requests: Vec::new(),
         }
+    }
+
+    pub fn request(&self, id: &crate::intake::RequestId) -> Option<&crate::intake::Request> {
+        self.requests.iter().find(|r| &r.id == id)
     }
 
     pub fn item(&self, id: &crate::work::WorkItemId) -> Option<&crate::work::WorkItem> {
@@ -4540,6 +4548,7 @@ mod transcript_tests {
             plans: vec![parent.clone(), first, second, later],
             sandbox: false,
             items: Vec::new(),
+            requests: Vec::new(),
         };
 
         assert_eq!(

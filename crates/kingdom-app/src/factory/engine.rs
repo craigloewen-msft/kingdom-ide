@@ -92,6 +92,7 @@ pub fn item(id: &WorkItemId) -> Option<WorkItem> {
 
 /// One pass: dispatch what can be, and pick up anything orphaned.
 pub fn tick() {
+    super::intake::tick();
     let (root, items): (String, Vec<WorkItem>) = match lock() {
         Ok(k) => (k.root.clone(), k.items.clone()),
         Err(_) => return,
@@ -341,6 +342,18 @@ pub fn create(
     request: &str,
     line: kingdom_core::Pipeline,
 ) -> Result<WorkItem, String> {
+    create_with(project, request, line, |_| {})
+}
+
+/// [`create`], with `shape` setting what the order carries beyond its text
+/// -- its risk, its size, where it came from -- before it enters the line, so
+/// the line's first decision already sees them.
+pub fn create_with(
+    project: &CityId,
+    request: &str,
+    line: kingdom_core::Pipeline,
+    shape: impl FnOnce(&mut WorkItem),
+) -> Result<WorkItem, String> {
     let request = request.trim();
     if request.is_empty() {
         return Err("A request cannot be empty.".into());
@@ -360,6 +373,7 @@ pub fn create(
             line,
             at,
         );
+        shape(&mut item);
         let policy = Policy::for_item(&item);
         flow::enter(&mut item, 0, &policy, at);
         store::save(&root, &item).map_err(|e| format!("Could not record the order: {e}"))?;

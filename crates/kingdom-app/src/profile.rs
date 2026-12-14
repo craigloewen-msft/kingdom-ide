@@ -309,6 +309,10 @@ pub struct Settings {
     /// every project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// The intake switch is off: sources are not polled and nothing triaged
+    /// is dispatched until it is switched back on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub intake_paused: bool,
 }
 
 fn settings_path() -> PathBuf {

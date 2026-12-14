@@ -4,21 +4,50 @@
 //! reason is shown with it, and so is everything that made it uncertain. The
 //! user accepts, sends back with a note, or scraps; the line does the rest.
 
+use super::intake::risk_class;
 use super::items::{check_tally, filtered};
+use super::order::absorb;
 use super::order::VerdictBar;
 use super::project_href;
 use crate::app::KingdomState;
-use kingdom_core::{ItemState, WorkItem, WorkItemId};
+use crate::components::ReviewReport;
+use kingdom_core::{
+    work::qc_order, ItemState, PlanId, ReviewComment, ReviewEvent, Verdict, WorkItem, WorkItemId,
+};
 use leptos::prelude::*;
 
 #[component]
 pub fn QcInbox() -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let waiting = Memo::new(move |_| {
-        filtered(state)
+        let mut waiting = filtered(state)
             .into_iter()
             .filter(|i| matches!(i.state, ItemState::Waiting(_)))
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        waiting.sort_by(qc_order);
+        waiting
+    });
+    let batch = Memo::new(move |_| {
+        waiting.with(|w| {
+            w.iter()
+                .filter(|i| i.batch_acceptable())
+                .map(|i| i.id.to_string())
+                .collect::<Vec<_>>()
+        })
+    });
+    let accept_batch = Action::new(move |ids: &Vec<String>| {
+        let ids = ids.clone();
+        async move {
+            match crate::factory_api::accept_batch(ids).await {
+                Ok(_) => {
+                    state.error.set(None);
+                    if let Ok(items) = crate::factory_api::list_items().await {
+                        state.items.set(items);
+                    }
+                }
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+        }
     });
     let (chosen, set_chosen) = signal(None::<WorkItemId>);
     // The chosen item, or the first waiting one: judging one moves it on, and
@@ -54,7 +83,8 @@ pub fn QcInbox() -> impl IntoView {
                         <span class="dot blue"></span>
                         <div>
                             <div>
-                                <span class="faint tiny">{i.id.to_string()}" "</span>
+                                <span class=risk_class(i.risk)>{i.risk.label()}</span>
+                                <span class="faint tiny">{" "}{i.id.to_string()}" "</span>
                                 {i.title.clone()}
                             </div>
                             <div class="small muted">{why}</div>
@@ -72,8 +102,23 @@ pub fn QcInbox() -> impl IntoView {
                     <h1>"Quality control"</h1>
                     <p>
                         "Finished work its line says needs a person, with the reason it needs one. \
-                         Accept it and it ships; send it back with a note and the line reworks it."
+                         Accept it and it ships; send it back with a note and the line reworks it. \
+                         Riskiest first."
                     </p>
+                </div>
+                <div class="actions">
+                    <Show when=move || !batch.with(|b| b.is_empty())>
+                        <button
+                            class="btn good"
+                            title="Every item here that is LOW risk, passed every check and raised no doubt"
+                            disabled=move || accept_batch.pending().get()
+                            on:click=move |_| {
+                                accept_batch.dispatch(batch.get_untracked());
+                            }
+                        >
+                            {move || format!("Accept all LOW + green ({})", batch.with(Vec::len))}
+                        </button>
+                    </Show>
                 </div>
             </div>
             <Show
@@ -125,7 +170,14 @@ fn QcDetail(item: WorkItem) -> impl IntoView {
         _ => String::new(),
     };
     let summary = item.delivered().map(str::to_string);
+    let reasons = item.risk_reasons.clone();
+    let external = item.external.clone();
     let id_signal = Signal::derive(move || id.clone());
+    let reviewed = item.run.clone().filter(|run| {
+        state
+            .kingdom
+            .with(|k| k.plan(run).is_some_and(|p| p.pr_review.is_some()))
+    });
 
     view! {
         <div class="card">
@@ -134,7 +186,29 @@ fn QcDetail(item: WorkItem) -> impl IntoView {
                 <a class="btn sm right" href=href>"Open work order"</a>
             </div>
             <div class="callout blue small">{why}</div>
+            {reviewed.map(|run| view! { <ReviewPacket item=id_signal run=run/> })}
             <dl class="kv">
+                <dt>"Risk"</dt>
+                <dd>
+                    <span class=risk_class(item.risk)>{item.risk.label()}</span>
+                    {(!reasons.is_empty())
+                        .then(|| {
+                            view! {
+                                <ul class="small">
+                                    {reasons.iter().map(|r| view! { <li>{r.clone()}</li> }).collect_view()}
+                                </ul>
+                            }
+                        })}
+                </dd>
+                {external
+                    .map(|e| {
+                        view! {
+                            <dt>"From"</dt>
+                            <dd>
+                                <a href=e.url target="_blank" rel="noopener">{e.key}</a>
+                            </dd>
+                        }
+                    })}
                 <dt>"Request"</dt>
                 <dd class="request">{item.request.clone()}</dd>
                 {summary.map(|s| view! { <dt>"Delivered"</dt><dd>{s}</dd> })}
@@ -200,5 +274,116 @@ fn QcDetail(item: WorkItem) -> impl IntoView {
             </dl>
             <VerdictBar id=id_signal/>
         </div>
+    }
+}
+
+/// A pull-request review waiting at QC: the findings, ready to file on GitHub
+/// or to turn into a fix. Filing, fixing or closing it is the user's verdict,
+/// so each also accepts the item.
+#[component]
+fn ReviewPacket(item: Signal<String>, run: PlanId) -> impl IntoView {
+    let state = expect_context::<KingdomState>();
+    let navigate = leptos_router::hooks::use_navigate();
+    let run = StoredValue::new(run);
+    let found = move || {
+        state.kingdom.with(|k| {
+            k.plan(&run.get_value()).and_then(|p| {
+                Some((
+                    p.pr_review.clone()?,
+                    p.workspace.mode.pull_request()?.clone(),
+                ))
+            })
+        })
+    };
+
+    let accept = move || async move {
+        match crate::factory_api::qc_verdict(item.get_untracked(), Verdict::Accept).await {
+            Ok(i) => absorb(state, i),
+            Err(e) => state.error.set(Some(e.to_string())),
+        }
+    };
+    let post = Action::new(
+        move |(comments, event): &(Vec<ReviewComment>, ReviewEvent)| {
+            let (comments, event) = (comments.clone(), *event);
+            async move {
+                match crate::api::post_review_comments(run.get_value().to_string(), comments, event)
+                    .await
+                {
+                    Ok(_) => accept().await,
+                    Err(e) => state.error.set(Some(e.to_string())),
+                }
+            }
+        },
+    );
+    let close = Action::new(move |(): &()| accept());
+    let (stale, set_stale) = signal(false);
+    let refresh = Action::new(move |(): &()| async move {
+        match crate::api::refresh_discussion(run.get_value().to_string()).await {
+            Ok((plan, wants_draft)) => {
+                state.kingdom.update(|k| k.insert(plan));
+                set_stale.set(wants_draft);
+            }
+            Err(e) => state.error.set(Some(e.to_string())),
+        }
+    });
+    let discussion = Memo::new(move |_| {
+        state.kingdom.with(|k| {
+            k.plan(&run.get_value())
+                .map(|p| (p.pr_discussion.clone(), p.pr_discussion_new.clone()))
+        })
+    });
+    let fix = Action::new(move |(): &()| {
+        let navigate = navigate.clone();
+        async move {
+            match crate::api::begin_fix(run.get_value().to_string()).await {
+                Ok(plan) => {
+                    accept().await;
+                    navigate(&format!("/plan/{}", plan.id), Default::default());
+                }
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+        }
+    });
+
+    move || {
+        found().map(|(review, pull)| {
+            view! {
+                <div class="review-packet">
+                    <ReviewReport
+                        review=review
+                        pull=pull
+                        on_fix=Callback::new(move |()| {
+                            fix.dispatch(());
+                        })
+                        fixing=fix.pending()
+                        on_post=Callback::new(move |(c, e)| {
+                            post.dispatch((c, e));
+                        })
+                        on_archive=Callback::new(move |()| {
+                            close.dispatch(());
+                        })
+                        posting=Signal::derive(move || post.pending().get() || close.pending().get())
+                        discussion=Signal::derive(move || discussion.get().and_then(|d| d.0))
+                        new_ids=Signal::derive(move || discussion.get().map(|d| d.1).unwrap_or_default())
+                        on_refresh=Callback::new(move |()| {
+                            refresh.dispatch(());
+                        })
+                        refreshing=refresh.pending()
+                    />
+                    <Show when=move || stale.get()>
+                        <div class="callout amber small">
+                            "The pull request moved since this review. Open its conversation to \
+                             have the findings revised before you file them."
+                        </div>
+                    </Show>
+                    <a
+                        class="small"
+                        href=move || format!("/plan/{}", run.get_value())
+                    >
+                        "Open the review's conversation"
+                    </a>
+                </div>
+            }
+        })
     }
 }

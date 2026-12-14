@@ -22,6 +22,7 @@
 pub mod discussion;
 pub mod flow;
 pub mod ids;
+pub mod intake;
 pub mod mockdata;
 pub mod model;
 pub mod naming;
@@ -30,6 +31,7 @@ pub mod pipeline;
 pub mod proposal;
 pub mod pull_request;
 pub mod review;
+pub mod risk;
 pub mod sample;
 pub mod services;
 pub mod work;
@@ -38,6 +40,10 @@ pub use discussion::{
     discussion_brief, Discussion, DiscussionDelta, ReviewThread, SubmittedReview, ThreadComment,
 };
 pub use ids::*;
+pub use intake::{
+    Decision, External, IntakeOverview, Request, RequestId, RequestState, SourceCard, SourceKind,
+    SourceSpec, SourcesFile, TriageReport, Trust,
+};
 pub use model::*;
 pub use permissions::*;
 pub use pipeline::{

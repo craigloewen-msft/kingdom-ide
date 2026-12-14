@@ -14,7 +14,7 @@ use leptos::prelude::*;
 #[cfg(feature = "hydrate")]
 const POLL_MS: u64 = 2_000;
 
-/// Keeps `state.items` current for as long as the shell is mounted.
+/// Keeps `state.items` and `state.requests` current for as long as the shell is mounted.
 pub(crate) fn watch_items(state: KingdomState) {
     #[cfg(feature = "hydrate")]
     {
@@ -23,6 +23,14 @@ pub(crate) fn watch_items(state: KingdomState) {
                 if let Ok(items) = crate::factory_api::list_items().await {
                     if state.items.with_untracked(|now| now != &items) {
                         state.items.set(items);
+                    }
+                }
+                if let Ok((requests, on)) = crate::factory_api::list_requests().await {
+                    if state.requests.with_untracked(|now| now != &requests) {
+                        state.requests.set(requests);
+                    }
+                    if state.intake_on.get_untracked() != on {
+                        state.intake_on.set(on);
                     }
                 }
             });

@@ -254,9 +254,9 @@ fn station_blurb(kind: StageKind) -> &'static str {
 
 /// Files a request on a line.
 ///
-/// "Automatic" leaves the line to the factory -- for now that is the bug-fix
-/// line; intake's triage chooses once it exists. Lines that work on a pull
-/// request are not offered: they start from the pull requests screen.
+/// "Automatic" leaves the line to intake's triage: the order is filed as a
+/// request, and the user lands on it in the intake screen. Lines that work on
+/// a pull request are not offered: they start from a review request.
 #[component]
 fn OrderComposer() -> impl IntoView {
     let state = expect_context::<KingdomState>();
@@ -293,8 +293,22 @@ fn OrderComposer() -> impl IntoView {
         let (project, request, line) = (project.to_string(), request.clone(), line.clone());
         let navigate = navigate.clone();
         async move {
-            let line = (!line.is_empty()).then_some(line);
-            match crate::factory_api::create_work_item(project, request, line).await {
+            if line.is_empty() {
+                match crate::factory_api::submit_request(project, request).await {
+                    Ok(r) => {
+                        set_request.set(String::new());
+                        state.error.set(None);
+                        let href = project_href(
+                            &format!("/intake?request={}", r.id.as_str()),
+                            state.project.get_untracked().as_ref(),
+                        );
+                        navigate(&href, Default::default());
+                    }
+                    Err(e) => state.error.set(Some(e.to_string())),
+                }
+                return;
+            }
+            match crate::factory_api::create_work_item(project, request, Some(line)).await {
                 Ok(item) => {
                     set_request.set(String::new());
                     state.error.set(None);
@@ -370,7 +384,7 @@ fn OrderComposer() -> impl IntoView {
                     prop:value=move || line.get()
                     on:change=move |ev| set_line.set(event_target_value(&ev))
                 >
-                    <option value="">"Automatic"</option>
+                    <option value="">"Automatic (triage chooses)"</option>
                     <Suspense>
                         {move || {
                             lines

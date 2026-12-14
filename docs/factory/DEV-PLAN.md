@@ -210,6 +210,40 @@ the browser. Where it differs from the steps above:
 report → auto-dispatched → QC. A review request arrives as WO-n on the PR
 review line.
 
+**Status:** done. `factory::tests` takes a trusted issue through triage to its
+line on its own, holds an untrusted one (with a prompt-injection body and a
+duplicate) until the user confirms and then runs it HIGH, and reviews a pull
+request on the `pr-review` line from a fake `gh` with a bare origin. The same
+flows were driven in the browser against a fake `gh`. Where it differs from
+the steps above:
+
+- Sources are a `SourceKind` enum with one poll function each, not a trait.
+  They are configured in `~/.factory/sources.toml` and polled every 5 minutes
+  (`poll_seconds`, at least 30) or on "Poll now".
+- Triage is one tool-less JSON call (`TriageReport::from_reply`), not an agent
+  run: it needs no tools and is cheaper. Review requests skip the model: they
+  always go to `pr-review` as S/LOW.
+- Switching intake off stops polling and dispatch, not triage; cleared
+  requests wait as **Ready**. An order the user types is dispatched either
+  way, and "Automatic" in the composer now means "triage chooses the line".
+- Untrusted requests start on their own only on lines that do not build. On a
+  line that builds, the user confirms, and the item is HIGH, so it always
+  stops at QC.
+- Duplicates only point at older requests or unsettled items, so two arrivals
+  triaged together never name each other. There is no merge action: a
+  duplicate is settled as **Duplicate of X**.
+- The drafted reply is shown; nothing posts it.
+- `begin_review` is not reused: the Review stage is an ordinary managed run with
+  `Permissions::Review` on the PR's worktree, and it may call `submit_review`.
+  QC shows the findings card. **Post** files the review and accepts the item;
+  **Fix these findings** opens a fix plan through `begin_fix` (not yet a Fix-PR
+  work item) and accepts the item. `/pulls` stays for ad-hoc reviews.
+- Risk is `risk::assess` on size and untrusted work, combined with triage's
+  risk (the higher wins). Diff signals (paths, tests weakened, dependencies)
+  are inputs to the same function, filled by M3.5's guards. QC sorts by risk
+  and then age. **Accept all LOW + green** takes only items with every check
+  passed and no doubts.
+
 ---
 
 ## M3: Verification you can trust, andon, leases

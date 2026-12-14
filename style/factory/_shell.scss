@@ -92,3 +92,5 @@ main { grid-area: main; overflow: auto; padding: 20px 24px 120px; }
 // While a pane is being dragged, the pointer sweeps across the page; without
 // this it drags a text selection along with it.
 body.resizing { user-select: none; cursor: col-resize; }
+.topbar .intake-switch { background: none; border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; cursor: pointer; font: inherit; }
+.topbar .intake-switch.off { color: var(--amber); border-color: currentColor; }

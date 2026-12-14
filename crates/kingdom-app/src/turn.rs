@@ -332,12 +332,15 @@ pub(crate) async fn converse(
         // one waiting on it to read a proposal, findings or a question: when it
         // is stuck it reports `blocked`, and the item stops on the line. Every
         // other plan never sees `report_stage`.
+        // The exception is a review stage: its findings are what QC posts, so
+        // it hands them back with `submit_review` and then reports.
         tools.retain(|t| {
             if managed {
-                !matches!(
-                    t.name.as_str(),
-                    "propose_plan" | "submit_review" | "ask_user_question"
-                )
+                match t.name.as_str() {
+                    "propose_plan" | "ask_user_question" => false,
+                    "submit_review" => permissions == kingdom_core::Permissions::Review,
+                    _ => true,
+                }
             } else {
                 t.name != "report_stage"
             }
@@ -691,9 +694,13 @@ pub(crate) async fn converse(
                             if output == crate::tools::submit_review::SUBMITTED);
                         if let (Some(f), true) = (found.clone(), handed_back) {
                             p.submit_review(f.title, f.body, f.recommendation, f.comments);
-                            p.working_on = None;
-                            p.status = kingdom_core::PlanStatus::AwaitingReview;
-                            proposed = Some(p.clone());
+                            // A factory review goes on to report its stage;
+                            // the findings wait for QC.
+                            if p.managed_by.is_none() {
+                                p.working_on = None;
+                                p.status = kingdom_core::PlanStatus::AwaitingReview;
+                                proposed = Some(p.clone());
+                            }
                         }
 
                         // A factory stage reported ends the turn too. The

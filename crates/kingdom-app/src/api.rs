@@ -424,6 +424,7 @@ pub(crate) fn assemble(
         sandbox: crate::mock::is_proving_ground(root),
         // Work items, like plans, are history disk cannot tell us again.
         items: crate::factory::store::load(root),
+        requests: crate::factory::intake::load(root),
     };
 
     *lock()? = kingdom.clone();

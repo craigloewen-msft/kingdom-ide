@@ -133,9 +133,12 @@ setting still reads its older `KINGDOM_*` name (`profile::env`):
 ~/.factory/
   settings.json                durable settings: last folder, model, effort, isolation, project filter
   services.toml                shared resources the user keeps for every project
+  sources.toml                 where requests come from, and the triage model
   kingdoms/<key>/
     kingdom.json               which root this folder is for
     plans/<plan-id>.json       one document per plan
+    items/WO-n.json            one document per work item
+    requests/RQ-n.json         one document per request intake took in
     plans/<id>--<slug>.md      the plan itself, filed when its worktree goes
     archive/<plan-id>.patch    the work an archived plan set aside
   realms/<name>/               the proving grounds

@@ -1,0 +1,737 @@
+//! Intake: requests arriving, being triaged, and going onto lines.
+//!
+//! A request comes from a source -- a GitHub issue query, the pull requests
+//! whose review was asked of the user, or an order typed into the factory --
+//! and is kept, one JSON file each, beside the items. Triage is one tool-less
+//! model call that answers with a [`TriageReport`]; `kingdom_core::intake::
+//! decide` then says whether the request goes straight to its line or waits
+//! for the user. Nothing here changes code or writes to GitHub: the most a
+//! request can do is become a work item, and only on a line the factory has.
+//!
+//! The intake switch (`Settings::intake_paused`) stops polling and dispatch,
+//! not triage: switched off, cleared requests from sources wait as `Ready`.
+//! An order the user typed is dispatched whatever the switch says.
+
+use super::{engine, lines};
+use crate::api::lock;
+use crate::github;
+use crate::llm::{Brief, Budget, CityBrief, Reply, SystemPrompt};
+use kingdom_core::intake::{decide, Decision};
+use kingdom_core::risk::{assess, RiskSignals};
+use kingdom_core::{
+    CityId, External, IntakeOverview, ModelChoice, Pipeline, Request, RequestId, RequestState,
+    Size, SourceCard, SourceKind, SourceSpec, SourcesFile, Speaker, Timestamp, TriageReport, Trust,
+    Turn, WorkItem,
+};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+/// How many requests are triaged at once.
+const MOST_TRIAGING: usize = 2;
+
+/// How often sources are polled when `sources.toml` does not say.
+const POLL_DEFAULT: Duration = Duration::from_secs(300);
+
+/// The fewest seconds between polls, whatever `sources.toml` says.
+const POLL_FLOOR: u64 = 30;
+
+/// The line an order with no other indication goes to.
+const DEFAULT_LINE: &str = "bug-fix";
+
+#[derive(Default)]
+struct Desk {
+    /// Requests being triaged now, by factory root.
+    triaging: HashSet<(String, RequestId)>,
+    /// Sources being polled now.
+    polling: bool,
+    last_poll: Option<Instant>,
+    /// What each source's last poll found, by source name.
+    polls: HashMap<String, PollStatus>,
+}
+
+#[derive(Default, Clone)]
+struct PollStatus {
+    at: Option<Timestamp>,
+    trouble: Option<String>,
+}
+
+fn desk() -> MutexGuard<'static, Desk> {
+    static DESK: OnceLock<Mutex<Desk>> = OnceLock::new();
+    DESK.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+// ---------------------------------------------------------------- storage --
+
+fn requests_dir(root: &Path) -> PathBuf {
+    crate::profile::kingdom_dir(root).join("requests")
+}
+
+pub fn save(root: &Path, request: &Request) -> std::io::Result<()> {
+    let dir = requests_dir(root);
+    std::fs::create_dir_all(&dir)?;
+    let body = serde_json::to_vec_pretty(request)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let tmp = dir.join(format!(".{}.tmp", request.id.as_str()));
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, dir.join(format!("{}.json", request.id.as_str())))
+}
+
+/// Every request recorded for the factory at `root`, oldest first.
+pub fn load(root: &Path) -> Vec<Request> {
+    let Ok(entries) = std::fs::read_dir(requests_dir(root)) else {
+        return Vec::new();
+    };
+    let mut requests: Vec<Request> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(|p| {
+            let text = std::fs::read_to_string(&p).ok()?;
+            match serde_json::from_str::<Request>(&text) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    leptos::logging::warn!("skipping unreadable request {}: {e}", p.display());
+                    None
+                }
+            }
+        })
+        .collect();
+    requests.sort_by_key(Request::number);
+    requests
+}
+
+fn next_number(requests: &[Request]) -> u64 {
+    requests.iter().map(Request::number).max().unwrap_or(0) + 1
+}
+
+/// Changes one request under the lock, saves it, and returns it.
+fn change(id: &RequestId, f: impl FnOnce(&mut Request)) -> Result<Request, String> {
+    let mut k = lock().map_err(|e| e.to_string())?;
+    let root = PathBuf::from(&k.root);
+    let request = k
+        .requests
+        .iter_mut()
+        .find(|r| &r.id == id)
+        .ok_or_else(|| format!("{} is not in this factory.", id.as_str()))?;
+    f(request);
+    request.updated_at = Timestamp::now();
+    let saved = request.clone();
+    save(&root, &saved).map_err(|e| format!("Could not record {}: {e}", id.as_str()))?;
+    Ok(saved)
+}
+
+pub fn request(id: &RequestId) -> Option<Request> {
+    lock().ok()?.request(id).cloned()
+}
+
+// --------------------------------------------------------------- settings --
+
+pub fn sources_path() -> PathBuf {
+    crate::profile::home().join("sources.toml")
+}
+
+/// The user's `sources.toml`; no file is no sources.
+pub fn sources() -> Result<SourcesFile, String> {
+    match std::fs::read_to_string(sources_path()) {
+        Ok(text) => SourcesFile::parse(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SourcesFile::default()),
+        Err(e) => Err(format!("Could not read {}: {e}", sources_path().display())),
+    }
+}
+
+pub fn is_on() -> bool {
+    !crate::profile::settings().intake_paused
+}
+
+pub fn switch(on: bool) -> Result<(), String> {
+    let mut settings = crate::profile::settings();
+    settings.intake_paused = !on;
+    crate::profile::save_settings(&settings).map_err(|e| e.to_string())?;
+    if on {
+        desk().last_poll = None;
+        engine::nudge();
+    }
+    Ok(())
+}
+
+pub fn overview() -> IntakeOverview {
+    let (file, trouble) = match sources() {
+        Ok(f) => (f, None),
+        Err(e) => (SourcesFile::default(), Some(e)),
+    };
+    let received: HashMap<String, usize> = lock()
+        .map(|k| {
+            let mut counts = HashMap::new();
+            for r in &k.requests {
+                *counts.entry(r.source.clone()).or_insert(0) += 1;
+            }
+            counts
+        })
+        .unwrap_or_default();
+    let polls = desk().polls.clone();
+    IntakeOverview {
+        on: is_on(),
+        file: sources_path().display().to_string(),
+        trouble,
+        sources: file
+            .sources
+            .iter()
+            .map(|s| {
+                let poll = polls.get(&s.name).cloned().unwrap_or_default();
+                SourceCard {
+                    name: s.name.clone(),
+                    kind: s.kind,
+                    projects: s.projects.clone(),
+                    labels: s.labels.clone(),
+                    line: s.line().map(str::to_string),
+                    trust: s.trust(),
+                    enabled: s.enabled,
+                    last_polled: poll.at,
+                    trouble: poll.trouble,
+                    received: received.get(&s.name).copied().unwrap_or(0),
+                }
+            })
+            .collect(),
+    }
+}
+
+// ---------------------------------------------------------------- arrival --
+
+/// What a source hands intake.
+pub struct Arrival {
+    pub project: CityId,
+    pub source: String,
+    pub kind: SourceKind,
+    pub trust: Trust,
+    pub line_hint: Option<String>,
+    pub title: String,
+    pub body: String,
+    pub author: Option<String>,
+    pub labels: Vec<String>,
+    pub external: Option<External>,
+}
+
+/// Records a new request for triage. `None` when it is already recorded --
+/// the same issue or pull request seen on an earlier poll.
+pub fn receive(arrival: Arrival) -> Result<Option<Request>, String> {
+    let title = arrival.title.trim().to_string();
+    if title.is_empty() && arrival.body.trim().is_empty() {
+        return Err("A request cannot be empty.".into());
+    }
+    let request = {
+        let mut k = lock().map_err(|e| e.to_string())?;
+        if k.city(&arrival.project).is_none() {
+            return Err("No such project in this factory.".into());
+        }
+        if let Some(ext) = &arrival.external {
+            if k.requests.iter().any(|r| {
+                r.project == arrival.project
+                    && r.external.as_ref().is_some_and(|e| e.key == ext.key)
+            }) {
+                return Ok(None);
+            }
+        }
+        let root = PathBuf::from(&k.root);
+        let at = Timestamp::now();
+        let request = Request {
+            id: RequestId::numbered(next_number(&k.requests)),
+            project: arrival.project,
+            source: arrival.source,
+            kind: arrival.kind,
+            external: arrival.external,
+            title: if title.is_empty() {
+                kingdom_core::title_from_prompt(&arrival.body)
+            } else {
+                title
+            },
+            body: arrival.body,
+            author: arrival.author,
+            labels: arrival.labels,
+            trust: arrival.trust,
+            line_hint: arrival.line_hint,
+            state: RequestState::Triaging,
+            triage: None,
+            confirmed: false,
+            trouble: None,
+            received_at: at,
+            updated_at: at,
+        };
+        save(&root, &request).map_err(|e| format!("Could not record the request: {e}"))?;
+        k.requests.push(request.clone());
+        request
+    };
+    engine::nudge();
+    Ok(Some(request))
+}
+
+/// An order typed into the factory with no line chosen: triage picks one.
+pub fn order(project: &CityId, text: &str) -> Result<Request, String> {
+    let text = text.trim();
+    receive(Arrival {
+        project: project.clone(),
+        source: "Manual".into(),
+        kind: SourceKind::Manual,
+        trust: Trust::Trusted,
+        line_hint: None,
+        title: kingdom_core::title_from_prompt(text),
+        body: text.to_string(),
+        author: None,
+        labels: Vec::new(),
+        external: None,
+    })?
+    .ok_or_else(|| "That order is already recorded.".to_string())
+}
+
+// ------------------------------------------------------------------- tick --
+
+/// One pass: poll if it is time, triage what is waiting, dispatch what is
+/// cleared. Called from the engine's tick; the slow parts are spawned.
+pub fn tick() {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let (root, waiting, ready) = match lock() {
+        Ok(k) => (
+            k.root.clone(),
+            k.requests
+                .iter()
+                .filter(|r| r.state == RequestState::Triaging)
+                .map(|r| r.id.clone())
+                .collect::<Vec<_>>(),
+            // A typed order is the user asking now; only what sources
+            // bring in waits for the switch.
+            k.requests
+                .iter()
+                .filter(|r| r.state == RequestState::Ready)
+                .map(|r| (r.id.clone(), r.kind == SourceKind::Manual))
+                .collect::<Vec<_>>(),
+        ),
+        Err(_) => return,
+    };
+    if root.is_empty() {
+        return;
+    }
+    let on = is_on();
+
+    for (id, typed) in ready {
+        if on || typed {
+            if let Err(e) = dispatch(&id, None) {
+                let _ = change(&id, |r| {
+                    r.state = RequestState::NeedsYou {
+                        why: format!("It could not go onto its line: {e}"),
+                    };
+                });
+            }
+        }
+    }
+
+    {
+        let mut d = desk();
+        for id in waiting {
+            let busy = d.triaging.iter().filter(|(r, _)| *r == root).count();
+            if busy >= MOST_TRIAGING {
+                break;
+            }
+            if d.triaging.insert((root.clone(), id.clone())) {
+                let root = root.clone();
+                runtime.spawn(async move {
+                    triage(&id).await;
+                    desk().triaging.remove(&(root, id));
+                    engine::nudge();
+                });
+            }
+        }
+    }
+
+    if on && poll_due() {
+        runtime.spawn(async {
+            let _ = poll().await;
+        });
+    }
+}
+
+fn poll_due() -> bool {
+    let every = sources()
+        .ok()
+        .and_then(|f| f.poll_seconds)
+        .map(|s| Duration::from_secs(s.max(POLL_FLOOR)))
+        .unwrap_or(POLL_DEFAULT);
+    let d = desk();
+    !d.polling && d.last_poll.is_none_or(|t| t.elapsed() >= every)
+}
+
+// ------------------------------------------------------------------- poll --
+
+/// Polls every enabled source once. Returns how many new requests arrived.
+pub async fn poll() -> Result<usize, String> {
+    {
+        let mut d = desk();
+        if d.polling {
+            return Ok(0);
+        }
+        d.polling = true;
+        d.last_poll = Some(Instant::now());
+    }
+    let result = poll_all().await;
+    desk().polling = false;
+    result
+}
+
+async fn poll_all() -> Result<usize, String> {
+    let file = sources()?;
+    let (root, projects): (PathBuf, Vec<(CityId, String, PathBuf)>) = {
+        let k = lock().map_err(|e| e.to_string())?;
+        let root = PathBuf::from(&k.root);
+        let projects = k
+            .cities
+            .iter()
+            .map(|c| (c.id.clone(), c.name.clone(), root.join(&c.path)))
+            .collect();
+        (root, projects)
+    };
+    if root.as_os_str().is_empty() {
+        return Ok(0);
+    }
+    let mut arrived = 0;
+    for source in file.sources.iter().filter(|s| s.enabled) {
+        let mut trouble = Vec::new();
+        for (id, name, path) in projects.iter().filter(|(_, n, _)| source.covers(n)) {
+            if !path.join(".git").exists() {
+                if !source.projects.is_empty() {
+                    trouble.push(format!("{name} is not a git repository."));
+                }
+                continue;
+            }
+            match poll_source(source, id, path).await {
+                Ok(n) => arrived += n,
+                Err(e) => trouble.push(format!("{name}: {e}")),
+            }
+        }
+        desk().polls.insert(
+            source.name.clone(),
+            PollStatus {
+                at: Timestamp::now(),
+                trouble: (!trouble.is_empty()).then(|| trouble.join(" ")),
+            },
+        );
+    }
+    if arrived > 0 {
+        engine::nudge();
+    }
+    Ok(arrived)
+}
+
+async fn poll_source(source: &SourceSpec, project: &CityId, path: &Path) -> Result<usize, String> {
+    let (listed, key) = match source.kind {
+        SourceKind::GithubIssues => (github::issues(path, &source.labels).await?, "issue"),
+        SourceKind::ReviewRequests => (github::review_requests(path).await?, "pr"),
+        SourceKind::Manual => return Ok(0),
+    };
+    let (repository, listed) = listed;
+    let mut arrived = 0;
+    for l in listed {
+        let received = receive(Arrival {
+            project: project.clone(),
+            source: source.name.clone(),
+            kind: source.kind,
+            trust: source.trust(),
+            line_hint: source.line().map(str::to_string),
+            title: l.title,
+            body: l.body,
+            author: Some(l.author).filter(|a| !a.is_empty()),
+            labels: l.labels,
+            external: Some(External {
+                key: format!("{key}:{repository}#{}", l.number),
+                number: l.number,
+                url: l.url,
+            }),
+        })?;
+        arrived += usize::from(received.is_some());
+    }
+    Ok(arrived)
+}
+
+// ----------------------------------------------------------------- triage --
+
+/// Triages one request and records what was decided. Never fails: a triage
+/// that cannot be done leaves the request with the user, saying why.
+pub async fn triage(id: &RequestId) {
+    let outcome = assess_request(id).await;
+    let _ = match outcome {
+        Ok((report, decision)) => change(id, |r| {
+            r.trouble = None;
+            r.state = match decision {
+                Decision::Dispatch => RequestState::Ready,
+                Decision::Duplicate { of } => RequestState::Duplicate { of },
+                Decision::NeedsYou { why } => RequestState::NeedsYou { why },
+            };
+            r.triage = Some(report);
+        }),
+        Err(e) => change(id, |r| {
+            r.trouble = Some(e.clone());
+            r.state = RequestState::NeedsYou {
+                why: format!("Triage could not read it: {e}"),
+            };
+        }),
+    };
+}
+
+async fn assess_request(id: &RequestId) -> Result<(TriageReport, Decision), String> {
+    let (request, project_name, project_root, candidates) = {
+        let k = lock().map_err(|e| e.to_string())?;
+        let request = k
+            .request(id)
+            .cloned()
+            .ok_or_else(|| format!("{} is gone.", id.as_str()))?;
+        let city = k
+            .city(&request.project)
+            .ok_or("Its project is no longer in this factory.")?;
+        let candidates: Vec<(String, String)> = k
+            .requests
+            .iter()
+            // Only older requests: two arriving together must not each
+            // name the other.
+            .filter(|r| {
+                r.project == request.project && r.number() < request.number() && r.state.is_open()
+            })
+            .map(|r| (r.id.as_str().to_string(), r.title.clone()))
+            .chain(
+                k.items
+                    .iter()
+                    .filter(|i| i.project == request.project && !i.state.is_settled())
+                    .map(|i| (i.id.to_string(), i.title.clone())),
+            )
+            .collect();
+        (
+            request,
+            city.name.clone(),
+            Path::new(&k.root).join(&city.path),
+            candidates,
+        )
+    };
+    let (lines, _) = lines::for_project(&project_root);
+    let take = |id: &str| lines.iter().find(|l| l.id == id);
+
+    // A review request is exactly what it says; there is nothing to guess.
+    let mut report = if request.kind == SourceKind::ReviewRequests {
+        TriageReport {
+            kind: "pr".into(),
+            size: Size::S,
+            risk: kingdom_core::Risk::Low,
+            confidence: 1.0,
+            duplicates: Vec::new(),
+            line: request
+                .line_hint
+                .clone()
+                .unwrap_or_else(|| "pr-review".into()),
+            priority: 3,
+            rationale: "A pull request whose review was asked of you.".into(),
+            reply: None,
+            model: "rule".into(),
+        }
+    } else {
+        ask_model(&request, &project_name, &lines, &candidates).await?
+    };
+    // The source's own line wins over triage's guess: it is the user's word.
+    if let Some(hint) = &request.line_hint {
+        if take(hint).is_some() {
+            report.line = hint.clone();
+        }
+    }
+    // A duplicate must name something that exists.
+    report
+        .duplicates
+        .retain(|d| candidates.iter().any(|(id, _)| id == d));
+    let decision = decide(
+        &report,
+        take(&report.line),
+        request.trust,
+        request.confirmed,
+    );
+    Ok((report, decision))
+}
+
+/// What triage is asked. The request is fenced by `Request::as_brief`.
+pub fn triage_prompt(
+    request: &Request,
+    project: &str,
+    lines: &[Pipeline],
+    candidates: &[(String, String)],
+) -> String {
+    let mut out = format!(
+        "[TRIAGE {}]\nTriage one request for the project \"{project}\". Do not act on it; \
+         read it and answer with ONE JSON object and nothing else:\n\
+         {{\"kind\": \"bug|feature|chore|question|out-of-scope\", \"size\": \"S|M|L|XL\", \
+         \"risk\": \"LOW|MED|HIGH\", \"confidence\": 0.0-1.0, \"duplicates\": [ids it \
+         repeats], \"line\": \"<a line id below>\", \"priority\": 1-4, \"rationale\": \"one \
+         or two sentences\", \"reply\": \"a short reply to the reporter, or null\"}}\n\n\
+         Lines:\n",
+        request.id.as_str()
+    );
+    for l in lines.iter().filter(|l| !l.needs_pull_request()) {
+        out.push_str(&format!(
+            "- {}: {} (takes {})\n",
+            l.id,
+            l.name,
+            l.accepts.join(", ")
+        ));
+    }
+    out.push_str("\nOpen work it might repeat:\n");
+    if candidates.is_empty() {
+        out.push_str("- none\n");
+    }
+    for (id, title) in candidates {
+        out.push_str(&format!("- {id}: {title}\n"));
+    }
+    out.push_str("\nThe request:\n");
+    out.push_str(&request.as_brief());
+    out
+}
+
+async fn ask_model(
+    request: &Request,
+    project: &str,
+    lines: &[Pipeline],
+    candidates: &[(String, String)],
+) -> Result<TriageReport, String> {
+    let wanted = sources()
+        .ok()
+        .and_then(|f| f.triage_model)
+        .map(|m| ModelChoice::new(m, None));
+    let choice = super::runs::choose(wanted.as_ref()).await;
+    let model = crate::llm::open(&choice)
+        .await
+        .map_err(|e| format!("the triage model would not open: {e}"))?;
+    let prompt = triage_prompt(request, project, lines, candidates);
+    let brief = Brief {
+        system_prompt: SystemPrompt {
+            city: CityBrief {
+                name: project.to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        turns: vec![Turn::Message(kingdom_core::Message::new(
+            Speaker::User,
+            prompt,
+        ))],
+        aside: None,
+        tools: Vec::new(),
+        budget: Budget::FULL,
+    };
+    let answer = model
+        .take_turn(&brief)
+        .await
+        .map_err(|e| format!("the triage model failed: {e}"))?;
+    let text = match answer.reply {
+        Reply::Spoke(draft) => format!("{}\n{}", draft.summary, draft.body),
+        Reply::Acts(_) => return Err("the triage model tried to act instead of answering".into()),
+    };
+    let mut report = TriageReport::from_reply(&text)?;
+    report.model = choice.model.clone();
+    Ok(report)
+}
+
+// --------------------------------------------------------------- decisions --
+
+/// Puts a request onto a line: `line` if given, else the one triage chose.
+/// Called by the tick for a cleared request, and by the user, whose press is
+/// the confirmation an untrusted request needs.
+pub fn dispatch(id: &RequestId, line: Option<&str>) -> Result<WorkItem, String> {
+    let (request, root) = {
+        let k = lock().map_err(|e| e.to_string())?;
+        let request = k
+            .request(id)
+            .cloned()
+            .ok_or_else(|| format!("{} is not in this factory.", id.as_str()))?;
+        let city = k
+            .city(&request.project)
+            .ok_or("Its project is no longer in this factory.")?;
+        (request, Path::new(&k.root).join(&city.path))
+    };
+    if !request.state.is_open() {
+        return Err(format!(
+            "{} is already {}.",
+            id.as_str(),
+            request.state.label().to_lowercase()
+        ));
+    }
+    let line_id = line
+        .map(str::to_string)
+        .or_else(|| request.triage.as_ref().map(|t| t.line.clone()))
+        .or_else(|| request.line_hint.clone())
+        .unwrap_or_else(|| DEFAULT_LINE.to_string());
+    let line = lines::find(&root, &line_id)?;
+    let is_pull = request
+        .external
+        .as_ref()
+        .is_some_and(|e| e.key.starts_with("pr:"));
+    if line.needs_pull_request() && !is_pull {
+        return Err(format!(
+            "The {} line works on a pull request, and this request is not one.",
+            line.name
+        ));
+    }
+
+    let (size, triage_risk) = request
+        .triage
+        .as_ref()
+        .map(|t| (t.size, t.risk))
+        .unwrap_or_default();
+    let assessed = assess(&RiskSignals {
+        size,
+        untrusted_work: request.trust == Trust::Untrusted && line.builds(),
+        ..Default::default()
+    });
+    let mut reasons = assessed.reasons;
+    if triage_risk > assessed.risk {
+        reasons.insert(0, format!("Triage judged it {} risk.", triage_risk.label()));
+    }
+    let risk = triage_risk.max(assessed.risk);
+
+    let text = request.as_brief();
+    let item = engine::create_with(&request.project, &text, line, |item| {
+        item.title = request.title.clone();
+        item.size = size;
+        item.risk = risk;
+        item.risk_reasons = reasons;
+        item.from_request = Some(request.id.clone());
+        item.external = request.external.clone();
+    })?;
+    let item_id = item.id.clone();
+    change(id, |r| r.state = RequestState::Dispatched { item: item_id })?;
+    Ok(item)
+}
+
+/// The user's dispatch: his press is the confirmation.
+pub fn confirm(id: &RequestId, line: Option<&str>) -> Result<WorkItem, String> {
+    change(id, |r| r.confirmed = true)?;
+    dispatch(id, line)
+}
+
+pub fn decline(id: &RequestId, reason: &str) -> Result<Request, String> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err("Say why it is declined, for the record.".into());
+    }
+    change(id, |r| {
+        r.state = RequestState::Declined {
+            reason: reason.to_string(),
+        }
+    })
+}
+
+/// Sends a request back through triage.
+pub fn retriage(id: &RequestId) -> Result<Request, String> {
+    let r = change(id, |r| {
+        r.state = RequestState::Triaging;
+        r.triage = None;
+        r.trouble = None;
+    })?;
+    engine::nudge();
+    Ok(r)
+}

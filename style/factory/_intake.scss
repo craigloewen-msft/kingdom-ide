@@ -1,0 +1,23 @@
+// The intake screen: source cards, the request table and its detail.
+
+.input, select.input { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px; color: var(--text); font: inherit; }
+.input.grow { flex: 1; }
+
+.intake .sources { margin-bottom: 14px; }
+.intake .sources h2 { margin: 0; }
+.intake .sources .row.wrap { gap: 8px; }
+.intake .card.source { padding: 8px 12px; margin: 0; min-width: 180px; flex: 1 1 0; }
+.intake .sources pre { margin: 6px 0 0; white-space: pre; }
+
+.intake table.t tr { cursor: pointer; }
+.intake table.t tr.sel td { background: var(--panel-2); }
+
+.request-detail h2 { margin: 0; flex: 1; }
+.request-detail h3 { margin: 14px 0 4px; }
+.request-detail .actions { margin-top: 12px; gap: 6px; }
+.request-detail .request-body {
+  white-space: pre-wrap; max-height: 220px; overflow: auto;
+  background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px; font-size: 12px;
+}
+.request-detail .request-body.untrusted { border-color: var(--amber); }
+.qc .kv dd.request { white-space: pre-wrap; }

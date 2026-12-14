@@ -320,7 +320,7 @@ pub(crate) fn review_request(
 }
 
 /// `owner/name` of the repository `gh` resolves this project to.
-async fn repository(city_root: &Path) -> Result<String, String> {
+pub(crate) async fn repository(city_root: &Path) -> Result<String, String> {
     if !city_root.join(".git").exists() {
         return Err("This project is not a git repository, so it has no pull requests.".into());
     }
@@ -330,6 +330,114 @@ async fn repository(city_root: &Path) -> Result<String, String> {
         .and_then(|v| v.get("nameWithOwner")?.as_str().map(str::to_string))
         .filter(|name| !name.is_empty())
         .ok_or_else(|| "gh could not say which GitHub repository this project is.".to_string())
+}
+
+/// Lets a test point `gh` at a fake without touching the environment.
+#[cfg(test)]
+pub(crate) mod testing {
+    pub(crate) static GH: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+}
+
+/// An issue or pull request as intake reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    pub author: String,
+    pub labels: Vec<String>,
+    pub url: String,
+}
+
+/// How many issues or pull requests one poll asks for.
+const MOST_POLLED: &str = "50";
+
+/// Open issues on the project's repository carrying every one of `labels`.
+/// Returns the repository's name with them.
+pub async fn issues(city_root: &Path, labels: &[String]) -> Result<(String, Vec<Listed>), String> {
+    let repository = repository(city_root).await?;
+    let mut args = vec![
+        "issue",
+        "list",
+        "--repo",
+        &repository,
+        "--state",
+        "open",
+        "--limit",
+        MOST_POLLED,
+        "--json",
+        "number,title,body,author,labels,url",
+    ];
+    for label in labels {
+        args.push("--label");
+        args.push(label);
+    }
+    let json = gh(city_root, &args).await?;
+    Ok((repository.clone(), parse_listed(&json)?))
+}
+
+/// Open pull requests on the project's repository whose review was requested
+/// from the signed-in user.
+pub async fn review_requests(city_root: &Path) -> Result<(String, Vec<Listed>), String> {
+    let repository = repository(city_root).await?;
+    let json = gh(
+        city_root,
+        &[
+            "pr",
+            "list",
+            "--repo",
+            &repository,
+            "--state",
+            "open",
+            "--limit",
+            MOST_POLLED,
+            "--search",
+            "review-requested:@me",
+            "--json",
+            "number,title,body,author,labels,url",
+        ],
+    )
+    .await?;
+    Ok((repository.clone(), parse_listed(&json)?))
+}
+
+pub(crate) fn parse_listed(json: &str) -> Result<Vec<Listed>, String> {
+    let rows: Vec<Value> = serde_json::from_str(json)
+        .map_err(|e| format!("gh answered with something that is not a list: {e}"))?;
+    Ok(rows
+        .iter()
+        .filter_map(|v| {
+            Some(Listed {
+                number: v.get("number")?.as_u64()?,
+                title: v.get("title")?.as_str()?.to_string(),
+                body: v
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                author: v
+                    .get("author")
+                    .and_then(|a| a.get("login"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                labels: v
+                    .get("labels")
+                    .and_then(Value::as_array)
+                    .map(|ls| {
+                        ls.iter()
+                            .filter_map(|l| l.get("name")?.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                url: v
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            })
+        })
+        .collect())
 }
 
 /// Runs `gh` in the project, returning its stdout or a sentence for the King.
@@ -344,6 +452,12 @@ async fn gh_with(cwd: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Stri
     let program = crate::profile::env(GH_VAR)
         .filter(|p| !p.trim().is_empty())
         .unwrap_or_else(|| "gh".to_string());
+    #[cfg(test)]
+    let program = testing::GH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or(program);
 
     let mut command = tokio::process::Command::new(&program);
     command

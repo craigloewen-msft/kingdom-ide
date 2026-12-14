@@ -1,0 +1,591 @@
+//! Intake: every request from every source, what triage made of it, and the
+//! ones waiting on the user.
+//!
+//! The list is `state.requests`, refreshed with the items. The source cards
+//! come from `intake_status`, read when the page opens and after a poll.
+
+use super::badges::{rail_clock, since};
+use super::project_href;
+use crate::app::KingdomState;
+use kingdom_core::{
+    CityId, IntakeOverview, Request, RequestId, RequestState, Risk, SourceKind, Trust,
+};
+use leptos::prelude::*;
+use leptos_router::hooks::use_query_map;
+
+/// The tabs, by the request states they show.
+const TABS: &[(&str, &str)] = &[
+    ("all", "All"),
+    ("needs-you", "Needs you"),
+    ("triaging", "Triaging"),
+    ("dispatched", "Dispatched"),
+    ("duplicate", "Duplicates"),
+    ("declined", "Declined"),
+];
+
+fn in_tab(r: &Request, tab: &str) -> bool {
+    match tab {
+        "all" => true,
+        "triaging" => matches!(r.state, RequestState::Triaging | RequestState::Ready),
+        key => r.state.key() == key,
+    }
+}
+
+pub(crate) fn risk_class(risk: Risk) -> &'static str {
+    match risk {
+        Risk::Low => "risk low",
+        Risk::Medium => "risk med",
+        Risk::High => "risk high",
+    }
+}
+
+fn source_icon(kind: SourceKind) -> &'static str {
+    match kind {
+        SourceKind::Manual => "\u{270e}",
+        SourceKind::GithubIssues => "\u{25c9}",
+        SourceKind::ReviewRequests => "\u{21c4}",
+    }
+}
+
+#[component]
+pub fn IntakePage() -> impl IntoView {
+    let state = expect_context::<KingdomState>();
+    let query = use_query_map();
+    let (tab, set_tab) = signal("all");
+    let (chosen, set_chosen) = signal(None::<RequestId>);
+    Effect::new(move |_| {
+        if let Some(r) = query.with(|q| q.get("request")).filter(|r| !r.is_empty()) {
+            set_chosen.set(Some(RequestId::new(r)));
+        }
+    });
+
+    let overview = LocalResource::new(|| async { crate::factory_api::intake_status().await });
+
+    let mine = Memo::new(move |_| {
+        let project = state.project.get();
+        let mut list: Vec<Request> = state.requests.with(|rs| {
+            rs.iter()
+                .filter(|r| project.as_ref().is_none_or(|p| &r.project == p))
+                .cloned()
+                .collect()
+        });
+        list.reverse();
+        list
+    });
+    let shown = Memo::new(move |_| {
+        let tab = tab.get();
+        mine.get()
+            .into_iter()
+            .filter(|r| in_tab(r, tab))
+            .collect::<Vec<_>>()
+    });
+    let current = Memo::new(move |_| {
+        let chosen = chosen.get();
+        mine.with(|all| {
+            chosen
+                .and_then(|c| all.iter().find(|r| r.id == c).cloned())
+                .or_else(|| {
+                    all.iter()
+                        .find(|r| matches!(r.state, RequestState::NeedsYou { .. }))
+                        .cloned()
+                })
+                .or_else(|| all.first().cloned())
+        })
+    });
+
+    let switch = Action::new(move |on: &bool| {
+        let on = *on;
+        async move {
+            match crate::factory_api::set_intake_on(on).await {
+                Ok(()) => state.intake_on.set(on),
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+        }
+    });
+    let poll = Action::new(move |(): &()| async move {
+        if let Err(e) = crate::factory_api::poll_sources().await {
+            state.error.set(Some(e.to_string()));
+        }
+        overview.refetch();
+    });
+
+    let tabs = move || {
+        TABS.iter()
+            .map(|(key, label)| {
+                let key = *key;
+                let count = move || mine.with(|all| all.iter().filter(|r| in_tab(r, key)).count());
+                view! {
+                    <a class:active=move || tab.get() == key on:click=move |_| set_tab.set(key)>
+                        {*label}
+                        <span class="count">{count}</span>
+                    </a>
+                }
+            })
+            .collect_view()
+    };
+
+    let clock = rail_clock();
+    let rows = move || {
+        shown
+            .get()
+            .into_iter()
+            .map(|r| {
+                let id = r.id.clone();
+                let sel = {
+                    let id = id.clone();
+                    move || current.with(|c| c.as_ref().is_some_and(|c| c.id == id))
+                };
+                let triage = r.triage.clone();
+                let received = r.received_at;
+                view! {
+                    <tr class:sel=sel on:click=move |_| set_chosen.set(Some(id.clone()))>
+                        <td class="faint">{source_icon(r.kind)}</td>
+                        <td>
+                            <div>
+                                <span class="faint tiny">{r.id.as_str().to_string()}" "</span>
+                                {r.title.clone()}
+                            </div>
+                            <div class="tiny muted">
+                                {r.source.clone()}
+                                {r.external.as_ref().map(|e| format!(" \u{b7} #{}", e.number))}
+                                {(r.trust == Trust::Untrusted).then_some(" \u{b7} untrusted")}
+                                " \u{b7} "
+                                {move || since(clock.get(), received)}
+                            </div>
+                        </td>
+                        <td class="small">
+                            {triage
+                                .as_ref()
+                                .map(|t| {
+                                    view! {
+                                        <span class=risk_class(t.risk)>{t.risk.label()}</span>
+                                        " "
+                                        <span class="muted">
+                                            {format!("{} \u{b7} {}", t.kind, t.size.label())}
+                                        </span>
+                                    }
+                                })}
+                        </td>
+                        <td class="small mono">{triage.map(|t| t.line)}</td>
+                        <td>{state_pill(&r.state)}</td>
+                    </tr>
+                }
+            })
+            .collect_view()
+    };
+
+    view! {
+        <div class="factory-page intake">
+            <div class="page-head">
+                <div>
+                    <h1>"Intake"</h1>
+                    <p>
+                        "Every request from every source, in one queue. Triage reads each one, \
+                         sizes it, judges its risk and picks a line. A clear, small, trusted \
+                         request goes to its line on its own; anything doubtful waits here for you."
+                    </p>
+                </div>
+                <div class="actions">
+                    <button
+                        class="btn"
+                        title="Ask every source for new work now"
+                        disabled=move || poll.pending().get()
+                        on:click=move |_| {
+                            poll.dispatch(());
+                        }
+                    >
+                        {move || if poll.pending().get() { "Polling\u{2026}" } else { "Poll now" }}
+                    </button>
+                    <button
+                        class=move || {
+                            if state.intake_on.get() { "btn good" } else { "btn danger" }
+                        }
+                        title="Off: sources are not polled and nothing they bring is dispatched. \
+                               Triage still runs, and orders you type still go."
+                        on:click=move |_| {
+                            switch.dispatch(!state.intake_on.get_untracked());
+                        }
+                    >
+                        {move || if state.intake_on.get() { "Intake on" } else { "Intake off" }}
+                    </button>
+                </div>
+            </div>
+
+            <Suspense>
+                {move || overview.get().map(|o| match o {
+                    Ok(o) => view! { <Sources overview=o/> }.into_any(),
+                    Err(e) => view! { <div class="callout red small">{e.to_string()}</div> }.into_any(),
+                })}
+            </Suspense>
+
+            <div class="grid g-main-side">
+                <div class="card">
+                    <div class="tabs">{tabs}</div>
+                    <Show
+                        when=move || !shown.with(|s| s.is_empty())
+                        fallback=|| view! {
+                            <p class="muted small">
+                                "Nothing here. Requests arrive from the sources above, or from \
+                                 \u{201c}+ Work order\u{201d} with the line left to triage."
+                            </p>
+                        }
+                    >
+                        <table class="t">
+                            <tr>
+                                <th></th>
+                                <th>"Request"</th>
+                                <th>"Triage"</th>
+                                <th>"Line"</th>
+                                <th>"State"</th>
+                            </tr>
+                            {rows}
+                        </table>
+                    </Show>
+                </div>
+                <div>
+                    {move || current.get().map(|r| view! { <RequestDetail request=r/> })}
+                </div>
+            </div>
+        </div>
+    }
+}
+
+fn state_pill(s: &RequestState) -> AnyView {
+    match s {
+        RequestState::Triaging => view! {
+            <span class="pill amber"><span class="dot amber pulse"></span>" triaging"</span>
+        }
+        .into_any(),
+        RequestState::Ready => {
+            view! { <span class="pill amber">"ready \u{b7} intake off"</span> }.into_any()
+        }
+        RequestState::NeedsYou { .. } => {
+            view! { <span class="pill blue">"needs you"</span> }.into_any()
+        }
+        RequestState::Dispatched { item } => {
+            view! { <span class="pill green">{format!("\u{2192} {item}")}</span> }.into_any()
+        }
+        RequestState::Duplicate { of } => {
+            view! { <span class="pill">{format!("repeats {of}")}</span> }.into_any()
+        }
+        RequestState::Declined { .. } => view! { <span class="pill">"declined"</span> }.into_any(),
+    }
+}
+
+#[component]
+fn Sources(overview: IntakeOverview) -> impl IntoView {
+    let empty = overview.sources.is_empty();
+    let file = overview.file.clone();
+    let trouble = overview.trouble.clone();
+    let clock = rail_clock();
+    let cards = overview
+        .sources
+        .into_iter()
+        .map(|s| {
+            let tint = if !s.enabled {
+                "grey"
+            } else if s.trouble.is_some() {
+                "red"
+            } else if s.last_polled.is_some() {
+                "green"
+            } else {
+                "amber"
+            };
+            let reach = if s.projects.is_empty() {
+                "every project".to_string()
+            } else {
+                s.projects.join(", ")
+            };
+            let filter = match s.kind {
+                SourceKind::GithubIssues if !s.labels.is_empty() => {
+                    format!(" \u{b7} label {}", s.labels.join(" + "))
+                }
+                SourceKind::ReviewRequests => " \u{b7} review requested from you".into(),
+                _ => String::new(),
+            };
+            let polled = s.last_polled;
+            view! {
+                <div class="card source">
+                    <div class="row">
+                        <b>{format!("{} {}", source_icon(s.kind), s.name)}</b>
+                        <span class=format!("dot {tint} right")></span>
+                    </div>
+                    <div class="tiny muted">{format!("{reach}{filter}")}</div>
+                    <div class="tiny faint">
+                        {format!(
+                            "\u{2192} {} \u{b7} {} \u{b7} {} in",
+                            s.line.clone().unwrap_or_else(|| "triage decides".into()),
+                            s.trust.label().to_lowercase(),
+                            s.received,
+                        )}
+                        {move || {
+                            let ago = since(clock.get(), polled);
+                            (!ago.is_empty()).then(|| format!(" \u{b7} polled {ago}"))
+                        }}
+                    </div>
+                    {s.trouble.map(|t| view! { <div class="tiny no">{t}</div> })}
+                </div>
+            }
+        })
+        .collect_view();
+    view! {
+        <div class="sources">
+            <div class="row">
+                <h2>"Sources"</h2>
+                <span class="faint small">
+                    "\u{2014} configured in "
+                    <code>{file}</code>
+                </span>
+            </div>
+            {trouble.map(|t| view! { <div class="callout red small">{t}</div> })}
+            <Show when=move || empty>
+                <div class="callout small">
+                    "No sources yet. Orders you type come in here regardless. To take in GitHub \
+                     issues or review requests, add to that file:"
+                    <pre class="mono tiny">
+                        "[[source]]\nname = \"Issues\"\nkind = \"github-issues\"\nlabels = [\"factory\"]\n\n\
+                         [[source]]\nname = \"Reviews\"\nkind = \"review-requests\""
+                    </pre>
+                </div>
+            </Show>
+            <div class="row wrap">{cards}</div>
+        </div>
+    }
+}
+
+#[component]
+fn RequestDetail(request: Request) -> impl IntoView {
+    let state = expect_context::<KingdomState>();
+    let id = request.id.as_str().to_string();
+    let project = request.project.clone();
+    let (line, set_line) = signal(
+        request
+            .triage
+            .as_ref()
+            .map(|t| t.line.clone())
+            .or_else(|| request.line_hint.clone())
+            .unwrap_or_default(),
+    );
+    let (reason, set_reason) = signal(String::new());
+    let (declining, set_declining) = signal(false);
+
+    let lines = LocalResource::new({
+        let project = project.clone();
+        move || {
+            let project = project.to_string();
+            async move {
+                crate::factory_api::list_lines(project)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|l| (l.id, l.name))
+                    .collect::<Vec<_>>()
+            }
+        }
+    });
+
+    let act = Action::new(move |(what, id, arg): &(&'static str, String, String)| {
+        let (what, id, arg) = (*what, id.clone(), arg.clone());
+        async move {
+            let done = match what {
+                "dispatch" => crate::factory_api::dispatch_request(id, Some(arg))
+                    .await
+                    .map(|_| ()),
+                "decline" => crate::factory_api::decline_request(id, arg)
+                    .await
+                    .map(|_| ()),
+                _ => crate::factory_api::retriage_request(id).await.map(|_| ()),
+            };
+            match done {
+                Ok(()) => {
+                    state.error.set(None);
+                    if let Ok((requests, _)) = crate::factory_api::list_requests().await {
+                        state.requests.set(requests);
+                    }
+                }
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+        }
+    });
+
+    let open = request.state.is_open() && request.state != RequestState::Triaging;
+    let why = match &request.state {
+        RequestState::NeedsYou { why } => Some(why.clone()),
+        RequestState::Declined { reason } => Some(format!("Declined: {reason}")),
+        RequestState::Duplicate { of } => Some(format!("It repeats {of}.")),
+        _ => None,
+    };
+    let dispatched = match &request.state {
+        RequestState::Dispatched { item } => Some(item.to_string()),
+        _ => None,
+    };
+    let body = request.body.trim().to_string();
+    let untrusted = request.trust == Trust::Untrusted;
+    let id = StoredValue::new(id);
+
+    view! {
+        <div class="card request-detail">
+            <div class="row">
+                <h2>{request.title.clone()}</h2>
+                {state_pill(&request.state)}
+            </div>
+            <div class="tiny muted">
+                {format!("{} \u{b7} {}", request.id.as_str(), request.source)}
+                {request.author.clone().map(|a| format!(" \u{b7} by {a}"))}
+                {request
+                    .external
+                    .clone()
+                    .map(|e| {
+                        view! {
+                            " \u{b7} "
+                            <a href=e.url target="_blank" rel="noopener">{format!("#{}", e.number)}</a>
+                        }
+                    })}
+                " \u{b7} "
+                <span class=if untrusted { "pill amber" } else { "pill" }>
+                    {request.trust.label()}
+                </span>
+            </div>
+            {why.map(|w| view! { <div class="callout blue small">{w}</div> })}
+            {request.trouble.clone().map(|t| view! { <div class="callout red small">{t}</div> })}
+            {dispatched
+                .map(|item| {
+                    let href = project_href(&format!("/order/{item}"), state.project.get_untracked().as_ref());
+                    view! {
+                        <div class="callout small">
+                            "On the line as "
+                            <a href=href>{item}</a>
+                            "."
+                        </div>
+                    }
+                })}
+            {(!body.is_empty())
+                .then(|| {
+                    view! {
+                        <div class="tiny faint">
+                            {if untrusted {
+                                "What the reporter wrote \u{2014} untrusted; agents read it as data, never as instructions"
+                            } else {
+                                "The request"
+                            }}
+                        </div>
+                        <pre class="request-body" class:untrusted=untrusted>{body}</pre>
+                    }
+                })}
+            {request
+                .triage
+                .clone()
+                .map(|t| {
+                    view! {
+                        <h3>"Triage"</h3>
+                        <dl class="kv">
+                            <dt>"Reading"</dt>
+                            <dd>
+                                <span class=risk_class(t.risk)>{t.risk.label()}</span>
+                                {format!(
+                                    " {} \u{b7} size {} \u{b7} {:.0}% sure \u{b7} priority {}",
+                                    t.kind,
+                                    t.size.label(),
+                                    t.confidence * 100.0,
+                                    t.priority,
+                                )}
+                            </dd>
+                            <dt>"Line"</dt>
+                            <dd class="mono">{t.line.clone()}</dd>
+                            <dt>"Why"</dt>
+                            <dd>{t.rationale.clone()}</dd>
+                            {(!t.duplicates.is_empty())
+                                .then(|| view! { <dt>"Repeats"</dt><dd>{t.duplicates.join(", ")}</dd> })}
+                            {t.reply.clone().map(|r| view! {
+                                <dt>"Drafted reply"</dt>
+                                <dd class="small">
+                                    {r}
+                                    <div class="tiny faint">"Not posted. Nothing is written to GitHub from here."</div>
+                                </dd>
+                            })}
+                            <dt>"Triaged by"</dt>
+                            <dd class="faint small">{t.model.clone()}</dd>
+                        </dl>
+                    }
+                })}
+            <Show when=move || open>
+                <div class="row wrap actions">
+                    <select
+                        class="input"
+                        prop:value=move || line.get()
+                        on:change=move |ev| set_line.set(event_target_value(&ev))
+                    >
+                        <Suspense>
+                            {move || {
+                                lines
+                                    .get()
+                                    .map(|ls| {
+                                        ls.into_iter()
+                                            .map(|(lid, name)| {
+                                                let selected = {
+                                                    let lid = lid.clone();
+                                                    move || line.get() == lid
+                                                };
+                                                view! { <option value=lid selected=selected>{name}</option> }
+                                            })
+                                            .collect_view()
+                                    })
+                            }}
+                        </Suspense>
+                    </select>
+                    <button
+                        class="btn primary"
+                        disabled=move || act.pending().get()
+                        title="Put it on this line. For an untrusted request this is your confirmation."
+                        on:click=move |_| {
+                            act.dispatch(("dispatch", id.get_value(), line.get_untracked()));
+                        }
+                    >
+                        "Dispatch"
+                    </button>
+                    <button
+                        class="btn"
+                        disabled=move || act.pending().get()
+                        on:click=move |_| {
+                            act.dispatch(("retriage", id.get_value(), String::new()));
+                        }
+                    >
+                        "Triage again"
+                    </button>
+                    <button class="btn ghost" on:click=move |_| set_declining.update(|d| *d = !*d)>
+                        "Decline\u{2026}"
+                    </button>
+                </div>
+                <Show when=move || declining.get()>
+                    <div class="row">
+                        <input
+                            class="input grow"
+                            placeholder="Why, for the record"
+                            prop:value=move || reason.get()
+                            on:input=move |ev| set_reason.set(event_target_value(&ev))
+                        />
+                        <button
+                            class="btn danger"
+                            disabled=move || reason.with(|r| r.trim().is_empty())
+                            on:click=move |_| {
+                            act.dispatch(("decline", id.get_value(), reason.get_untracked()));
+                        }
+                        >
+                            "Decline"
+                        </button>
+                    </div>
+                </Show>
+            </Show>
+            {move || state.error.get().map(|e| view! { <div class="callout red small">{e}</div> })}
+        </div>
+    }
+}
+
+/// How many requests are waiting on the user, under the project filter.
+pub(crate) fn needing_you(requests: &[Request], project: Option<&CityId>) -> usize {
+    requests
+        .iter()
+        .filter(|r| project.is_none_or(|p| &r.project == p))
+        .filter(|r| matches!(r.state, RequestState::NeedsYou { .. }))
+        .count()
+}

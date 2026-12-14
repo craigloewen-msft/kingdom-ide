@@ -217,6 +217,9 @@ impl MockModel {
         {
             return Ok(managed_reply(brief, &prompt));
         }
+        if brief.tools.is_empty() && prompt.starts_with("[TRIAGE") {
+            return Ok(triage_reply(&prompt));
+        }
         let reviewing = brief.tools.iter().any(|t| t.name == "submit_review");
         // A plan fixing a review's findings is the propose-approve-work path
         // whatever its prompt hashes to, so that path can be rehearsed offline
@@ -770,6 +773,14 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
         _ => {}
     }
 
+    // A review stage files its findings with `submit_review` before it
+    // reports, as a review conversation does; QC then shows them.
+    let reviewing =
+        header.contains(" -- Review,") && brief.tools.iter().any(|t| t.name == "submit_review");
+    if reviewing && !since.iter().any(|d| d.tool == "submit_review") {
+        return managed_review(&brief.system_prompt.city.name);
+    }
+
     if !since.iter().any(|d| d.tool != "report_stage") {
         let act = if building {
             let file = format!(".factory-demo/{item}.md");
@@ -822,6 +833,123 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
         ),
         evidence,
     )
+}
+
+/// A review stage's findings: the report written, then submitted.
+fn managed_review(city: &str) -> Reply {
+    let draft = crate::tools::propose_plan::DRAFT;
+    let body = format!(
+        "# Works as described, with one thing to tidy\n\n\
+         ## Summary\n\n\
+         A rehearsal review of {city} by the mock model, run on a factory line.\n\n\
+         ## Findings\n\n\
+         - **Should fix** \u{2014} `README.md:1`: an example finding, so the packet has \
+         something to show.\n\n\
+         ## Recommendations\n\n\
+         1. Address the finding above, then merge.\n\n\
+         (Drafted by the mock model \u{2014} no real review was done.)"
+    );
+    Reply::Acts(
+        Acts::plain(vec![
+            Act {
+                id: "mock-line-review-draft".to_string(),
+                tool: "patch".to_string(),
+                input: serde_json::json!({
+                    "path": draft,
+                    "patches": [{ "operation": "overwrite", "newText": body }]
+                }),
+            },
+            Act {
+                id: "mock-line-review".to_string(),
+                tool: "submit_review".to_string(),
+                input: serde_json::json!({
+                    "report": draft,
+                    "recommendation": "changes",
+                    "comments": [
+                        { "body": "Thanks for this. One small point below. (Drafted by the mock model.)" },
+                        { "path": "README.md", "line": 1, "body": "Could this handle the empty case?" }
+                    ]
+                }),
+            },
+        ])
+        .saying("I'll write the findings down and file them."),
+    )
+}
+
+/// Triage, rehearsed: a deterministic reading of a `[TRIAGE …]` prompt.
+///
+/// Words like "bug", "crash", "broken" or "fix" read as a bug for the bug-fix
+/// line, anything else as a feature. An exact title match against the open
+/// work listed is a duplicate. Markers steer it: `[[triage:unsure]]` (low
+/// confidence), `[[triage:large]]` (XL), `[[triage:risky]]` (HIGH) and
+/// `[[triage:out-of-scope]]`.
+fn triage_reply(prompt: &str) -> Reply {
+    let request = prompt
+        .split_once("\nThe request:\n")
+        .map(|(_, r)| r)
+        .unwrap_or_default();
+    let lower = request.to_ascii_lowercase();
+    let title = request
+        .lines()
+        .find_map(|l| l.strip_prefix("Title: "))
+        .unwrap_or_default()
+        .trim();
+    let lines: Vec<&str> = prompt
+        .split_once("\nLines:\n")
+        .map(|(_, rest)| rest)
+        .unwrap_or_default()
+        .lines()
+        .take_while(|l| l.starts_with("- "))
+        .filter_map(|l| l[2..].split(':').next())
+        .collect();
+    let duplicates: Vec<String> = prompt
+        .split_once("\nOpen work it might repeat:\n")
+        .map(|(_, rest)| rest)
+        .unwrap_or_default()
+        .lines()
+        .take_while(|l| l.starts_with("- "))
+        .filter_map(|l| l[2..].split_once(": "))
+        .filter(|(_, t)| !title.is_empty() && t.trim().eq_ignore_ascii_case(title))
+        .map(|(id, _)| id.to_string())
+        .collect();
+    let has = |m: &str| lower.contains(&format!("[[triage:{m}]]"));
+    let bug = ["bug", "crash", "broken", "fix", "error", "fails"]
+        .iter()
+        .any(|w| lower.contains(w));
+    let (kind, wanted) = if has("out-of-scope") {
+        ("out-of-scope", "bug-fix")
+    } else if bug {
+        ("bug", "bug-fix")
+    } else {
+        ("feature", "feature")
+    };
+    let line = if lines.contains(&wanted) {
+        wanted
+    } else {
+        lines.first().copied().unwrap_or(wanted)
+    };
+    let report = serde_json::json!({
+        "kind": kind,
+        "size": if has("large") { "XL" } else { "S" },
+        "risk": if has("risky") { "HIGH" } else { "LOW" },
+        "confidence": if has("unsure") { 0.55 } else { 0.92 },
+        "duplicates": duplicates,
+        "line": line,
+        "priority": 3,
+        "rationale": format!(
+            "Reads as a {kind}; the mock model sorted it by its words, not its meaning."
+        ),
+        "reply": if kind == "out-of-scope" {
+            serde_json::Value::from("Thanks for raising this. It is outside what this project \
+                                     takes on, so we are closing it. (Drafted by the mock model.)")
+        } else {
+            serde_json::Value::Null
+        },
+    });
+    Reply::Spoke(Draft {
+        summary: format!("Triaged as a {kind}."),
+        body: report.to_string(),
+    })
 }
 
 /// The last thing the user *asked for*, which is what a scenario is chosen from.

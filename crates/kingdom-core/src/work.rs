@@ -357,6 +357,15 @@ pub struct WorkItem {
     pub trail: Vec<TrailEntry>,
     #[serde(default)]
     pub cost: Cost,
+    /// The intake request it was dispatched from, if it came through intake.
+    #[serde(default)]
+    pub from_request: Option<crate::intake::RequestId>,
+    /// The issue or pull request it is about, if any.
+    #[serde(default)]
+    pub external: Option<crate::intake::External>,
+    /// Why its risk is what it is, in the user's words.
+    #[serde(default)]
+    pub risk_reasons: Vec<String>,
     #[serde(default)]
     pub created_at: Option<Timestamp>,
     #[serde(default)]
@@ -395,6 +404,9 @@ impl WorkItem {
             landed: None,
             trail: Vec::new(),
             cost: Cost::default(),
+            from_request: None,
+            external: None,
+            risk_reasons: Vec::new(),
             created_at: at,
             updated_at: at,
         };
@@ -444,6 +456,21 @@ impl WorkItem {
             .map(|r| r.summary.as_str())
     }
 
+    /// Whether it is waiting at QC with nothing to make a person look twice:
+    /// LOW risk, every check run and passed, no doubts. Such items can be
+    /// accepted together.
+    pub fn batch_acceptable(&self) -> bool {
+        matches!(self.state, ItemState::Waiting(_))
+            && self.stage_kind() == Some(StageKind::Qc)
+            && self.risk == Risk::Low
+            && self.doubts.is_empty()
+            && !self.checks.is_empty()
+            && self
+                .checks
+                .iter()
+                .all(|c| c.outcome == CheckOutcome::Passed)
+    }
+
     /// The gate's reason, while it is waiting on one.
     pub fn waiting_because(&self) -> Option<&str> {
         match &self.state {
@@ -451,6 +478,14 @@ impl WorkItem {
             _ => None,
         }
     }
+}
+
+/// The order the QC inbox reads in: highest risk first, then oldest.
+pub fn qc_order(a: &WorkItem, b: &WorkItem) -> std::cmp::Ordering {
+    b.risk
+        .cmp(&a.risk)
+        .then(a.created_at.cmp(&b.created_at))
+        .then(a.number().cmp(&b.number()))
 }
 
 /// Lightweight notice that an item changed, for the floor's live view.
@@ -481,6 +516,63 @@ impl ItemPulse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn at_qc(n: u64, risk: Risk, made: i64) -> WorkItem {
+        let mut item = WorkItem::new(
+            WorkItemId::numbered(n),
+            CityId::new("web"),
+            "A change",
+            Pipeline::change(),
+            Some(Timestamp(made)),
+        );
+        item.stage = item
+            .line
+            .stages
+            .iter()
+            .position(|s| s.kind == StageKind::Qc)
+            .unwrap();
+        item.state = ItemState::Waiting(Gate { why: "x".into() });
+        item.risk = risk;
+        item.checks = vec![CheckResult {
+            name: "tests".into(),
+            cmd: "true".into(),
+            outcome: CheckOutcome::Passed,
+            log: None,
+            millis: 1,
+        }];
+        item
+    }
+
+    #[test]
+    fn qc_reads_highest_risk_first_then_oldest() {
+        let mut items = [
+            at_qc(1, Risk::Low, 10),
+            at_qc(2, Risk::High, 30),
+            at_qc(3, Risk::Medium, 20),
+            at_qc(4, Risk::High, 5),
+        ];
+        items.sort_by(qc_order);
+        let order: Vec<u64> = items.iter().map(WorkItem::number).collect();
+        assert_eq!(order, vec![4, 2, 3, 1]);
+    }
+
+    #[test]
+    fn only_low_risk_all_green_items_batch_accept() {
+        assert!(at_qc(1, Risk::Low, 1).batch_acceptable());
+        assert!(!at_qc(1, Risk::Medium, 1).batch_acceptable());
+
+        let mut doubted = at_qc(1, Risk::Low, 1);
+        doubted.doubts.push("tests were skipped".into());
+        assert!(!doubted.batch_acceptable());
+
+        let mut unchecked = at_qc(1, Risk::Low, 1);
+        unchecked.checks.clear();
+        assert!(!unchecked.batch_acceptable());
+
+        let mut skipped = at_qc(1, Risk::Low, 1);
+        skipped.checks[0].outcome = CheckOutcome::Skipped;
+        assert!(!skipped.batch_acceptable());
+    }
 
     #[test]
     fn ids_number_and_are_recognised() {

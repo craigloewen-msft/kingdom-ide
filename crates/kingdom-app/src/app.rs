@@ -1,7 +1,7 @@
 //! The application shell and root component.
 
 use crate::api::{get_kingdom, open_kingdom};
-use crate::components::factory::{Floor, OrderPage, QcInbox, Shell, Upcoming};
+use crate::components::factory::{Floor, IntakePage, OrderPage, QcInbox, Shell, Upcoming};
 use crate::components::{Conversation, PullRequestsView, SharedResourcesView};
 use kingdom_core::{Attention, CityId, Isolation, Kingdom, ModelChoice, Plan, WorkspaceMode};
 use leptos::prelude::*;
@@ -108,6 +108,10 @@ pub struct KingdomState {
     /// replacing the kingdom every two seconds would re-run everything that
     /// reads a plan.
     pub items: RwSignal<Vec<kingdom_core::WorkItem>>,
+    /// Every intake request, refreshed with `items`.
+    pub requests: RwSignal<Vec<kingdom_core::Request>>,
+    /// Whether intake is switched on, refreshed with `items`.
+    pub intake_on: RwSignal<bool>,
     /// What each plan wants of the King, as the server last said.
     ///
     /// A cache beside the kingdom rather than a field on `Plan`, and the reason
@@ -165,6 +169,8 @@ impl KingdomState {
             isolation: RwSignal::new(Isolation::default()),
             mounts: RwSignal::new(None),
             items: RwSignal::new(Vec::new()),
+            requests: RwSignal::new(Vec::new()),
+            intake_on: RwSignal::new(true),
             attention: RwSignal::new(std::collections::HashMap::new()),
             last_activity: RwSignal::new(std::collections::HashMap::new()),
         }
@@ -565,16 +571,7 @@ pub fn App() -> impl IntoView {
                         <Route path=path!("pulls") view=PullRequestsView/>
                         <Route path=path!("plant") view=SharedResourcesView/>
                         <Route path=path!("resources") view=SharedResourcesView/>
-                        <Route
-                            path=path!("intake")
-                            view=|| view! {
-                                <Upcoming
-                                    title="Intake"
-                                    blurb="Every request from every source, triaged and routed to a line."
-                                    milestone="M2"
-                                />
-                            }
-                        />
+                        <Route path=path!("intake") view=IntakePage/>
                         <Route path=path!("qc") view=QcInbox/>
                         <Route
                             path=path!("andon")

@@ -81,6 +81,7 @@ const MEASURE: &[NavLink] = &[
 /// screens never drops it.
 pub fn project_href(path: &str, project: Option<&CityId>) -> String {
     match project {
+        Some(p) if path.contains('?') => format!("{path}&project={p}"),
         Some(p) => format!("{path}?project={p}"),
         None => path.to_string(),
     }
@@ -189,6 +190,16 @@ pub fn Shell() -> impl IntoView {
         state.kingdom.set(kingdom_core::Kingdom::unopened());
     });
 
+    let intake_switch = Action::new(move |on: &bool| {
+        let on = *on;
+        async move {
+            match crate::factory_api::set_intake_on(on).await {
+                Ok(()) => state.intake_on.set(on),
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+        }
+    });
+
     let nav_group = move |title: &'static str, links: &'static [NavLink]| {
         let items = links
             .iter()
@@ -200,7 +211,14 @@ pub fn Shell() -> impl IntoView {
                 };
                 let count = move || {
                     let t = tally.get();
+                    let asking = move || {
+                        let project = state.project.get();
+                        state
+                            .requests
+                            .with(|rs| super::intake::needing_you(rs, project.as_ref()))
+                    };
                     match path {
+                        "/intake" => Some((asking(), "hot")),
                         "/floor" => Some((t.working + t.awaiting + t.stopped, "")),
                         "/qc" => Some((t.awaiting, "hot")),
                         "/andon" => Some((t.stopped, "red")),
@@ -266,6 +284,19 @@ pub fn Shell() -> impl IntoView {
                     }}
                 </select>
                 <div class="spacer"></div>
+                <button
+                    class="stat intake-switch"
+                    class:off=move || !state.intake_on.get()
+                    title="Off: sources are not polled and what they bring is not dispatched. Triage still runs, and orders you type still go."
+                    on:click=move |_| {
+                        intake_switch.dispatch(!state.intake_on.get_untracked());
+                    }
+                >
+                    <span class=move || {
+                        if state.intake_on.get() { "dot green" } else { "dot grey" }
+                    }></span>
+                    {move || if state.intake_on.get() { "Intake on" } else { "Intake off" }}
+                </button>
                 <span class="stat" title="Work with an agent on it, or queued for one">
                     <span class="dot green" class:pulse=move || { tally.get().working > 0 }></span>
                     <b>{move || tally.get().working}</b>
@@ -335,6 +366,10 @@ mod tests {
         assert_eq!(
             project_href("/qc", Some(&CityId::new("agora"))),
             "/qc?project=agora"
+        );
+        assert_eq!(
+            project_href("/intake?request=RQ-1", Some(&CityId::new("agora"))),
+            "/intake?request=RQ-1&project=agora"
         );
     }
 }

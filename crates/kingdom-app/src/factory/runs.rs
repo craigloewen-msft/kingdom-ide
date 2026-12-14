@@ -49,28 +49,32 @@ async fn open(item: &WorkItem) -> Result<PlanId, String> {
         std::path::Path::new(&kingdom.root).join(&city.path)
     };
 
-    let workspace = crate::worktree::prepare(
-        &city_root,
-        &WorkspaceMode::default(),
-        &kingdom_core::slug_for_prompt(&item.title),
-    )
-    .await
-    .map_err(|e| format!("Could not cut a workspace for {}: {e}", item.id))?;
-
     let isolation = item.line.isolation;
     if isolation.is_isolated() {
         crate::namespaces::availability().map_err(|e| e.to_string())?;
     }
 
     let id = PlanId::new(format!("plan-{}", crate::api::next_plan_number()));
-    let mut plan = Plan::opened(
-        id.clone(),
-        item.project.clone(),
-        &item.request,
-        &choice,
-        workspace,
-        isolation,
-    );
+    let mut plan = match pull_request_of(item) {
+        Some(number) => open_on_pull_request(&id, item, &city_root, number, &choice).await?,
+        None => {
+            let workspace = crate::worktree::prepare(
+                &city_root,
+                &WorkspaceMode::default(),
+                &kingdom_core::slug_for_prompt(&item.title),
+            )
+            .await
+            .map_err(|e| format!("Could not cut a workspace for {}: {e}", item.id))?;
+            Plan::opened(
+                id.clone(),
+                item.project.clone(),
+                &item.request,
+                &choice,
+                workspace,
+                isolation,
+            )
+        }
+    };
     plan.title = item.title.clone();
     plan.managed_by = Some(item.id.clone());
     crate::api::open_plan(plan, None).map_err(|e| e.to_string())?;
@@ -79,9 +83,60 @@ async fn open(item: &WorkItem) -> Result<PlanId, String> {
     Ok(id)
 }
 
+/// The pull request an item is about, if it is about one.
+fn pull_request_of(item: &WorkItem) -> Option<u64> {
+    item.external
+        .as_ref()
+        .filter(|e| e.key.starts_with("pr:"))
+        .map(|e| e.number)
+}
+
+/// A run checked out on a pull request's head, as `api::begin_review` opens
+/// one: read again from GitHub, fetched into its own worktree, with the
+/// push-refusing hook written and the review's remit.
+async fn open_on_pull_request(
+    id: &PlanId,
+    item: &WorkItem,
+    city_root: &std::path::Path,
+    number: u64,
+    choice: &ModelChoice,
+) -> Result<Plan, String> {
+    use kingdom_core::{pull_request, NoteKind, PullRequestRef};
+
+    let (pull, remote) = crate::github::view(city_root, number).await?;
+    let discussion = crate::github::discussion(city_root, number).await;
+    let mode = WorkspaceMode::PullRequest(PullRequestRef::of(&pull, remote));
+    let workspace = crate::worktree::prepare(city_root, &mode, "")
+        .await
+        .map_err(|e| format!("Could not check out #{number} for {}: {e}", item.id))?;
+    let mut pull = pull;
+    if let Some(checked_out) = workspace.mode.pull_request() {
+        pull.head_sha = checked_out.head_sha.clone();
+    }
+    let mut plan = Plan::opened_for_review(
+        id.clone(),
+        item.project.clone(),
+        pull_request::review_title(&pull),
+        pull_request::review_prompt(&pull, "", discussion.as_ref().ok()),
+        choice,
+        workspace.clone(),
+        item.line.isolation,
+    );
+    if let Ok(d) = discussion {
+        plan.pr_discussion = Some(d);
+    }
+    if let Err(e) = crate::tools::write_review_hooks(std::path::Path::new(&workspace.path)) {
+        plan.note(
+            NoteKind::Failed,
+            format!("The hook that stops this checkout pushing could not be written ({e})."),
+        );
+    }
+    Ok(plan)
+}
+
 /// The model a stage names, checked against what is on offer. The mock is
 /// always served, so naming it needs no round trip to every provider.
-async fn choose(wanted: Option<&ModelChoice>) -> ModelChoice {
+pub(crate) async fn choose(wanted: Option<&ModelChoice>) -> ModelChoice {
     match wanted {
         Some(c) if c.model == crate::llm::mock::MODEL_ID => c.clone(),
         _ => crate::llm::catalogue::catalogue().await.resolve(wanted),

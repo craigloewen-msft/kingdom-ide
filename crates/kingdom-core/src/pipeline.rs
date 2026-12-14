@@ -340,6 +340,9 @@ pub struct Pipeline {
     /// Most items of this line running at once.
     #[serde(default)]
     pub wip: Option<u32>,
+    /// The highest risk triage may dispatch to this line without the user.
+    #[serde(default = "default_auto_dispatch")]
+    pub auto_dispatch: crate::work::Risk,
     pub stages: Vec<Stage>,
     #[serde(default)]
     pub origin: LineOrigin,
@@ -351,6 +354,10 @@ fn default_repair_loops() -> u32 {
 
 fn default_sample_every() -> u32 {
     5
+}
+
+fn default_auto_dispatch() -> crate::work::Risk {
+    crate::work::Risk::Medium
 }
 
 impl Pipeline {
@@ -365,6 +372,7 @@ impl Pipeline {
             repair_loops: default_repair_loops(),
             sample_every: default_sample_every(),
             wip: None,
+            auto_dispatch: default_auto_dispatch(),
             stages,
             origin: LineOrigin::BuiltIn,
         }
@@ -449,6 +457,12 @@ impl Pipeline {
         self.accepts.iter().any(|a| a == "pr" || a == "pr-findings")
     }
 
+    /// Whether any of its agents change the work, as opposed to only reading
+    /// it. Untrusted text may start a line that only reads.
+    pub fn builds(&self) -> bool {
+        self.stages.iter().any(|s| s.kind.builds())
+    }
+
     /// The nearest stage at or before `from` whose agent changes the work:
     /// where failures and rework notes are sent.
     pub fn build_stage_before(&self, from: usize) -> Option<usize> {
@@ -517,6 +531,8 @@ struct RawLine {
     sample_every: Option<u32>,
     #[serde(default)]
     wip: Option<u32>,
+    #[serde(default)]
+    auto_dispatch: Option<String>,
     #[serde(default, rename = "stage")]
     stages: Vec<RawStage>,
 }
@@ -601,6 +617,20 @@ impl RawLine {
                 "must be at least 1 (1 samples every item)".into(),
             ));
         }
+        let auto_dispatch = match self.auto_dispatch.as_deref().map(str::to_ascii_lowercase) {
+            None => default_auto_dispatch(),
+            Some(r) => match r.as_str() {
+                "low" => crate::work::Risk::Low,
+                "med" | "medium" => crate::work::Risk::Medium,
+                "high" => crate::work::Risk::High,
+                _ => {
+                    return Err(bad(
+                        "auto_dispatch".into(),
+                        format!("\"{r}\" is not one of low, med, high"),
+                    ))
+                }
+            },
+        };
         if self.stages.is_empty() {
             return Err(bad(
                 "stage".into(),
@@ -703,6 +733,7 @@ impl RawLine {
             repair_loops: self.repair_loops.unwrap_or_else(default_repair_loops),
             sample_every: self.sample_every.unwrap_or_else(default_sample_every),
             wip: self.wip,
+            auto_dispatch,
             stages,
             origin,
         })

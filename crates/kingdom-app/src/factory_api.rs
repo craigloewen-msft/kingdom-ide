@@ -4,7 +4,7 @@
 //! server gets the body. The bodies are thin -- each hands one request to the
 //! engine (`factory::engine`), which owns every change to an item.
 
-use kingdom_core::{Pipeline, Verdict, WorkItem};
+use kingdom_core::{IntakeOverview, Pipeline, Request, Verdict, WorkItem};
 use leptos::prelude::*;
 
 #[cfg(feature = "ssr")]
@@ -116,4 +116,86 @@ pub async fn item_log(id: String, name: String) -> Result<String, ServerFnError>
     let root = std::path::PathBuf::from(&crate::api::lock()?.root);
     crate::factory::executors::read_log(&root, &kingdom_core::WorkItemId::new(id), &name)
         .ok_or_else(|| fail("There is no such log for that work order."))
+}
+
+// ---------------------------------------------------------------- intake --
+
+#[cfg(feature = "ssr")]
+fn request_id(id: String) -> kingdom_core::RequestId {
+    kingdom_core::RequestId::new(id)
+}
+
+/// Every intake request, oldest first, and whether intake is switched on.
+#[server(ListRequests, "/api")]
+pub async fn list_requests() -> Result<(Vec<Request>, bool), ServerFnError> {
+    let requests = crate::api::lock()?.requests.clone();
+    Ok((requests, crate::factory::intake::is_on()))
+}
+
+/// The intake switch, and every configured source with how its last poll went.
+#[server(IntakeStatus, "/api")]
+pub async fn intake_status() -> Result<IntakeOverview, ServerFnError> {
+    Ok(crate::factory::intake::overview())
+}
+
+/// Switches intake on or off. Off, nothing is polled or dispatched; triage
+/// still runs, so what arrived is ready when it comes back on.
+#[server(SetIntakeOn, "/api")]
+pub async fn set_intake_on(on: bool) -> Result<(), ServerFnError> {
+    crate::factory::intake::switch(on).map_err(fail)
+}
+
+/// Polls every source now rather than at the next interval.
+#[server(PollSources, "/api")]
+pub async fn poll_sources() -> Result<usize, ServerFnError> {
+    crate::factory::intake::poll().await.map_err(fail)
+}
+
+/// An order for triage to route: the user's words, no line chosen.
+#[server(SubmitRequest, "/api")]
+pub async fn submit_request(project: String, text: String) -> Result<Request, ServerFnError> {
+    let project = kingdom_core::CityId::new(project);
+    project_root(&project)?;
+    crate::factory::intake::order(&project, &text).map_err(fail)
+}
+
+/// The user's dispatch: onto `line`, or the one triage chose. His press is
+/// the confirmation an untrusted request needs.
+#[server(DispatchRequest, "/api")]
+pub async fn dispatch_request(id: String, line: Option<String>) -> Result<WorkItem, ServerFnError> {
+    let line = line.filter(|l| !l.trim().is_empty());
+    crate::factory::intake::confirm(&request_id(id), line.as_deref()).map_err(fail)
+}
+
+#[server(DeclineRequest, "/api")]
+pub async fn decline_request(id: String, reason: String) -> Result<Request, ServerFnError> {
+    crate::factory::intake::decline(&request_id(id), &reason).map_err(fail)
+}
+
+/// Sends a request through triage again.
+#[server(RetriageRequest, "/api")]
+pub async fn retriage_request(id: String) -> Result<Request, ServerFnError> {
+    crate::factory::intake::retriage(&request_id(id)).map_err(fail)
+}
+
+/// Accepts every one of `ids` that is still waiting at QC, low risk and
+/// green. Returns how many were accepted; anything that has changed since
+/// the user looked is left for him.
+#[server(AcceptBatch, "/api")]
+pub async fn accept_batch(ids: Vec<String>) -> Result<usize, ServerFnError> {
+    let mut accepted = 0;
+    for id in ids {
+        let id = kingdom_core::WorkItemId::new(id);
+        let ok = crate::factory::engine::item(&id).is_some_and(|i| i.batch_acceptable());
+        if ok
+            && crate::factory::engine::apply(
+                &id,
+                kingdom_core::flow::Event::Verdict(Verdict::Accept),
+            )
+            .is_ok()
+        {
+            accepted += 1;
+        }
+    }
+    Ok(accepted)
 }

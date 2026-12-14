@@ -6,6 +6,7 @@
 
 mod badges;
 mod floor;
+mod intake;
 mod items;
 mod order;
 mod qc;
@@ -14,6 +15,7 @@ mod upcoming;
 
 pub(crate) use badges::{badge_for, rail_clock, since};
 pub use floor::Floor;
+pub use intake::IntakePage;
 pub use order::OrderPage;
 pub use qc::QcInbox;
 pub use shell::{project_href, Shell};
