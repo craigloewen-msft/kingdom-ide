@@ -25,6 +25,11 @@ const OPERATE: &[NavLink] = &[
         label: "Floor",
     },
     NavLink {
+        path: "/queue",
+        icon: "\u{2630}",
+        label: "Queue",
+    },
+    NavLink {
         path: "/intake",
         icon: "\u{21e3}",
         label: "Intake",

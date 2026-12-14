@@ -15,6 +15,7 @@ mod metrics;
 mod order;
 mod plant;
 mod qc;
+mod queue;
 mod shell;
 mod standards;
 
@@ -28,5 +29,6 @@ pub use metrics::MetricsPage;
 pub use order::OrderPage;
 pub use plant::PlantPage;
 pub use qc::QcInbox;
+pub use queue::QueuePage;
 pub use shell::{project_href, Shell};
 pub use standards::StandardsPage;

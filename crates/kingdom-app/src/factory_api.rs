@@ -87,6 +87,16 @@ pub async fn qc_verdict(id: String, verdict: Verdict) -> Result<WorkItem, Server
     .map_err(fail)
 }
 
+/// Moves an item in the queue, and returns every item, as the queue now stands.
+#[server(MoveInQueue, "/api")]
+pub async fn move_in_queue(
+    id: String,
+    motion: kingdom_core::queue::Move,
+) -> Result<Vec<WorkItem>, ServerFnError> {
+    crate::factory::engine::reorder(&kingdom_core::WorkItemId::new(id), motion).map_err(fail)?;
+    Ok(crate::api::lock()?.items.clone())
+}
+
 /// Pulls the cord on one item: whatever it is doing stops, and it waits.
 #[server(StopItem, "/api")]
 pub async fn stop_item(id: String, why: Option<String>) -> Result<WorkItem, ServerFnError> {

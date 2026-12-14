@@ -289,7 +289,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_port_taken_outside_the_factory_is_waited_for() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // Every interface, since `port_taken` checks 0.0.0.0 too: a port
+        // free only on loopback may be in use elsewhere once we let go.
+        let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
         let p = listener.local_addr().unwrap().port();
         let mut seen = Vec::new();
         let refused = acquire(

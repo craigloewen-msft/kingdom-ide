@@ -542,6 +542,10 @@ pub struct WorkItem {
     /// When it shipped, finished or was scrapped.
     #[serde(default)]
     pub finished_at: Option<Timestamp>,
+    /// Where the user put it in the queue: higher is dispatched sooner.
+    /// Zero for anything he has not moved.
+    #[serde(default)]
+    pub priority: i64,
     #[serde(default)]
     pub created_at: Option<Timestamp>,
     #[serde(default)]
@@ -592,6 +596,7 @@ impl WorkItem {
             outcome: None,
             cleared: None,
             finished_at: None,
+            priority: 0,
             created_at: at,
             updated_at: at,
         };

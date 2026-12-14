@@ -108,10 +108,12 @@ pub fn tick() {
     watchdog();
     super::watch::tick();
     super::kaizen::tick();
-    let (root, items): (String, Vec<WorkItem>) = match lock() {
+    let (root, mut items): (String, Vec<WorkItem>) = match lock() {
         Ok(k) => (k.root.clone(), k.items.clone()),
         Err(_) => return,
     };
+    // Dispatch in the order the user set on the queue screen.
+    kingdom_core::queue::sort(&mut items);
 
     // Orphans first: an effect the machine is waiting on that nobody is
     // performing. They already hold a slot, by the machine's reckoning.
@@ -532,6 +534,24 @@ pub fn amend(
     store::save(&root, &next).map_err(|e| format!("Could not record {id}: {e}"))?;
     k.items[index] = next.clone();
     Ok(Some(next))
+}
+
+/// Moves an item in the queue. Every item whose place changes is saved.
+pub fn reorder(id: &WorkItemId, motion: kingdom_core::queue::Move) -> Result<(), String> {
+    let mut k = lock().map_err(|e| e.to_string())?;
+    if !k.items.iter().any(|i| &i.id == id) {
+        return Err(format!("There is no {id} in this factory."));
+    }
+    let root = std::path::PathBuf::from(&k.root);
+    for (moved, priority) in kingdom_core::queue::reorder(&k.items, id, motion) {
+        if let Some(item) = k.items.iter_mut().find(|i| i.id == moved) {
+            item.priority = priority;
+            store::save(&root, item).map_err(|e| format!("Could not record {moved}: {e}"))?;
+        }
+    }
+    drop(k);
+    nudge();
+    Ok(())
 }
 
 /// Opens a new item on `line` for `project`. The line is snapshotted: an item

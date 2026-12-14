@@ -37,6 +37,7 @@ pub mod pipeline;
 pub mod plant;
 pub mod proposal;
 pub mod pull_request;
+pub mod queue;
 pub mod review;
 pub mod risk;
 pub mod sample;

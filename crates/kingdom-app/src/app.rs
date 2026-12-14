@@ -3,7 +3,7 @@
 use crate::api::{get_kingdom, open_kingdom};
 use crate::components::factory::{
     AndonPage, Floor, IntakePage, IntakeSourcesPage, LedgerPage, LinesPage, MetricsPage, OrderPage,
-    PlantPage, QcInbox, Shell, StandardsPage,
+    PlantPage, QcInbox, QueuePage, Shell, StandardsPage,
 };
 use crate::components::{Conversation, PullRequestsView, SharedResourcesView};
 use kingdom_core::{Attention, CityId, Isolation, Kingdom, ModelChoice, Plan, WorkspaceMode};
@@ -586,6 +586,7 @@ pub fn App() -> impl IntoView {
                         <Route path=path!("standards") view=StandardsPage/>
                         <Route path=path!("metrics") view=MetricsPage/>
                         <Route path=path!("ledger") view=LedgerPage/>
+                        <Route path=path!("queue") view=QueuePage/>
                     </ParentRoute>
                 </Routes>
             </Router>
