@@ -24,13 +24,18 @@ fn forwards() -> std::sync::MutexGuard<'static, HashMap<String, Forward>> {
 }
 
 pub(super) fn selected() -> Result<bool, String> {
+    // Tests exercise the local-Docker paths and must not read the process
+    // environment; the default itself is pinned by `runtime`'s own test.
+    if cfg!(test) {
+        return Ok(false);
+    }
     runtime(crate::profile::env("CONTAINER_RUNTIME").as_deref())
 }
 
 fn runtime(value: Option<&str>) -> Result<bool, String> {
     match value {
-        None | Some("docker") => Ok(false),
-        Some("wslc") => Ok(true),
+        Some("docker") => Ok(false),
+        None | Some("wslc") => Ok(true),
         Some(other) => Err(format!(
             "unknown KINGDOM_CONTAINER_RUNTIME `{other}`; use `docker` or `wslc`"
         )),
@@ -151,8 +156,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_remote_runtime_is_opt_in_and_invalid_choices_are_errors() {
-        assert_eq!(runtime(None), Ok(false));
+    fn the_remote_runtime_is_the_default_and_invalid_choices_are_errors() {
+        assert_eq!(runtime(None), Ok(true));
         assert_eq!(runtime(Some("docker")), Ok(false));
         assert_eq!(runtime(Some("wslc")), Ok(true));
         assert!(runtime(Some("podman")).unwrap_err().contains("podman"));

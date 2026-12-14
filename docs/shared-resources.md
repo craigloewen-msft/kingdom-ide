@@ -19,18 +19,19 @@ things in the code, so a second kind is a variant rather than a rewrite: see
 
 ### WSL container runtime
 
-On WSL, install [wslc-remote](https://github.com/craigloewen-msft/WSLc-remote),
-run `wslc _check`, and put this in `.kingdom.env`:
+On WSL, install [wslc-remote](https://github.com/craigloewen-msft/WSLc-remote)
+and run `wslc _check`. This is the default runtime; to use the local Docker
+daemon instead, put this in `.factory.env`:
 
 ```dotenv
-FACTORY_CONTAINER_RUNTIME=wslc
+FACTORY_CONTAINER_RUNTIME=docker
 ```
 
 Declarations still use `type = "docker"` and ordinary image and volume names.
 Kingdom runs Docker commands through `wslc system session run docker`, so the
 containers, networks and durable volumes live in WSL's container runtime VM,
-not the distro's Docker daemon. Unset the option, or set it to `docker`, to
-keep using the local daemon.
+not the distro's Docker daemon. Set the option to `docker` to use the local
+daemon.
 
 The VM's bridge addresses are not reachable from the distro. Kingdom therefore
 tunnels each running resource through `wslc` to a free port on the distro's
