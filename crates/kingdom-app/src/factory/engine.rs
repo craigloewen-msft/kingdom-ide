@@ -245,10 +245,43 @@ pub fn note_waiting(id: &WorkItemId, waiting_on: Option<String>) {
     let root = std::path::PathBuf::from(&k.root);
     if let Some(item) = k.items.iter_mut().find(|i| &i.id == id) {
         if item.waiting_on != waiting_on {
+            item.waiting_since = match (&item.waiting_on, &waiting_on) {
+                (_, None) => None,
+                (None, Some(_)) => Some(now_ms()),
+                (Some(_), Some(_)) => item.waiting_since,
+            };
             item.waiting_on = waiting_on;
             let saved = item.clone();
             let _ = store::save(&root, &saved);
         }
+    }
+}
+
+fn now_ms() -> i64 {
+    kingdom_core::Timestamp::now()
+        .map(|t| t.0)
+        .unwrap_or_default()
+}
+
+/// Records that a station started running `cmd` for an item. Not an event.
+pub fn note_command_started(id: &WorkItemId, label: &str, cmd: &str) {
+    with_item(id, |item| {
+        item.command_started(kingdom_core::CommandRun::new(label, cmd, now_ms()))
+    });
+}
+
+/// Records that the item's running command ended with `exit`.
+pub fn note_command_finished(id: &WorkItemId, exit: Option<i32>) {
+    with_item(id, |item| item.command_finished(now_ms(), exit));
+}
+
+fn with_item(id: &WorkItemId, change: impl FnOnce(&mut WorkItem)) {
+    let Ok(mut k) = lock() else { return };
+    let root = std::path::PathBuf::from(&k.root);
+    if let Some(item) = k.items.iter_mut().find(|i| &i.id == id) {
+        change(item);
+        let saved = item.clone();
+        let _ = store::save(&root, &saved);
     }
 }
 

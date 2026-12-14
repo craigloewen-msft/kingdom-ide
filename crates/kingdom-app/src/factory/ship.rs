@@ -71,7 +71,11 @@ pub async fn ship(item: &WorkItem, attempt: u32) -> Event {
     // Whether the base moved since the work was cut. If it did not, the commit
     // that lands is exactly the tree verify already passed, and running every
     // check again would only repeat a full build and test for no new answer.
-    let rebased = match crate::worktree::ready_to_land(&city_root, &workspace, &message).await {
+    let id = &item.id;
+    super::engine::note_command_started(id, "ship: rebase onto base", "git rebase + squash");
+    let ready = crate::worktree::ready_to_land(&city_root, &workspace, &message).await;
+    super::engine::note_command_finished(id, Some(if ready.is_ok() { 0 } else { 1 }));
+    let rebased = match ready {
         Ok(crate::worktree::Ready::Land { rebased }) => rebased,
         Ok(crate::worktree::Ready::InPlace(_)) => false,
         Ok(crate::worktree::Ready::Refused(why)) => return Event::ShipRefused { why },
@@ -124,11 +128,21 @@ pub async fn ship(item: &WorkItem, attempt: u32) -> Event {
     crate::terminal::shutdown(&run);
     crate::namespaces::shutdown(&run);
 
+    super::engine::note_command_started(
+        id,
+        "ship: landing",
+        if workspace.is_isolated() {
+            "git land (fast-forward base)"
+        } else {
+            "git merge --squash"
+        },
+    );
     let finish = if workspace.is_isolated() {
         crate::worktree::land(&city_root, &workspace).await
     } else {
         crate::worktree::merge(&city_root, &workspace, &message).await
     };
+    super::engine::note_command_finished(id, Some(if finish.is_ok() { 0 } else { 1 }));
     let finish = match finish {
         Ok(f) => f,
         Err(e) => {

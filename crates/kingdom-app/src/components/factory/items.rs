@@ -285,9 +285,95 @@ pub(crate) fn Stepper(item: Memo<Option<WorkItem>>) -> impl IntoView {
     }
 }
 
+/// A short duration: "45s", "2m 14s", "1h 3m".
+pub(crate) fn short_duration(ms: i64) -> String {
+    let s = ms.max(0) / 1000;
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m {}s", s / 60, s % 60),
+        _ => format!("{}h {}m", s / 3600, (s % 3600) / 60),
+    }
+}
+
+/// What an item's station is running and has run, as of `now`, for the
+/// order page's activity panel: (now running, waiting on, earlier, newest first).
+pub(crate) fn activity(item: &WorkItem, now: i64) -> (Option<String>, Option<String>, Vec<String>) {
+    let running = item.running.as_ref().map(|r| {
+        format!(
+            "{} \u{b7} `{}` \u{b7} {}",
+            r.label,
+            r.cmd,
+            short_duration(r.elapsed_ms(now))
+        )
+    });
+    let waiting = item.waiting_on.as_ref().map(|w| match item.waiting_since {
+        Some(t) => format!("{w} \u{b7} {}", short_duration(now - t)),
+        None => w.clone(),
+    });
+    let earlier = item
+        .commands
+        .iter()
+        .rev()
+        .map(|r| {
+            let how = match r.exit {
+                Some(0) => "passed".to_string(),
+                Some(c) => format!("exit {c}"),
+                None => "did not finish".to_string(),
+            };
+            format!(
+                "{} \u{b7} `{}` \u{b7} {how} \u{b7} {}",
+                r.label,
+                r.cmd,
+                short_duration(r.elapsed_ms(now))
+            )
+        })
+        .collect();
+    (running, waiting, earlier)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kingdom_core::{CityId, Pipeline, WorkItemId};
+
+    #[test]
+    fn activity_shows_the_running_command_its_wait_and_history() {
+        let mut i = item();
+        i.command_started(kingdom_core::CommandRun::new("tests", "cargo test", 0));
+        i.command_finished(5_000, Some(101));
+        i.command_started(kingdom_core::CommandRun::new(
+            "ship: landing",
+            "git merge --squash",
+            10_000,
+        ));
+        i.waiting_on = Some("merge queue, held by WO-2".into());
+        i.waiting_since = Some(70_000);
+        let (now, waiting, earlier) = activity(&i, 145_000);
+        assert_eq!(
+            now.unwrap(),
+            "ship: landing \u{b7} `git merge --squash` \u{b7} 2m 15s"
+        );
+        assert_eq!(waiting.unwrap(), "merge queue, held by WO-2 \u{b7} 1m 15s");
+        assert_eq!(
+            earlier,
+            vec!["tests \u{b7} `cargo test` \u{b7} exit 101 \u{b7} 5s"]
+        );
+        assert_eq!(short_duration(3_720_000), "1h 2m");
+    }
+
+    fn item() -> WorkItem {
+        let line = Pipeline::built_ins()
+            .into_iter()
+            .find(|l| l.id == "change")
+            .unwrap();
+        WorkItem::new(
+            WorkItemId::numbered(1),
+            CityId::new("web"),
+            "Fix it",
+            line,
+            None,
+        )
+    }
 
     #[test]
     fn a_date_reads_as_its_utc_day() {

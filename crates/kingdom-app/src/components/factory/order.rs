@@ -5,7 +5,7 @@
 //! embeds its run's conversation as the logbook.
 
 use super::andon::RemedyBar;
-use super::items::{check_tally, outcome_of, pill_of, whereabouts, Stepper};
+use super::items::{activity, check_tally, outcome_of, pill_of, whereabouts, Stepper};
 use crate::app::KingdomState;
 use crate::components::conversation::ConversationOf;
 use crate::components::Conversation;
@@ -203,8 +203,61 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
     view! {
         <div class="item-actions">
             {callout}
+            <Activity item=item/>
             {move || state.error.get().map(|e| view! { <div class="callout red small">{e}</div> })}
         </div>
+    }
+}
+
+/// What the item's stations are running, waiting on and ran before: a
+/// quiet, collapsed panel under the item's status.
+#[component]
+fn Activity(item: Memo<Option<WorkItem>>) -> impl IntoView {
+    let now = RwSignal::new(clock());
+    #[cfg(feature = "hydrate")]
+    if let Ok(handle) = leptos::leptos_dom::helpers::set_interval_with_handle(
+        move || now.set(clock()),
+        std::time::Duration::from_secs(1),
+    ) {
+        on_cleanup(move || handle.clear());
+    }
+    move || {
+        let i = item.get()?;
+        let (running, waiting, earlier) = activity(&i, now.get());
+        if running.is_none() && waiting.is_none() && earlier.is_empty() {
+            return None;
+        }
+        let summary = running
+            .clone()
+            .map(|r| format!("Running: {r}"))
+            .or_else(|| waiting.clone().map(|w| format!("Waiting on {w}")))
+            .unwrap_or_else(|| format!("{} commands run", earlier.len()));
+        Some(view! {
+            <details class="activity small">
+                <summary class="faint mono">{summary}</summary>
+                {running.map(|r| view! { <div class="mono">"Now: "{r}</div> })}
+                {waiting.map(|w| view! { <div class="mono">"Waiting on: "{w}</div> })}
+                <Show when={let n = earlier.len(); move || n > 0}>
+                    <div class="faint">"Earlier"</div>
+                </Show>
+                <ul class="mono faint">
+                    {earlier.into_iter().map(|e| view! { <li>{e}</li> }).collect_view()}
+                </ul>
+            </details>
+        })
+    }
+}
+
+fn clock() -> i64 {
+    #[cfg(feature = "hydrate")]
+    {
+        js_sys::Date::now() as i64
+    }
+    #[cfg(not(feature = "hydrate"))]
+    {
+        kingdom_core::Timestamp::now()
+            .map(|t| t.0)
+            .unwrap_or_default()
     }
 }
 

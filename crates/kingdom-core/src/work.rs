@@ -602,6 +602,15 @@ pub struct WorkItem {
     /// agent to watch: "re-running tests on the latest base".
     #[serde(default)]
     pub doing: Option<String>,
+    /// When it started waiting behind [`Self::waiting_on`], in milliseconds.
+    #[serde(default)]
+    pub waiting_since: Option<i64>,
+    /// The command its station is running right now, if any.
+    #[serde(default)]
+    pub running: Option<CommandRun>,
+    /// Commands its stations ran, oldest first, the last [`COMMAND_HISTORY`].
+    #[serde(default)]
+    pub commands: Vec<CommandRun>,
     /// Every verdict given at QC, oldest first.
     #[serde(default)]
     pub verdicts: Vec<QcVerdict>,
@@ -668,6 +677,9 @@ impl WorkItem {
             isolation: None,
             waiting_on: None,
             doing: None,
+            waiting_since: None,
+            running: None,
+            commands: Vec::new(),
             verdicts: Vec::new(),
             outcome: None,
             cleared: None,
@@ -679,6 +691,31 @@ impl WorkItem {
         let note = format!("Opened on the {} line.", item.line.name);
         item.log(at, TrailKind::Created, note);
         item
+    }
+
+    /// Starts recording `run` as the command running now. One that was
+    /// still marked running is filed unfinished.
+    pub fn command_started(&mut self, run: CommandRun) {
+        if let Some(old) = self.running.take() {
+            self.file_command(old);
+        }
+        self.running = Some(run);
+    }
+
+    /// Ends the running command at `at` with `exit` (`None`: it could not be
+    /// run, or was cut off) and files it in the history.
+    pub fn command_finished(&mut self, at: i64, exit: Option<i32>) {
+        if let Some(mut run) = self.running.take() {
+            run.finished = Some(at);
+            run.exit = exit;
+            self.file_command(run);
+        }
+    }
+
+    fn file_command(&mut self, run: CommandRun) {
+        self.commands.push(run);
+        let over = self.commands.len().saturating_sub(COMMAND_HISTORY);
+        self.commands.drain(..over);
     }
 
     /// When it settled; for an item written before that was recorded, its
@@ -990,5 +1027,93 @@ mod tests {
         assert_eq!(back, item);
         assert_eq!(back.trail[0].kind, TrailKind::Created);
         assert_eq!(back.delivered(), Some("Fixed the off-by-one"));
+    }
+}
+
+/// How many past commands an item keeps.
+pub const COMMAND_HISTORY: usize = 30;
+
+/// One command a station ran for an item: a check, a repro, a git step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandRun {
+    /// What it was for: "verify: tests", "ship: landing".
+    pub label: String,
+    pub cmd: String,
+    /// Milliseconds since the epoch.
+    pub started: i64,
+    #[serde(default)]
+    pub finished: Option<i64>,
+    #[serde(default)]
+    pub exit: Option<i32>,
+}
+
+impl CommandRun {
+    pub fn new(label: impl Into<String>, cmd: impl Into<String>, started: i64) -> Self {
+        Self {
+            label: label.into(),
+            cmd: cmd.into(),
+            started,
+            finished: None,
+            exit: None,
+        }
+    }
+
+    /// How long it ran, or has been running as of `now`.
+    pub fn elapsed_ms(&self, now: i64) -> i64 {
+        (self.finished.unwrap_or(now) - self.started).max(0)
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    fn item() -> WorkItem {
+        let mut v = serde_json::to_value(WorkItem::new(
+            WorkItemId::numbered(1),
+            CityId::new("web"),
+            "A change",
+            Pipeline::change(),
+            None,
+        ))
+        .unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.remove("running");
+        o.remove("commands");
+        o.remove("waiting_since");
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn an_item_written_before_commands_were_recorded_still_loads() {
+        let i = item();
+        assert!(i.running.is_none() && i.commands.is_empty() && i.waiting_since.is_none());
+    }
+
+    #[test]
+    fn a_finished_command_moves_to_the_history_with_its_exit() {
+        let mut i = item();
+        i.command_started(CommandRun::new("verify: tests", "cargo test", 1_000));
+        assert_eq!(i.running.as_ref().unwrap().elapsed_ms(4_000), 3_000);
+        i.command_finished(2_500, Some(1));
+        assert!(i.running.is_none());
+        assert_eq!(i.commands.len(), 1);
+        assert_eq!(i.commands[0].exit, Some(1));
+        assert_eq!(i.commands[0].elapsed_ms(99_999), 1_500);
+    }
+
+    #[test]
+    fn the_history_keeps_only_the_newest() {
+        let mut i = item();
+        for n in 0..(COMMAND_HISTORY as i64 + 5) {
+            i.command_started(CommandRun::new("x", format!("c{n}"), n));
+            i.command_finished(n + 1, Some(0));
+        }
+        assert_eq!(i.commands.len(), COMMAND_HISTORY);
+        assert_eq!(
+            i.commands.last().unwrap().cmd,
+            format!("c{}", COMMAND_HISTORY + 4)
+        );
+        assert_eq!(i.commands[0].cmd, "c5");
     }
 }

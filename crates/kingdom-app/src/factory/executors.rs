@@ -139,7 +139,14 @@ async fn run_one(
         }
     }
 
-    let (outcome, log) = match tokio::time::timeout(CHECK_PATIENCE, command.output()).await {
+    super::engine::note_command_started(&bench.item, name, cmd);
+    let ran = tokio::time::timeout(CHECK_PATIENCE, command.output()).await;
+    let exit = match &ran {
+        Ok(Ok(output)) => output.status.code(),
+        _ => None,
+    };
+    super::engine::note_command_finished(&bench.item, exit);
+    let (outcome, log) = match ran {
         Ok(Ok(output)) => {
             let mut log = String::from_utf8_lossy(&output.stdout).to_string();
             log.push_str(&String::from_utf8_lossy(&output.stderr));

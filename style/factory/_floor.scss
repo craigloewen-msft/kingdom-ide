@@ -177,3 +177,11 @@ details.card.direct {
   > .chamber { flex: 1; min-height: 0; }
 }
 
+
+// What an item's stations are running: quiet until opened.
+.activity {
+  margin-top: 4px;
+  summary { cursor: pointer; list-style-position: inside; }
+  ul { margin: 2px 0 0; padding-left: 16px; }
+  li, div { overflow-wrap: anywhere; }
+}
