@@ -1,0 +1,430 @@
+//! GitHub as the source of truth for the pull requests and issues intake
+//! takes in.
+//!
+//! Each poll reads what GitHub says about a pull request or issue -- a
+//! [`Remote`] -- and what the factory has for it -- a [`Local`], from the
+//! newest work item -- and [`reconcile`] decides the one thing to do about
+//! the difference. Pure, so every rule is tested without `gh`.
+
+use crate::intake::ReviewedMark;
+use crate::work::{TrailKind, WorkItem};
+use crate::CityId;
+
+/// How a pull request or issue closed on GitHub is noted on its item. The
+/// note is also how a later poll knows the item ended because of GitHub, so
+/// a reopen brings it back.
+pub const CLOSED_NOTE: &str = "Closed on GitHub.";
+pub const MERGED_NOTE: &str = "Merged on GitHub.";
+
+/// Whether it is open on GitHub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteState {
+    Open,
+    Closed,
+    Merged,
+}
+
+impl RemoteState {
+    /// From `gh`'s `state` field. Anything unread counts as open: a missing
+    /// field must never close the user's work.
+    pub fn from_github(s: &str) -> Self {
+        match s {
+            "CLOSED" => RemoteState::Closed,
+            "MERGED" => RemoteState::Merged,
+            _ => RemoteState::Open,
+        }
+    }
+}
+
+/// One review on a pull request, as GitHub lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReviewRow {
+    pub author: String,
+    /// `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED`, `PENDING`.
+    pub state: String,
+    /// The commit it was of.
+    pub commit: String,
+    /// When it was filed, RFC 3339 as GitHub writes it.
+    pub at: String,
+}
+
+/// One comment on a pull request: who, and when.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CommentRow {
+    pub author: String,
+    pub at: String,
+}
+
+/// What `viewer` last decided about a pull request now at `head`, if he
+/// decided it of `head` and nobody has said anything since: "approved" or
+/// "requested changes". `None` means it still needs his review.
+///
+/// A review that only comments decides nothing. GitHub writes every time in
+/// one format, so the strings compare as the times do.
+pub fn reviewed_at_head(
+    viewer: &str,
+    head: &str,
+    reviews: &[ReviewRow],
+    comments: &[CommentRow],
+) -> Option<&'static str> {
+    if viewer.is_empty() || head.is_empty() {
+        return None;
+    }
+    let latest = reviews
+        .iter()
+        .filter(|r| r.author.eq_ignore_ascii_case(viewer))
+        .filter(|r| {
+            matches!(
+                r.state.as_str(),
+                "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"
+            )
+        })
+        .max_by(|a, b| a.at.cmp(&b.at))?;
+    let verdict = match latest.state.as_str() {
+        "APPROVED" => "approved",
+        "CHANGES_REQUESTED" => "requested changes",
+        _ => return None,
+    };
+    if latest.commit != head {
+        return None;
+    }
+    let others_since = reviews
+        .iter()
+        .map(|r| (&r.author, &r.at))
+        .chain(comments.iter().map(|c| (&c.author, &c.at)))
+        .any(|(who, at)| !who.eq_ignore_ascii_case(viewer) && *at > latest.at);
+    (!others_since).then_some(verdict)
+}
+
+/// What GitHub says about one pull request or issue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remote {
+    pub state: RemoteState,
+    pub draft: bool,
+    /// A pull request's head commit. Empty for an issue.
+    pub head: String,
+    /// How many comments and reviews it has.
+    pub activity: u64,
+    /// The user's standing review of the head, if he has one:
+    /// [`reviewed_at_head`].
+    pub reviewed: Option<&'static str>,
+}
+
+/// What the factory has for it, read from the newest item about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Local {
+    /// That item's number, for a fresh key when it is reopened.
+    pub number: u64,
+    /// Still on its line.
+    pub open: bool,
+    /// What the pull request looked like when the user last reviewed it.
+    pub mark: Option<ReviewedMark>,
+    /// It ended because GitHub closed or merged it.
+    pub closed_on_github: bool,
+}
+
+/// Whether the intake key `key` is about `base` (`pr:o/r#4`): the item
+/// itself, a re-review of it (`base@...`) or a reopening (`base~...`).
+pub fn about(base: &str, key: &str) -> bool {
+    key.strip_prefix(base)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('@') || rest.starts_with('~'))
+}
+
+impl Local {
+    /// The newest item in `project` about `base` (`pr:o/r#4`), counting its
+    /// re-reviews (`base@...`) and reopenings (`base~...`).
+    pub fn of<'a>(
+        items: &'a [WorkItem],
+        project: &CityId,
+        base: &str,
+    ) -> Option<(&'a WorkItem, Local)> {
+        let item = items
+            .iter()
+            .filter(|i| &i.project == project)
+            .filter(|i| i.external.as_ref().is_some_and(|e| about(base, &e.key)))
+            .max_by_key(|i| i.id.number().unwrap_or(0))?;
+        let closed_on_github = item.trail.iter().any(|t| {
+            matches!(t.kind, TrailKind::Verdict | TrailKind::Note)
+                && (t.note.starts_with(CLOSED_NOTE) || t.note.starts_with(MERGED_NOTE))
+        });
+        Some((
+            item,
+            Local {
+                number: item.id.number().unwrap_or(0),
+                open: !item.state.is_settled(),
+                mark: item.reviewed.clone(),
+                closed_on_github,
+            },
+        ))
+    }
+}
+
+/// The one thing a poll does about a pull request or issue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sync {
+    /// Take it in as new work.
+    Create,
+    /// It is already reviewed and nothing has changed: record it reviewed,
+    /// with no work for an agent, so it is watched from here.
+    CreateReviewed,
+    /// The user reviewed it on GitHub while its item was open: mark it and
+    /// close the item.
+    MarkAndClose { verdict: &'static str },
+    /// The user reviewed what changed since his last review on GitHub
+    /// himself: move the mark on, with no new work.
+    Remark,
+    /// It moved on since he reviewed it: review what changed.
+    Rereview { since: String },
+    /// GitHub closed or merged it: close the open item.
+    Close { note: &'static str },
+    /// GitHub closed or merged it after its item ended: note it, so it is
+    /// no longer watched.
+    NoteClosed { note: &'static str },
+    /// Reopened on GitHub after it closed there: new work.
+    Reopen,
+}
+
+/// What to do about `remote`, given the newest item for it.
+///
+/// The rules, in the order the user reads them:
+/// - open, with no item: new work -- unless it is a draft, or the user has
+///   already reviewed its head, when it is recorded reviewed;
+/// - open, with an open item the user has since reviewed on GitHub: marked
+///   and closed;
+/// - reviewed before and moved on since: a re-review -- unless the user
+///   reviewed the new head on GitHub too, when the mark moves on;
+/// - closed or merged: the open item closes; an ended, watched one is noted;
+/// - reopened after closing: new work.
+pub fn reconcile(remote: &Remote, local: Option<&Local>) -> Option<Sync> {
+    let note = match remote.state {
+        RemoteState::Open => None,
+        RemoteState::Closed => Some(CLOSED_NOTE),
+        RemoteState::Merged => Some(MERGED_NOTE),
+    };
+    if let Some(note) = note {
+        return match local {
+            Some(l) if l.open => Some(Sync::Close { note }),
+            Some(l) if l.mark.is_some() && !l.closed_on_github => Some(Sync::NoteClosed { note }),
+            _ => None,
+        };
+    }
+    match local {
+        None if remote.draft => None,
+        None if remote.reviewed.is_some() => Some(Sync::CreateReviewed),
+        None => Some(Sync::Create),
+        Some(l) if l.open => remote
+            .reviewed
+            .map(|verdict| Sync::MarkAndClose { verdict }),
+        Some(l) if l.closed_on_github => (!remote.draft).then_some(Sync::Reopen),
+        Some(l) => match &l.mark {
+            Some(m) if m.moved(&remote.head, remote.activity) => Some(match remote.reviewed {
+                Some(_) => Sync::Remark,
+                None => Sync::Rereview {
+                    since: m.head.clone(),
+                },
+            }),
+            // Reviewed and unchanged; or ended some other way -- scrapped,
+            // shipped -- which is the user's call to stand by.
+            _ => None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ME: &str = "craigloewen-msft";
+
+    fn review(author: &str, state: &str, commit: &str, at: &str) -> ReviewRow {
+        ReviewRow {
+            author: author.into(),
+            state: state.into(),
+            commit: commit.into(),
+            at: at.into(),
+        }
+    }
+
+    fn comment(author: &str, at: &str) -> CommentRow {
+        CommentRow {
+            author: author.into(),
+            at: at.into(),
+        }
+    }
+
+    fn open(reviewed: Option<&'static str>) -> Remote {
+        Remote {
+            state: RemoteState::Open,
+            draft: false,
+            head: "h2".into(),
+            activity: 3,
+            reviewed,
+        }
+    }
+
+    fn local(open: bool, mark: Option<(&str, u64)>) -> Local {
+        Local {
+            number: 5,
+            open,
+            mark: mark.map(|(head, comments)| ReviewedMark {
+                head: head.into(),
+                comments,
+                at: None,
+            }),
+            closed_on_github: false,
+        }
+    }
+
+    const T1: &str = "2026-01-01T00:00:00Z";
+    const T2: &str = "2026-01-02T00:00:00Z";
+    const T3: &str = "2026-01-03T00:00:00Z";
+
+    #[test]
+    fn a_review_counts_when_it_is_his_of_the_head_and_nothing_came_after() {
+        let changes = [review(ME, "CHANGES_REQUESTED", "h2", T2)];
+        assert_eq!(
+            reviewed_at_head(ME, "h2", &changes, &[]),
+            Some("requested changes")
+        );
+        let approved = [review(ME, "APPROVED", "h2", T2)];
+        assert_eq!(reviewed_at_head(ME, "h2", &approved, &[]), Some("approved"));
+        // His own later comment is not someone else's news.
+        assert!(reviewed_at_head(ME, "h2", &approved, &[comment(ME, T3)]).is_some());
+        // Someone else's earlier comment was there when he reviewed.
+        assert!(reviewed_at_head(ME, "h2", &approved, &[comment("bob", T1)]).is_some());
+    }
+
+    #[test]
+    fn a_review_does_not_count_otherwise() {
+        let of_old = [review(ME, "APPROVED", "h1", T2)];
+        assert_eq!(reviewed_at_head(ME, "h2", &of_old, &[]), None, "older head");
+        let someone = [review("bob", "APPROVED", "h2", T2)];
+        assert_eq!(reviewed_at_head(ME, "h2", &someone, &[]), None, "not his");
+        let talk = [review(ME, "COMMENTED", "h2", T2)];
+        assert_eq!(
+            reviewed_at_head(ME, "h2", &talk, &[]),
+            None,
+            "only a comment"
+        );
+        let approved = [review(ME, "APPROVED", "h2", T2)];
+        assert_eq!(
+            reviewed_at_head(ME, "h2", &approved, &[comment("bob", T3)]),
+            None,
+            "someone answered since"
+        );
+        let answered = [
+            review(ME, "APPROVED", "h2", T2),
+            review("bob", "COMMENTED", "h2", T3),
+        ];
+        assert_eq!(reviewed_at_head(ME, "h2", &answered, &[]), None);
+        let dismissed = [
+            review(ME, "APPROVED", "h2", T1),
+            review(ME, "DISMISSED", "h2", T2),
+        ];
+        assert_eq!(reviewed_at_head(ME, "h2", &dismissed, &[]), None);
+        assert_eq!(
+            reviewed_at_head("", "h2", &approved, &[]),
+            None,
+            "no viewer"
+        );
+        // A later comment-only review does not undo his decision.
+        let then_talk = [
+            review(ME, "CHANGES_REQUESTED", "h2", T1),
+            review(ME, "COMMENTED", "h2", T2),
+        ];
+        assert!(reviewed_at_head(ME, "h2", &then_talk, &[]).is_some());
+    }
+
+    #[test]
+    fn an_open_pull_request_with_no_item_is_taken_in() {
+        assert_eq!(reconcile(&open(None), None), Some(Sync::Create));
+        let mut draft = open(None);
+        draft.draft = true;
+        assert_eq!(reconcile(&draft, None), None, "a draft waits");
+        assert_eq!(
+            reconcile(&open(Some("approved")), None),
+            Some(Sync::CreateReviewed),
+            "already reviewed: recorded, not worked"
+        );
+    }
+
+    #[test]
+    fn an_open_item_he_reviewed_on_github_is_marked_and_closed() {
+        let l = local(true, None);
+        assert_eq!(
+            reconcile(&open(Some("requested changes")), Some(&l)),
+            Some(Sync::MarkAndClose {
+                verdict: "requested changes"
+            })
+        );
+        assert_eq!(
+            reconcile(&open(None), Some(&l)),
+            None,
+            "still being reviewed"
+        );
+    }
+
+    #[test]
+    fn a_reviewed_pull_request_comes_back_when_it_moves() {
+        let unchanged = local(false, Some(("h2", 3)));
+        assert_eq!(reconcile(&open(None), Some(&unchanged)), None);
+        let pushed = local(false, Some(("h1", 3)));
+        assert_eq!(
+            reconcile(&open(None), Some(&pushed)),
+            Some(Sync::Rereview { since: "h1".into() })
+        );
+        let talked = local(false, Some(("h2", 2)));
+        assert_eq!(
+            reconcile(&open(None), Some(&talked)),
+            Some(Sync::Rereview { since: "h2".into() })
+        );
+        // He already reviewed the new head on GitHub himself.
+        assert_eq!(
+            reconcile(&open(Some("approved")), Some(&pushed)),
+            Some(Sync::Remark)
+        );
+        // Ended without a mark -- scrapped by the user: left alone.
+        assert_eq!(reconcile(&open(None), Some(&local(false, None))), None);
+    }
+
+    #[test]
+    fn closing_on_github_closes_the_item_and_reopening_brings_it_back() {
+        let mut merged = open(None);
+        merged.state = RemoteState::Merged;
+        assert_eq!(
+            reconcile(&merged, Some(&local(true, None))),
+            Some(Sync::Close { note: MERGED_NOTE })
+        );
+        let mut closed = open(None);
+        closed.state = RemoteState::Closed;
+        assert_eq!(
+            reconcile(&closed, Some(&local(false, Some(("h2", 3))))),
+            Some(Sync::NoteClosed { note: CLOSED_NOTE })
+        );
+        assert_eq!(reconcile(&closed, None), None, "never ours");
+        assert_eq!(
+            reconcile(&closed, Some(&local(false, None))),
+            None,
+            "ended some other way"
+        );
+        let mut gone = local(false, Some(("h2", 3)));
+        gone.closed_on_github = true;
+        assert_eq!(reconcile(&closed, Some(&gone)), None, "noted once");
+        assert_eq!(reconcile(&open(None), Some(&gone)), Some(Sync::Reopen));
+    }
+
+    #[test]
+    fn a_key_is_about_its_own_number_only() {
+        assert!(about("pr:o/r#4", "pr:o/r#4"));
+        assert!(about("pr:o/r#4", "pr:o/r#4@h2.3"));
+        assert!(about("pr:o/r#4", "pr:o/r#4~9"));
+        assert!(!about("pr:o/r#4", "pr:o/r#42"));
+    }
+
+    #[test]
+    fn an_unread_state_never_closes() {
+        assert_eq!(RemoteState::from_github(""), RemoteState::Open);
+        assert_eq!(RemoteState::from_github("MERGED"), RemoteState::Merged);
+        assert_eq!(RemoteState::from_github("CLOSED"), RemoteState::Closed);
+    }
+}

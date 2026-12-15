@@ -42,6 +42,7 @@ pub mod risk;
 pub mod sample;
 pub mod services;
 pub mod stop;
+pub mod sync;
 pub mod work;
 
 pub use discussion::{

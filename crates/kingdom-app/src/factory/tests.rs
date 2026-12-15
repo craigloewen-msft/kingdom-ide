@@ -297,6 +297,8 @@ impl FakeGh {
                  \"pr list\") cat {d}/pulls.json ;;\n\
                  \"pr view\") cat {d}/pr7.json ;;\n\
                  \"run list\") cat {d}/runs.json ;;\n\
+                 \"api user\") echo craigloewen-msft ;;\n\
+                 \"api repos/\"*/reviews*) cat {d}/reviews.json ;;\n\
                  \"api \"*) cat {d}/events.json ;;\n\
                  *) echo \"fake gh does not know $*\" >&2; exit 1 ;;\nesac\n"
             ),
@@ -594,6 +596,127 @@ async fn a_review_request_is_reviewed_on_its_line() {
     )
     .unwrap();
     until(&item.id, "retired", |_| true).await;
+}
+
+/// GitHub is the source of truth: a pull request the user already reviewed
+/// there is recorded reviewed with no work, a new commit brings a re-review,
+/// and one merged on GitHub closes the item the factory had open for it.
+#[tokio::test]
+async fn github_decides_what_a_pull_request_needs() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let gh = floor._dir.path().join("gh");
+    std::fs::create_dir_all(&gh).unwrap();
+    let _fake = FakeGh::install(&gh);
+    sources(
+        &floor,
+        "[[source]]\nname = \"PRs\"\nkind = \"pull-requests\"\n",
+    );
+    let pull = |head: &str, state: &str| {
+        serde_json::json!({
+            "number": 7, "title": "Say hello", "body": "", "labels": [],
+            "author": { "login": "author" }, "url": "u", "headRefOid": head,
+            "isDraft": false, "state": state, "comments": [],
+            // As `gh pr list --json reviews` gives it: no commit.
+            "reviews": [{ "id": "PRR_1", "author": { "login": "craigloewen-msft" },
+                          "authorAssociation": "MEMBER", "body": "Rename it.",
+                          "state": "CHANGES_REQUESTED",
+                          "submittedAt": "2026-01-01T00:00:00Z" }],
+        })
+    };
+    // As `gh api repos/o/r/pulls/7/reviews` gives it: the commit is named.
+    std::fs::write(
+        gh.join("reviews.json"),
+        r#"[{"id":1,"user":{"login":"craigloewen-msft"},"body":"Rename it.",
+             "state":"CHANGES_REQUESTED","submitted_at":"2026-01-01T00:00:00Z",
+             "commit_id":"h1"}]"#,
+    )
+    .unwrap();
+    let list = |pulls: serde_json::Value| {
+        std::fs::write(gh.join("pulls.json"), pulls.to_string()).unwrap();
+    };
+    let of_seven = || {
+        lock()
+            .unwrap()
+            .items
+            .iter()
+            .filter(|i| i.external.as_ref().is_some_and(|e| e.number == 7))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    // Reviewed before the factory saw it: recorded, watched, not worked.
+    list(serde_json::json!([pull("h1", "OPEN")]));
+    assert_eq!(intake::poll().await, Ok(0));
+    let items = of_seven();
+    assert_eq!(items.len(), 1);
+    assert!(
+        matches!(items[0].state, ItemState::Done { .. }),
+        "{:?}",
+        items[0].state
+    );
+    assert_eq!(
+        items[0].reviewed.as_ref().map(|m| m.head.as_str()),
+        Some("h1")
+    );
+    assert!(requests().is_empty(), "nothing for triage");
+
+    // Nothing changed: the next poll does nothing.
+    assert_eq!(intake::poll().await, Ok(0));
+    assert_eq!(of_seven().len(), 1);
+
+    // A new commit: a review of what changed.
+    list(serde_json::json!([pull("h2", "OPEN")]));
+    assert_eq!(intake::poll().await, Ok(1));
+    let r = requests().pop().unwrap();
+    assert!(r.title.starts_with("Re-review:"), "{}", r.title);
+    assert_eq!(r.since.as_deref(), Some("h1"));
+    intake::decline(&r.id, "test over").unwrap();
+
+    // An open item for a pull request GitHub merged is closed; the listing
+    // no longer shows it, so it is read on its own.
+    let item = engine::create_with(&CityId::new("c1"), "Review PR #8", line(), |i| {
+        i.external = Some(kingdom_core::External {
+            key: "pr:acme/testburg#8".into(),
+            number: 8,
+            url: "u".into(),
+        });
+    })
+    .unwrap();
+    list(serde_json::json!([]));
+    let mut merged = pull("h9", "MERGED");
+    merged["number"] = 8.into();
+    std::fs::write(gh.join("pr7.json"), merged.to_string()).unwrap();
+    assert_eq!(intake::poll().await, Ok(0));
+    let closed = engine::item(&item.id).unwrap();
+    assert_eq!(
+        closed.state,
+        ItemState::Done {
+            note: kingdom_core::sync::MERGED_NOTE.into()
+        }
+    );
+
+    // A request still in intake when GitHub merges its pull request -- and
+    // the listing drops it -- is declined, not left to become work.
+    let mut nine = pull("h9", "OPEN");
+    nine["number"] = 9.into();
+    nine["reviews"] = serde_json::json!([]);
+    list(serde_json::json!([nine.clone()]));
+    assert_eq!(intake::poll().await, Ok(1));
+    let waiting = requests()
+        .into_iter()
+        .find(|r| r.title == "Say hello" && r.state.is_open());
+    let waiting = waiting.expect("taken in");
+    list(serde_json::json!([]));
+    nine["state"] = "MERGED".into();
+    std::fs::write(gh.join("pr7.json"), nine.to_string()).unwrap();
+    assert_eq!(intake::poll().await, Ok(0));
+    let after = intake::request(&waiting.id).unwrap();
+    assert!(
+        matches!(after.state, RequestState::Declined { .. }),
+        "{:?}",
+        after.state
+    );
 }
 
 /// Reproduce, build, verify and QC, the way a bug is fixed.

@@ -560,6 +560,13 @@ async fn poll_all() -> Result<usize, String> {
     Ok(arrived)
 }
 
+/// How many items a listing no longer shows one poll reads one by one. Each
+/// is a `gh` call; the rest wait for the next poll.
+const MOST_LOOKED_UP: usize = 20;
+
+/// Brings the factory into line with what GitHub says about the source's
+/// pull requests or issues: [`kingdom_core::sync::reconcile`] decides, this
+/// reads and does. Returns how many requests arrived.
 async fn poll_source(source: &SourceSpec, project: &CityId, path: &Path) -> Result<usize, String> {
     let (listed, key) = match source.kind {
         SourceKind::GithubIssues => (github::issues(path, &source.labels).await?, "issue"),
@@ -567,45 +574,274 @@ async fn poll_source(source: &SourceSpec, project: &CityId, path: &Path) -> Resu
         SourceKind::PullRequests => (github::review_requests(path, false).await?, "pr"),
         SourceKind::Manual => return Ok(0),
     };
-    let (repository, listed) = listed;
+    let (repository, mut listed) = listed;
+    let pull = key == "pr";
+    let prefix = format!("{key}:{repository}#");
+
+    // What the listing no longer shows -- reviewed, closed, merged -- is
+    // read one by one, while the factory still has a stake in it.
+    let shown: std::collections::HashSet<u64> = listed.iter().map(|l| l.number).collect();
+    let stale = unlisted(project, &prefix, &shown);
+    for number in stale.into_iter().take(MOST_LOOKED_UP) {
+        // Unread is no news: nothing is closed because `gh` failed.
+        if let Ok(l) = github::one(path, pull, number).await {
+            listed.push(l);
+        }
+    }
+
+    let viewer = if pull {
+        github::viewer(path).await.unwrap_or_default()
+    } else {
+        String::new()
+    };
     let mut arrived = 0;
-    for l in listed {
-        let base = format!("{key}:{repository}#{}", l.number);
-        // A pull request the user has already reviewed comes back only when
-        // it has moved on, as a review of what changed.
-        let (external_key, since) = match reviewed_mark(project, &base) {
-            Some(mark) if mark.moved(&l.head, l.comments) => (
-                kingdom_core::ReviewedMark::rereview_key(&base, &l.head, l.comments),
-                Some(mark.head),
-            ),
-            Some(_) => continue,
-            None => (base, None),
+    for mut l in listed {
+        let base = format!("{prefix}{}", l.number);
+        // The listing's reviews do not say which commit each was of; the
+        // REST API does. Asked only where the user has reviewed at all.
+        if pull
+            && !viewer.is_empty()
+            && l.reviews
+                .iter()
+                .any(|r| r.author.eq_ignore_ascii_case(&viewer))
+        {
+            match github::reviews(path, l.number).await {
+                Ok(rows) => l.reviews = rows,
+                Err(_) => l.reviews.clear(),
+            }
+        }
+        let remote = kingdom_core::sync::Remote {
+            state: kingdom_core::sync::RemoteState::from_github(&l.state),
+            draft: l.draft,
+            head: l.head.clone(),
+            activity: l.comments,
+            reviewed: kingdom_core::sync::reviewed_at_head(&viewer, &l.head, &l.reviews, &l.said),
         };
-        let title = match &since {
-            Some(_) => format!("Re-review: {}", l.title),
-            None => l.title,
+        // A request still in intake follows GitHub too: one for something
+        // closed, merged or already reviewed there is declined.
+        let settled = match remote.state {
+            kingdom_core::sync::RemoteState::Closed => Some(kingdom_core::sync::CLOSED_NOTE),
+            kingdom_core::sync::RemoteState::Merged => Some(kingdom_core::sync::MERGED_NOTE),
+            kingdom_core::sync::RemoteState::Open => {
+                remote.reviewed.map(|_| "Already reviewed on GitHub.")
+            }
         };
-        let received = receive(Arrival {
+        if let Some(reason) = settled {
+            decline_waiting(project, &base, reason)?;
+        }
+        let local = {
+            let k = lock().map_err(|e| e.to_string())?;
+            kingdom_core::sync::Local::of(&k.items, project, &base).map(|(i, l)| (i.id.clone(), l))
+        };
+        let Some(action) = kingdom_core::sync::reconcile(&remote, local.as_ref().map(|(_, l)| l))
+        else {
+            continue;
+        };
+        arrived += usize::from(apply_sync(
+            source, project, &base, l, &remote, local, action,
+        )?);
+    }
+    Ok(arrived)
+}
+
+/// The numbers of pull requests or issues under `prefix` the factory still
+/// has a stake in -- a request in intake, an open item, or a reviewed one it
+/// watches -- that `shown` does not list. Oldest first.
+fn unlisted(project: &CityId, prefix: &str, shown: &std::collections::HashSet<u64>) -> Vec<u64> {
+    let Ok(k) = lock() else { return Vec::new() };
+    let number = |e: &External| {
+        let base = format!("{prefix}{}", e.number);
+        kingdom_core::sync::about(&base, &e.key).then_some(e.number)
+    };
+    let waiting: Vec<u64> = k
+        .requests
+        .iter()
+        .filter(|r| &r.project == project && r.state.is_open())
+        .filter_map(|r| number(r.external.as_ref()?))
+        .collect();
+    let mut numbers: Vec<u64> = k
+        .items
+        .iter()
+        .filter(|i| &i.project == project)
+        .filter_map(|i| number(i.external.as_ref()?))
+        .filter(|n| {
+            let base = format!("{prefix}{n}");
+            kingdom_core::sync::Local::of(&k.items, project, &base)
+                .is_some_and(|(_, l)| l.open || (l.mark.is_some() && !l.closed_on_github))
+        })
+        .chain(waiting)
+        .filter(|n| !shown.contains(n))
+        .collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    numbers
+}
+
+/// Declines every request still in intake about `base`, for `reason`.
+fn decline_waiting(project: &CityId, base: &str, reason: &str) -> Result<(), String> {
+    let waiting: Vec<RequestId> = {
+        let k = lock().map_err(|e| e.to_string())?;
+        k.requests
+            .iter()
+            .filter(|r| &r.project == project && r.state.is_open())
+            .filter(|r| {
+                r.external
+                    .as_ref()
+                    .is_some_and(|e| kingdom_core::sync::about(base, &e.key))
+            })
+            .map(|r| r.id.clone())
+            .collect()
+    };
+    for id in waiting {
+        decline(&id, reason)?;
+    }
+    Ok(())
+}
+
+/// Carries out what reconciling decided. Whether a request arrived.
+fn apply_sync(
+    source: &SourceSpec,
+    project: &CityId,
+    base: &str,
+    l: github::Listed,
+    remote: &kingdom_core::sync::Remote,
+    local: Option<(kingdom_core::WorkItemId, kingdom_core::sync::Local)>,
+    action: kingdom_core::sync::Sync,
+) -> Result<bool, String> {
+    use kingdom_core::sync::Sync;
+    let mark = || kingdom_core::ReviewedMark {
+        head: remote.head.clone(),
+        comments: remote.activity,
+        at: Timestamp::now(),
+    };
+    let item = local.as_ref().map(|(id, _)| id.clone());
+    let arrive = |key: String, title: String, since: Option<String>| {
+        receive(Arrival {
             project: project.clone(),
             source: source.name.clone(),
             kind: source.kind,
             trust: source.trust(),
             line_hint: source.line().map(str::to_string),
             title,
-            body: l.body,
-            author: Some(l.author).filter(|a| !a.is_empty()),
-            labels: l.labels,
+            body: l.body.clone(),
+            author: Some(l.author.clone()).filter(|a| !a.is_empty()),
+            labels: l.labels.clone(),
             external: Some(External {
-                key: external_key,
+                key,
                 number: l.number,
-                url: l.url,
+                url: l.url.clone(),
             }),
             fixes: None,
             since,
-        })?;
-        arrived += usize::from(received.is_some());
+        })
+        .map(|r| r.is_some())
+    };
+    match action {
+        Sync::Create => arrive(base.to_string(), l.title.clone(), None),
+        Sync::Reopen => {
+            let n = local.as_ref().map(|(_, l)| l.number).unwrap_or(0);
+            arrive(
+                format!("{base}~{n}"),
+                format!("Reopened: {}", l.title),
+                None,
+            )
+        }
+        Sync::Rereview { since } => arrive(
+            kingdom_core::ReviewedMark::rereview_key(base, &remote.head, remote.activity),
+            format!("Re-review: {}", l.title),
+            Some(since),
+        ),
+        Sync::CreateReviewed => {
+            record_reviewed(source, project, base, &l, mark())?;
+            Ok(false)
+        }
+        Sync::MarkAndClose { verdict } => {
+            let id = item.ok_or("no item to close")?;
+            engine::amend(&id, |i| {
+                let mut next = i.clone();
+                next.reviewed = Some(mark());
+                Some(next)
+            })?;
+            engine::apply(
+                &id,
+                kingdom_core::flow::Event::Answered {
+                    note: format!(
+                        "Reviewed on GitHub: you {verdict}. A new commit or comment \
+                         brings it back for a re-review."
+                    ),
+                },
+            )?;
+            Ok(false)
+        }
+        Sync::Remark => {
+            let id = item.ok_or("no item to mark")?;
+            engine::amend(&id, |i| {
+                let mut next = i.clone();
+                next.reviewed = Some(mark());
+                next.log(
+                    Timestamp::now(),
+                    kingdom_core::work::TrailKind::Note,
+                    "Reviewed again on GitHub; watching from the new head.",
+                );
+                Some(next)
+            })?;
+            Ok(false)
+        }
+        Sync::Close { note } => {
+            let id = item.ok_or("no item to close")?;
+            engine::apply(
+                &id,
+                kingdom_core::flow::Event::Answered { note: note.into() },
+            )?;
+            Ok(false)
+        }
+        Sync::NoteClosed { note } => {
+            let id = item.ok_or("no item to note")?;
+            engine::amend(&id, |i| {
+                let mut next = i.clone();
+                next.log(Timestamp::now(), kingdom_core::work::TrailKind::Note, note);
+                Some(next)
+            })?;
+            Ok(false)
+        }
     }
-    Ok(arrived)
+}
+
+/// A pull request first seen already reviewed by the user: recorded as a
+/// review he filed, with no work for an agent, so it is watched from here.
+fn record_reviewed(
+    source: &SourceSpec,
+    project: &CityId,
+    base: &str,
+    l: &github::Listed,
+    mark: kingdom_core::ReviewedMark,
+) -> Result<(), String> {
+    let external = External {
+        key: base.to_string(),
+        number: l.number,
+        url: l.url.clone(),
+    };
+    engine::record_settled(
+        project,
+        &format!("Review {}: {}", external.label(), l.title),
+        kingdom_core::Pipeline::pr_review(),
+        |item| {
+            item.title = l.title.clone();
+            item.external = Some(external.clone());
+            item.reviewed = Some(mark);
+            item.log(
+                Timestamp::now(),
+                kingdom_core::work::TrailKind::Note,
+                format!("Taken in from {}.", source.name),
+            );
+        },
+        kingdom_core::flow::Event::Answered {
+            note: "Already reviewed on GitHub. A new commit or comment brings it back for a \
+                   re-review."
+                .into(),
+        },
+    )?;
+    Ok(())
 }
 
 /// The latest review the user filed of the pull request keyed `base`, if he

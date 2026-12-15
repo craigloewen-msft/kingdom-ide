@@ -73,6 +73,12 @@ pub enum Event {
         risk: Risk,
         reasons: Vec<String>,
     },
+    /// GitHub settled what the item was for -- the user reviewed the pull
+    /// request there, or it was closed or merged -- so it is done wherever
+    /// it stands, with nothing to ship.
+    Answered {
+        note: String,
+    },
 }
 
 impl Event {
@@ -90,6 +96,7 @@ impl Event {
             Event::Remedy(_) => "apply a remedy to it",
             Event::ReproChecked { .. } => "take a repro result",
             Event::Guarded { .. } => "take the guards' findings",
+            Event::Answered { .. } => "close it from GitHub",
         }
     }
 }
@@ -169,6 +176,14 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
                 reason: reason.clone(),
             };
             next.log(at, TrailKind::Scrapped, format!("Scrapped: {reason}"));
+        }
+
+        (_, Event::Answered { note }) => {
+            next.pending_effect = None;
+            next.doubts.clear();
+            next.finished_at = at;
+            next.state = ItemState::Done { note: note.clone() };
+            next.log(at, TrailKind::Note, note.clone());
         }
 
         (ItemState::Waiting(gate), Event::Verdict(Verdict::Reroute { line, note }))
@@ -1605,6 +1620,23 @@ mod tests {
             i.verdicts.last().map(|v| &v.verdict),
             Some(Verdict::Close { .. })
         ));
+    }
+
+    #[test]
+    fn github_can_close_an_item_wherever_it_stands() {
+        let i = go(&item(Pipeline::pr_review(), 1), Event::Dispatched);
+        let note = "Closed on GitHub.".to_string();
+        let done = go(&i, Event::Answered { note: note.clone() });
+        assert_eq!(done.state, ItemState::Done { note });
+        assert!(done.pending_effect.is_none());
+        assert!(advance(
+            &done,
+            Event::Answered {
+                note: "again".into()
+            },
+            AT
+        )
+        .is_err());
     }
 
     #[test]

@@ -804,6 +804,41 @@ pub fn create_with(
     Ok(item)
 }
 
+/// Records an item that is already settled by `event` -- a pull request the
+/// user reviewed on GitHub before the factory saw it -- in one step, so the
+/// engine never sees it queued and never starts work on it.
+pub fn record_settled(
+    project: &CityId,
+    request: &str,
+    line: kingdom_core::Pipeline,
+    shape: impl FnOnce(&mut WorkItem),
+    event: Event,
+) -> Result<WorkItem, String> {
+    let mut k = lock().map_err(|e| e.to_string())?;
+    if k.city(project).is_none() {
+        return Err("No such project in this factory.".into());
+    }
+    let root = std::path::PathBuf::from(&k.root);
+    let at = Timestamp::now();
+    let mut item = WorkItem::new(
+        WorkItemId::new(format!(
+            "{}{}",
+            WorkItemId::PREFIX,
+            store::next_number(&k.items)
+        )),
+        project.clone(),
+        request,
+        line,
+        at,
+    );
+    shape(&mut item);
+    flow::enter(&mut item, 0, at);
+    let item = flow::advance(&item, event, at).map_err(|r| r.0)?;
+    store::save(&root, &item).map_err(|e| format!("Could not record the order: {e}"))?;
+    k.items.push(item.clone());
+    Ok(item)
+}
+
 /// Keeps a report from a run's `report_stage` call against its item, if it
 /// is the report the item is waiting for. Called from the tool, outside any
 /// lock; the engine turns it into an event once the turn has ended.

@@ -480,6 +480,76 @@ pub struct Listed {
     pub head: String,
     /// How many comments and reviews a pull request has. Zero for an issue.
     pub comments: u64,
+    /// `OPEN`, `CLOSED` or `MERGED`; empty when unread, which counts as open.
+    pub state: String,
+    pub draft: bool,
+    /// A pull request's reviews and comments, for who said what when.
+    pub reviews: Vec<kingdom_core::sync::ReviewRow>,
+    pub said: Vec<kingdom_core::sync::CommentRow>,
+}
+
+/// What intake asks `gh` for about a pull request.
+const PR_FIELDS: &str =
+    "number,title,body,author,labels,url,headRefOid,comments,reviews,state,isDraft";
+/// What intake asks `gh` for about an issue.
+const ISSUE_FIELDS: &str = "number,title,body,author,labels,url,state";
+
+/// The login `gh` is signed in as: whose reviews count as the user's.
+pub async fn viewer(city_root: &Path) -> Result<String, String> {
+    let login = gh(city_root, &["api", "user", "--jq", ".login"]).await?;
+    Ok(login.trim().to_string())
+}
+
+/// Every review of pull request `number`, from GitHub's REST API: the only
+/// shape `gh` offers that names the commit each review was of. `gh pr
+/// --json reviews` leaves the commit out.
+pub async fn reviews(
+    city_root: &Path,
+    number: u64,
+) -> Result<Vec<kingdom_core::sync::ReviewRow>, String> {
+    let repository = repository(city_root).await?;
+    let path = format!("repos/{repository}/pulls/{number}/reviews?per_page=100");
+    let json = gh(city_root, &["api", &path, "--paginate"]).await?;
+    parse_reviews(&json)
+}
+
+/// Reads the REST reviews `gh api --paginate` prints: one array per page,
+/// back to back.
+pub(crate) fn parse_reviews(json: &str) -> Result<Vec<kingdom_core::sync::ReviewRow>, String> {
+    let mut rows = Vec::new();
+    for page in serde_json::Deserializer::from_str(json).into_iter::<Vec<Value>>() {
+        let page = page.map_err(|e| format!("gh answered with something unreadable: {e}"))?;
+        rows.extend(page.iter().map(|r| kingdom_core::sync::ReviewRow {
+            author: text(r, &["user", "login"]),
+            state: text(r, &["state"]),
+            commit: text(r, &["commit_id"]),
+            at: text(r, &["submitted_at"]),
+        }));
+    }
+    Ok(rows)
+}
+
+/// One pull request (`pull`) or issue, read whatever its state, for intake:
+/// the ones a listing of open work no longer shows.
+pub async fn one(city_root: &Path, pull: bool, number: u64) -> Result<Listed, String> {
+    let repository = repository(city_root).await?;
+    let n = number.to_string();
+    let json = gh(
+        city_root,
+        &[
+            if pull { "pr" } else { "issue" },
+            "view",
+            &n,
+            "--repo",
+            &repository,
+            "--json",
+            if pull { PR_FIELDS } else { ISSUE_FIELDS },
+        ],
+    )
+    .await?;
+    parse_listed(&format!("[{json}]"))?
+        .pop()
+        .ok_or_else(|| "gh answered, but not with what was asked.".to_string())
 }
 
 /// How many issues or pull requests one poll asks for.
@@ -499,7 +569,7 @@ pub async fn issues(city_root: &Path, labels: &[String]) -> Result<(String, Vec<
         "--limit",
         MOST_POLLED,
         "--json",
-        "number,title,body,author,labels,url",
+        ISSUE_FIELDS,
     ];
     for label in labels {
         args.push("--label");
@@ -526,7 +596,7 @@ pub async fn review_requests(
         "--limit",
         MOST_POLLED,
         "--json",
-        "number,title,body,author,labels,url,headRefOid,comments,reviews",
+        PR_FIELDS,
     ];
     if asked_of_me {
         args.extend(["--search", "review-requested:@me"]);
@@ -579,9 +649,40 @@ pub(crate) fn parse_listed(json: &str) -> Result<Vec<Listed>, String> {
                     .filter_map(|k| v.get(*k).and_then(Value::as_array))
                     .map(|a| a.len() as u64)
                     .sum(),
+                state: text(v, &["state"]),
+                draft: v.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
+                reviews: each(v, "reviews")
+                    .map(|r| kingdom_core::sync::ReviewRow {
+                        author: text(r, &["author", "login"]),
+                        state: text(r, &["state"]),
+                        // Not in `gh`'s shape; [`reviews`] reads it.
+                        commit: text(r, &["commit", "oid"]),
+                        at: text(r, &["submittedAt"]),
+                    })
+                    .collect(),
+                said: each(v, "comments")
+                    .map(|c| kingdom_core::sync::CommentRow {
+                        author: text(c, &["author", "login"]),
+                        at: text(c, &["createdAt"]),
+                    })
+                    .collect(),
             })
         })
         .collect())
+}
+
+/// The string at `path` in `v`, or empty.
+fn text(v: &Value, path: &[&str]) -> String {
+    path.iter()
+        .try_fold(v, |v, k| v.get(*k))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The rows of the array `key` in `v`, or none.
+fn each<'a>(v: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+    v.get(key).and_then(Value::as_array).into_iter().flatten()
 }
 
 /// Runs `gh` in the project, returning its stdout or a sentence for the King.
@@ -881,6 +982,45 @@ mod tests {
         .unwrap();
         assert_eq!(rows[0].head, "h1");
         assert_eq!(rows[0].comments, 3);
+    }
+
+    /// Abridged from `gh api repos/o/r/pulls/7/reviews --paginate`: two pages.
+    #[test]
+    fn rest_reviews_name_the_commit_each_was_of() {
+        let json = r#"[{"id":1,"node_id":"PRR_1","user":{"login":"craigloewen-msft","id":9,"type":"User"},
+            "body":"Please rename.","state":"CHANGES_REQUESTED","html_url":"https://github.com/o/r/pull/7#pullrequestreview-1",
+            "pull_request_url":"https://api.github.com/repos/o/r/pulls/7","author_association":"MEMBER",
+            "submitted_at":"2026-01-02T10:00:00Z","commit_id":"0a1b2c"}]
+            [{"id":2,"user":{"login":"bob"},"body":"","state":"COMMENTED",
+            "submitted_at":"2026-01-03T10:00:00Z","commit_id":"0a1b2c"}]"#;
+        let rows = parse_reviews(json).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].author, "craigloewen-msft");
+        assert_eq!(rows[0].state, "CHANGES_REQUESTED");
+        assert_eq!(rows[0].commit, "0a1b2c");
+        assert_eq!(rows[0].at, "2026-01-02T10:00:00Z");
+        assert_eq!(rows[1].author, "bob");
+        assert!(parse_reviews("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_listed_pull_request_carries_its_state_and_who_reviewed_it() {
+        let rows = parse_listed(
+            r#"[{"number":3,"title":"t","url":"u","headRefOid":"h1","state":"MERGED",
+                 "isDraft":true,
+                 "comments":[{"author":{"login":"bob"},"createdAt":"T1"}],
+                 "reviews":[{"author":{"login":"ada"},"state":"APPROVED",
+                             "commit":{"oid":"h1"},"submittedAt":"T2"}]}]"#,
+        )
+        .unwrap();
+        let r = &rows[0];
+        assert_eq!((r.state.as_str(), r.draft), ("MERGED", true));
+        assert_eq!(r.said[0].author, "bob");
+        assert_eq!(r.reviews[0].author, "ada");
+        assert_eq!(r.reviews[0].commit, "h1");
+        assert_eq!(r.reviews[0].at, "T2");
+        let bare = parse_listed(r#"[{"number":4,"title":"t"}]"#).unwrap();
+        assert!(bare[0].state.is_empty() && bare[0].reviews.is_empty() && !bare[0].draft);
     }
 
     #[test]
