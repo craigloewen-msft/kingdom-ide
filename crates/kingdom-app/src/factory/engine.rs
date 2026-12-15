@@ -235,7 +235,6 @@ pub fn tick() {
     super::intake::tick();
     watchdog();
     super::watch::tick();
-    super::kaizen::tick();
     let (root, mut items): (String, Vec<WorkItem>) = match lock() {
         Ok(k) => (k.root.clone(), k.items.clone()),
         Err(_) => return,

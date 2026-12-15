@@ -470,8 +470,8 @@ fn no_raise(
         .autonomy;
     if to > now {
         return Err(fail(format!(
-            "Autonomy is raised by approving a promotion on the standards screen, once the \
-             line has earned it. It is at {now} here."
+            "Autonomy is raised with \"Raise\" on the lines screen, once the line has \
+             earned it. It is at {now} here."
         )));
     }
     Ok(())
@@ -518,41 +518,51 @@ pub async fn save_line_raw(
     crate::factory::lines::write_raw(&root, &line, &text).map_err(fail)
 }
 
-/// Every kaizen proposal in the factory, oldest first.
-#[server(ListKaizen, "/api")]
-pub async fn list_kaizen() -> Result<Vec<kingdom_core::KaizenProposal>, ServerFnError> {
-    Ok(crate::factory::kaizen::all())
-}
-
-/// Carries out an open proposal.
-#[server(ApplyKaizen, "/api")]
-pub async fn apply_kaizen(id: String) -> Result<kingdom_core::KaizenProposal, ServerFnError> {
-    crate::factory::kaizen::apply(&id).map_err(fail)
-}
-
-/// Turns an open proposal down, with the reason.
-#[server(DismissKaizen, "/api")]
-pub async fn dismiss_kaizen(
-    id: String,
-    reason: String,
-) -> Result<kingdom_core::KaizenProposal, ServerFnError> {
-    crate::factory::kaizen::dismiss(&id, &reason).map_err(fail)
-}
-
-/// Runs the retro now over one project, or all. Returns how many it raised.
-#[server(RunRetro, "/api")]
-pub async fn run_retro(project: Option<String>) -> Result<usize, ServerFnError> {
-    let projects: Vec<kingdom_core::CityId> = crate::api::lock()?
-        .cities
+/// Raises a line one level, to the level its record has earned -- the only
+/// way autonomy goes up. Refused unless the record clears the bar now.
+#[server(PromoteLine, "/api")]
+pub async fn promote_line(project: String, line: String) -> Result<Pipeline, ServerFnError> {
+    let id = kingdom_core::CityId::new(project.clone());
+    let cards = line_cards(project).await?.0;
+    let card = cards
         .iter()
-        .filter(|c| project.as_deref().is_none_or(|p| c.id.as_str() == p))
-        .map(|c| c.id.clone())
-        .collect();
-    let mut raised = 0;
-    for p in projects {
-        raised += crate::factory::kaizen::retro(&p).map_err(fail)?.len();
-    }
-    Ok(raised)
+        .find(|c| c.line.id == line)
+        .ok_or_else(|| fail(format!("There is no line {line} here.")))?;
+    let to = card.due.ok_or_else(|| {
+        fail(format!(
+            "{} has not earned the next level yet: {}",
+            card.line.name,
+            card.missing.join("; ")
+        ))
+    })?;
+    let root = project_root(&id)?;
+    crate::factory::lines::set_autonomy(&root, &line, to).map_err(fail)
+}
+
+/// Sets the model one station of a line runs on; empty for the default.
+#[server(SetStageModel, "/api")]
+pub async fn set_stage_model(
+    project: String,
+    line: String,
+    stage: usize,
+    model: String,
+) -> Result<Pipeline, ServerFnError> {
+    let root = project_root(&kingdom_core::CityId::new(project))?;
+    crate::factory::lines::set_stage_model(&root, &line, stage, model.trim()).map_err(fail)
+}
+
+/// The model each agent stage kind gets when a line names none, for the
+/// lines screen to show as the default. Empty on the mock.
+#[server(StageDefaults, "/api")]
+pub async fn stage_defaults() -> Result<Vec<(kingdom_core::StageKind, String)>, ServerFnError> {
+    let catalogue = crate::llm::catalogue::catalogue().await;
+    let run = crate::llm::catalogue::default_id(&catalogue.options, None);
+    Ok(kingdom_core::StageKind::ALL
+        .into_iter()
+        .filter_map(|k| {
+            crate::llm::catalogue::stage_model_id(&catalogue.options, k, &run).map(|m| (k, m))
+        })
+        .collect())
 }
 
 /// The user saying shipped work was wrong after all.

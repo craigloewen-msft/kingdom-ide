@@ -12,7 +12,6 @@
 pub mod engine;
 pub mod executors;
 pub mod intake;
-pub mod kaizen;
 pub mod leases;
 pub mod lines;
 pub mod runs;

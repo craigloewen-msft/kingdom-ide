@@ -72,10 +72,10 @@ impl StageKind {
         match self {
             StageKind::Triage => "Triage",
             StageKind::Reproduce => "Reproduce",
-            StageKind::Spec => "Spec",
+            StageKind::Spec => "Design",
             StageKind::Build => "Build",
             StageKind::Integrate => "Integrate",
-            StageKind::Review => "Review",
+            StageKind::Review => "Agent review",
             StageKind::Qc => "QC",
             StageKind::Ship => "Ship",
             StageKind::Watch => "Watch",
@@ -144,7 +144,9 @@ impl StageKind {
                  in front of the user beside your findings, so he can check it works too. \
                  Pass every blocking or should-fix finding in `fixes` when you report: they \
                  are sent back to be fixed, tested and reviewed again before the user sees \
-                 the work. Nits stay in your report only."
+                 the work. Anything larger than a nit is blocking or should-fix and goes back to \
+                 Build; a pass, or nits only, goes on with `fixes` empty. Nits stay in your \
+                 report only."
             }
             _ => "",
         }

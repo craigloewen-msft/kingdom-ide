@@ -800,8 +800,8 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
 
     // A review stage files its findings with `submit_review` before it
     // reports, as a review conversation does; QC then shows them.
-    let reviewing =
-        header.contains(" -- Review,") && brief.tools.iter().any(|t| t.name == "submit_review");
+    let reviewing = header.contains(" -- Agent review,")
+        && brief.tools.iter().any(|t| t.name == "submit_review");
     if reviewing && !since.iter().any(|d| d.tool == "submit_review") {
         return managed_review(&brief.system_prompt.city.name);
     }

@@ -59,11 +59,6 @@ const CONFIGURE: &[NavLink] = &[
         label: "Lines",
     },
     NavLink {
-        path: "/standards",
-        icon: "\u{a7}",
-        label: "Standards & kaizen",
-    },
-    NavLink {
         path: "/plant",
         icon: "\u{2699}",
         label: "Plant & resources",

@@ -202,7 +202,7 @@ fn LedgerRow(item: WorkItem) -> impl IntoView {
                                 </button>
                             </div>
                             <p class="tiny faint">
-                                "This lowers the line one level and files the reason on the standards screen."
+                                "This lowers the line one level."
                             </p>
                         </td>
                     </tr>

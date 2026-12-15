@@ -10,7 +10,6 @@ const NAV = [
   { href: "andon.html", ico: "⚑", label: "Andon", count: "3", cls: "red", key: "andon" },
   { group: "Configure" },
   { href: "lines.html", ico: "⇉", label: "Lines", key: "lines" },
-  { href: "standards.html", ico: "§", label: "Standards & kaizen", count: "4", key: "standards" },
   { href: "plant.html", ico: "⚙", label: "Plant & resources", key: "plant" },
   { group: "Measure" },
   { href: "metrics.html", ico: "◔", label: "Metrics", key: "metrics" },
@@ -96,10 +95,9 @@ const TOURS = {
     ],
   },
   kaizen: {
-    title: "The factory improves itself (kaizen)",
+    title: "Lines earn autonomy",
     steps: [
       { page: "metrics.html", sel: "#yield-by-line", text: "Metrics by line: first-pass yield, rework, escapes, cycle time, cost per unit. The Migration line's yield fell below its control limit." },
-      { page: "standards.html", sel: "#kaizen-1", text: "A retro agent read the rework notes and proposes a change to the standards: add a rule to AGENTS.md and a check to the line. You approve it like any other change." },
       { page: "lines.html?line=bug", sel: "#autonomy", text: "As a line proves itself, you raise its autonomy — from 'propose' to 'ship with sampling'. Dial it back down the moment escapes rise." },
     ],
   },

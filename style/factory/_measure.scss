@@ -1,5 +1,5 @@
 // Measuring and improving the factory: metrics, the shipped ledger, lines and
-// their earned autonomy, and standards & kaizen (M4).
+// their earned autonomy (M4).
 
 .factory-page {
   .seg { gap: 4px; }
@@ -61,12 +61,6 @@
   .raw-line { margin-top: 12px; }
   .raw-line textarea { width: 100%; resize: vertical; margin: 6px 0; }
 
-  // ---------- standards ----------
-  .proposals { display: flex; flex-direction: column; gap: 10px; }
-  .proposal { display: flex; flex-direction: column; gap: 8px; }
-  .proposal p { margin: 0; }
-  .proposal.closed { opacity: .7; }
-  .proposal .evidence { margin: 0; padding-left: 18px; }
   .recipe-steps { margin: 6px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 14px; }
   .recipe-steps .bar { margin: 6px 0; }
   .recipe .side { display: flex; flex-direction: column; gap: 14px; }
@@ -77,4 +71,16 @@
 
   // ---------- QC ----------
   .why-needed ul { margin: 4px 0 0; padding-left: 18px; }
+}
+
+// The seven stations every line walks, left to right.
+.line-card .pipeline.stations7 {
+  gap: 6px;
+  .pnode { min-width: 128px; }
+  .pnode.skipped { opacity: .45; border-style: dashed; }
+  .stage { margin-top: 8px; }
+  .stage-model {
+    width: 100%; margin-top: 4px; font: inherit; font-size: 11px; color: var(--text);
+    background: var(--panel); border: 1px solid var(--line); border-radius: 5px; padding: 2px 4px;
+  }
 }

@@ -86,7 +86,6 @@ the factory adds):
 | waiting for your go-ahead (L0) | `ItemState::Waiting` with `Gate.before` |
 | an escape, the shipped ledger | `WatchOutcome::Escaped`, `factory/watch.rs`, `LedgerPage` |
 | the metrics screen | `metrics::compute`, `MetricsPage` |
-| standards & kaizen, a proposal, the retro | `KaizenProposal`, `kaizen::retro`, `factory/kaizen.rs` |
 | the charter | `.factory/charter.md`, `charter.rs` |
 | a proving ground (fixture) | `FixtureSpec`, `fixtures.rs` |
 | a language | `Language` |
@@ -149,7 +148,6 @@ setting still reads its older `KINGDOM_*` name (`profile::env`):
     plans/<plan-id>.json       one document per plan
     items/WO-n.json            one document per work item
     requests/RQ-n.json         one document per request intake took in
-    kaizen/K-n.json            one document per kaizen proposal
     plans/<id>--<slug>.md      the plan itself, filed when its worktree goes
     archive/<plan-id>.patch    the work an archived plan set aside
   realms/<name>/               the proving grounds

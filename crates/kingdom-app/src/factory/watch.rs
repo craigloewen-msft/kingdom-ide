@@ -10,12 +10,11 @@
 //! - **CI went red** on the commit it landed.
 //!
 //! An escape is recorded on the item, lowers its line a level in its project
-//! (and the snapshot of that line's unfinished items with it), files a
-//! proposal saying so, and runs the retro. A window that closes clean marks
+//! (and the snapshot of that line's unfinished items with it). A window that closes clean marks
 //! the work verified. `gh` failing -- not installed, not logged in, no CI --
 //! is no signal at all, never an escape.
 
-use super::{engine, kaizen, lines};
+use super::{engine, lines};
 use crate::api::lock;
 use kingdom_core::{flow, CityId, ItemState, Timestamp, WatchOutcome, WorkItem, WorkItemId};
 use std::path::{Path, PathBuf};
@@ -234,8 +233,7 @@ fn parse_time(text: &str) -> Option<i64> {
     Some(((days * 24 + h) * 60 + min) * 60_000 + s * 1000)
 }
 
-/// Records that `id` escaped, lowers its line, files the demotion and runs
-/// the retro. Also what the ledger's "Report escape" calls.
+/// Records that `id` escaped and lowers its line. Also what the ledger's "Report escape" calls.
 pub fn escape(id: &WorkItemId, signal: &str) -> Result<WorkItem, String> {
     let signal = signal.trim();
     if signal.is_empty() {
@@ -244,18 +242,15 @@ pub fn escape(id: &WorkItemId, signal: &str) -> Result<WorkItem, String> {
     let now = Timestamp::now().ok_or("The clock is unreadable.")?;
     let item = engine::amend(id, |i| flow::escape(i, signal, Some(now)))?
         .ok_or_else(|| format!("{id} has not shipped, or its escape is already recorded."))?;
-    if let Err(e) = demote(&item, signal, now) {
+    if let Err(e) = demote(&item) {
         leptos::logging::warn!("could not lower {}'s line: {e}", item.id);
-    }
-    if let Err(e) = kaizen::retro(&item.project) {
-        leptos::logging::warn!("the retro after {}'s escape failed: {e}", item.id);
     }
     Ok(item)
 }
 
 /// Lowers the escaped item's line a level in its project: the line file, and
 /// the snapshot every unfinished item on that line carries.
-fn demote(item: &WorkItem, signal: &str, now: Timestamp) -> Result<(), String> {
+fn demote(item: &WorkItem) -> Result<(), String> {
     let project_root =
         engine::project_root(&item.project).ok_or("Its project is no longer in this factory.")?;
     let line = lines::find(&project_root, &item.line.id)?;
@@ -266,14 +261,6 @@ fn demote(item: &WorkItem, signal: &str, now: Timestamp) -> Result<(), String> {
     let to = kingdom_core::autonomy::demote(from);
     lines::set_autonomy(&project_root, &line.id, to)?;
     lower_in_flight(&item.project, &line.id, to);
-
-    let root = PathBuf::from(&lock().map_err(|e| e.to_string())?.root);
-    kaizen::file(
-        &root,
-        vec![kingdom_core::kaizen::demotion(
-            item, &line, from, signal, now,
-        )],
-    );
     Ok(())
 }
 

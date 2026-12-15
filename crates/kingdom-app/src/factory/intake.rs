@@ -614,11 +614,30 @@ async fn ask_model(
     lines: &[Pipeline],
     candidates: &[(String, String)],
 ) -> Result<TriageReport, String> {
+    // The sources file's model, else one a line names for its Triage
+    // station, else the cheapest on offer: triage only classifies.
     let wanted = sources()
         .ok()
         .and_then(|f| f.triage_model)
+        .or_else(|| {
+            lines
+                .iter()
+                .flat_map(|l| &l.stages)
+                .find(|s| s.kind == kingdom_core::StageKind::Triage)
+                .and_then(|s| s.model.clone())
+        })
         .map(|m| ModelChoice::new(m, None));
-    let choice = super::runs::choose(wanted.as_ref()).await;
+    let mut choice = super::runs::choose(wanted.as_ref()).await;
+    if wanted.is_none() {
+        let catalogue = crate::llm::catalogue::catalogue().await;
+        if let Some(id) = crate::llm::catalogue::stage_model_id(
+            &catalogue.options,
+            kingdom_core::StageKind::Triage,
+            &choice.model,
+        ) {
+            choice = catalogue.resolve(Some(&ModelChoice::new(id, None)));
+        }
+    }
     let model = crate::llm::open(&choice)
         .await
         .map_err(|e| format!("the triage model would not open: {e}"))?;

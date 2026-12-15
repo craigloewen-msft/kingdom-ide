@@ -110,6 +110,32 @@ pub fn set_autonomy(
     set_fields(project_root, id, &[("autonomy", &level.0.to_string())])
 }
 
+/// Sets the model stage `index` of a line runs on, for one project; an empty
+/// `model` removes it, so the station's default applies.
+pub fn set_stage_model(
+    project_root: &Path,
+    id: &str,
+    index: usize,
+    model: &str,
+) -> Result<Pipeline, String> {
+    let path = materialise(project_root, id)?;
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e| format!("{id}.toml is not TOML: {e}"))?;
+    let stage = doc
+        .get_mut("stage")
+        .and_then(|s| s.as_array_of_tables_mut())
+        .and_then(|a| a.get_mut(index))
+        .ok_or_else(|| format!("The {id} line has no stage {}.", index + 1))?;
+    if model.is_empty() {
+        stage.remove("model");
+    } else {
+        stage["model"] = toml_edit::value(model);
+    }
+    write_checked(&path, id, &doc.to_string())
+}
+
 fn set_one(doc: &mut toml_edit::DocumentMut, key: &str, value: &str) -> Result<(), String> {
     use toml_edit::{value as v, Item};
     let int = || {
@@ -212,6 +238,27 @@ fn read_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_station_model_is_written_and_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let _p = crate::profile::testing::Profile::at(&dir.path().join("profile"));
+        let project = dir.path().join("web");
+        let line = set_stage_model(&project, "feature", 1, "copilot/claude-opus-5.5").unwrap();
+        assert_eq!(
+            line.stages[1].model.as_deref(),
+            Some("copilot/claude-opus-5.5")
+        );
+        assert_eq!(
+            find(&project, "feature").unwrap().stages[1]
+                .model
+                .as_deref(),
+            Some("copilot/claude-opus-5.5")
+        );
+        let line = set_stage_model(&project, "feature", 1, "").unwrap();
+        assert_eq!(line.stages[1].model, None);
+        assert!(set_stage_model(&project, "feature", 99, "x").is_err());
+    }
 
     #[test]
     fn a_project_line_overrides_the_built_in_and_a_bad_file_is_reported() {

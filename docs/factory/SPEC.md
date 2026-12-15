@@ -54,8 +54,7 @@ condensed into design commitments:
 | 8 | Anything shared is leased, so a collision is a queue rather than a mystery | Gas Town Refinery, Uber (§1, §5) | Plant |
 | 9 | Andon: any agent, check or budget can stop the line, and a stop arrives with a diagnosis and one-click fixes | Toyota/TPS (§5) | Andon |
 | 10 | Scorecard by line: flow, yield, escapes, and cost per *verified* outcome | DORA, Uber, Lean SPC (§4–5) | Metrics |
-| 11 | Kaizen: a retro agent proposes changes to standards, and the user approves them as diffs | Factory.ai, Amp, Lean (§3, §5) | Standards & kaizen |
-| 12 | Untrusted input (issue bodies, Slack, PR text) never edits standards or widens a remit | Prompt-injection guidance (§5) | Standards → guard rails |
+| 12 | Untrusted input (issue bodies, Slack, PR text) never edits standards or widens a remit | Prompt-injection guidance (§5) | Guard rails |
 
 ## 3. Vocabulary
 
@@ -79,7 +78,6 @@ in the code.** The metaphor itself changes from kingdom to factory.
 | lease | `Lease` | Exclusive or shared claim on a port, service, cache, path or browser seat |
 | shared service | `SharedService` | Today's "well", unchanged underneath |
 | standard | `Standard` | AGENTS.md, skills, charter, holdouts, line recipes |
-| kaizen proposal | `KaizenProposal` | A proposed diff to a standard, with evidence |
 | holdout scenario | `Scenario { sealed: true }` | Acceptance test hidden from builders |
 | ledger | `Ledger`, `Outcome` | Shipped items and whether their outcome held |
 | escape | `Outcome::Escaped` | A shipped item later traced to a regression |
@@ -179,6 +177,23 @@ them are today's flows: **PR review** is `begin_review` → findings →
 
 ### 4.4 Stations
 
+Every line walks the same seven stations, left to right (`flow::Station`); a
+line may skip one. The floor shows a column for each, and the lines screen
+lays each line along them with a model picker on every agent station.
+
+| # | Station | Stages | Default model |
+|---|---|---|---|
+| 1 | Triage | Triage | the cheapest on offer (Haiku-class): it only classifies |
+| 2 | Design | Spec | the strongest (Opus first) |
+| 3 | Design QC | the QC gate before Build | the user: approve, or send back with notes |
+| 4 | Build | Reproduce, Build, Integrate | a mid-tier model (Sonnet-class) |
+| 5 | Agent review | Review -- Feature change only | the strongest; findings beyond nits go back to Build |
+| 6 | Ship QC | the QC gate after Build | the user: approve or reject shipping |
+| 7 | Ship | Ship, Watch | -- |
+
+A model named on a line's stage overrides the default
+(`llm::catalogue::stage_model_id`). A run on the offline mock stays on it.
+
 | Stage | Role | Default remit | Done when | Stops when |
 |---|---|---|---|---|
 | Triage | Triager | ReadOnly (+Browse for repro) | `TriageReport` filed | Low confidence, untrusted and unconfirmed |
@@ -207,11 +222,11 @@ retries silently.
 | L3 | Ship with sampling | LOW-risk and all-green items ship unseen except a sample (default 1 in 5); MED and HIGH always stop |
 | L4 | Lights-out | Ships unless a check or a risk rule stops it; audit by ledger and random spot checks |
 
-**Promotion is earned, not set.** The factory *proposes* a promotion (it
-appears as a kaizen proposal) when a line meets its bar. Default bar: ≥ 30
+**Promotion is earned, not set.** Once a line meets its bar the lines
+screen offers **Raise**, and the server refuses a raise the record has not earned. Default bar: ≥ 30
 items at the current level, ≥ 90% accepted at QC without rework, 0 escapes in
-14 days. The user approves it. **Demotion is automatic**: one escape drops the
-line a level and files a kaizen item explaining why.
+14 days. The user presses it. **Demotion is automatic**: one escape drops the
+line a level.
 
 ### 5.2 Risk
 
@@ -241,7 +256,7 @@ QC is **evidence first and diff last** (mock: Quality control). A packet shows:
    **Scrap** with a reason (X).
 
 The inbox is ranked by risk, then age. Low-risk all-green items can be
-batch-accepted. Every verdict is recorded and feeds yield and kaizen.
+batch-accepted. Every verdict is recorded and feeds yield.
 
 ## 6. Flow control: WIP, dispatch and what needs review
 
@@ -274,9 +289,6 @@ diagnosis, and **one-click remedies** specific to its kind:
 | `LoopDetected` / `Stale` | Nudge with a note · take over · scrap |
 | `Conflict` | Let the integrator retry · take over |
 | `MainRed` | Holds every Ship on the project until green; the integrator bisects |
-
-Recurring stop causes feed kaizen ("4 of the last 9 stops were port collisions
-on ledger-api", mock K-2).
 
 ## 8. Verification
 
@@ -313,7 +325,7 @@ The heart of "lights-out" is that the builder cannot grade its own homework.
 - **Watch** stays open for the line's window. Signals are: issue reopened,
   error rate on touched endpoints (Sentry), a revert, or the reporter saying
   "still broken". A fired signal marks the item an **escape**, demotes the line
-  (§5.1) and files a kaizen proposal with the evidence.
+  (§5.1).
 - The **ledger** lists everything that left the factory, how it shipped, who
   saw it at QC, what it cost and whether its outcome held.
 
@@ -365,18 +377,13 @@ Shown per line, per project and per model (mock: Metrics):
   replays history on the proving ground (today's realms and mock LLM) to A/B a
   model or a standards change before it goes live.
 
-## 12. Standards and kaizen
+## 12. Standards
 
 - **Standards** are files: the project charter (scope, non-goals, sensitive
-  paths), AGENTS.md, skills, line recipes and holdout scenarios. Agents read
-  them through a fixed, inspectable context recipe (mock: "What agents read").
-- A **retro agent** runs nightly and after every escape. It reads rework notes,
-  scraps, stops and escapes and files `KaizenProposal`s, each with evidence and
-  an exact diff. The user can **apply**, **replay on past orders first**, or
-  dismiss.
-- **Guard rail:** no standard changes except through an applied proposal or the
-  user's own commit. Text from an untrusted source is never quoted into a
-  proposal's diff.
+  paths), AGENTS.md, skills and line recipes. They change only through the
+  user's own commit or an edit on the lines screen.
+- A standards-and-kaizen screen with a retro agent filing proposals was built
+  in M4.9 and removed: the lines screen is where the user steers a line.
 
 ## 13. Data model and storage
 
@@ -456,7 +463,6 @@ that owns a worktree is persisted.
 | Lines | How is each kind of work made, and how much autonomy has it earned? | `lines.html` |
 | Plant & resources | Machines, slots, leases, services, isolation | `plant.html` |
 | Metrics | Is the factory getting better, and at what cost? | `metrics.html` |
-| Standards & kaizen | What agents are told, and proposed improvements | `standards.html` |
 | Shipped ledger | What left, and did it hold? | `ledger.html` |
 
 ## 16. Build plan
@@ -470,7 +476,7 @@ step-by-step breakdown is in [`DEV-PLAN.md`](DEV-PLAN.md).
 | **P1: one line, manual intake** | `WorkItem`, `Pipeline` and the pure state machine in core; the Bug fix line from TOML; "+ Work order"; the Floor; runs reuse the plan loop; a traveler page; QC with accept/rework/scrap | The loop end to end on one machine |
 | **P2: real intake** | GitHub issues and PR review requests as sources; triage agent and report; PR review and Fix-findings lines on the new engine; QC inbox ranking and batch accept | Work arrives without the user typing |
 | **P3: trustworthy verify** | Repro-first, holdout scenarios (sealed), cross-family judge, poka-yoke guards; andon with stops and remedies; lease arbiter (ports, caches, merge queue, paths) | Output can be trusted unseen |
-| **P4: earned autonomy** | Metrics and SPC; autonomy levels, sampling and auto-demotion; review-need routing; ledger and Watch; retro agent and kaizen | The factory improves and runs itself where safe |
+| **P4: earned autonomy** | Metrics and SPC; autonomy levels, sampling and auto-demotion; review-need routing; ledger and Watch; and Raise on the lines screen | The factory improves and runs itself where safe |
 | **P5: more sources, more plant** | Sentry, CI, Slack and schedule sources; Feature (Build ×N + Integrate), Incident, Deps and Chore lines; remote machine; digital twins | Scale |
 
 ## 17. Open questions for you

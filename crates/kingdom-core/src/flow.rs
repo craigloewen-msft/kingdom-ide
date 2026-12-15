@@ -849,33 +849,46 @@ pub fn wants_slot(item: &WorkItem) -> bool {
             .is_some_and(|k| !matches!(k.executor(), Executor::Pass | Executor::Gate))
 }
 
-/// The four places the floor shows work standing. Every stage of every line
-/// falls into one of them; the line itself is shown as a label on the card.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// The seven places the floor shows work standing, in the order every line
+/// walks them. Every stage of every line falls into one of them; a line that
+/// skips one (only a feature change has an agent review) walks past it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Station {
-    /// Incoming work being sorted and planned.
+    /// Incoming work being classified and routed to a line.
     Triage,
-    /// An agent is working: reproducing, building, verifying, reviewing.
-    Building,
-    /// Waiting on the user's judgement, or stopped until he acts.
-    QualityControl,
+    /// An agent designs the change and writes it up as a proposal.
+    Design,
+    /// The user reviews the design: approve, or send back with notes.
+    DesignQc,
+    /// An agent builds what the design said: reproducing, building, integrating.
+    Build,
+    /// Another agent reviews the change; real findings go back to Build.
+    AgentReview,
+    /// The user sees the finished work and approves or rejects shipping it.
+    ShipQc,
     /// The last check and the merge queue.
     Ship,
 }
 
 impl Station {
-    pub const ALL: [Station; 4] = [
+    pub const ALL: [Station; 7] = [
         Station::Triage,
-        Station::Building,
-        Station::QualityControl,
+        Station::Design,
+        Station::DesignQc,
+        Station::Build,
+        Station::AgentReview,
+        Station::ShipQc,
         Station::Ship,
     ];
 
     pub fn key(&self) -> &'static str {
         match self {
             Station::Triage => "triage",
-            Station::Building => "building",
-            Station::QualityControl => "qc",
+            Station::Design => "design",
+            Station::DesignQc => "design-qc",
+            Station::Build => "build",
+            Station::AgentReview => "review",
+            Station::ShipQc => "ship-qc",
             Station::Ship => "ship",
         }
     }
@@ -883,40 +896,67 @@ impl Station {
     pub fn label(&self) -> &'static str {
         match self {
             Station::Triage => "Triage",
-            Station::Building => "Building",
-            Station::QualityControl => "Quality control",
+            Station::Design => "Design",
+            Station::DesignQc => "Design QC",
+            Station::Build => "Build",
+            Station::AgentReview => "Agent review",
+            Station::ShipQc => "Ship QC",
             Station::Ship => "Ship",
         }
     }
 
+    /// Whether the user, not an agent, works this station.
+    pub fn is_gate(&self) -> bool {
+        matches!(self, Station::DesignQc | Station::ShipQc)
+    }
+
     /// Which station a stage kind stands at while its work is in progress.
+    /// A QC stage is Ship QC here; [`Station::of_line_stage`] tells the
+    /// design gate apart by where it stands on its line.
     pub fn of_stage(kind: StageKind) -> Station {
         match kind {
-            StageKind::Triage | StageKind::Spec => Station::Triage,
-            StageKind::Reproduce | StageKind::Build | StageKind::Integrate | StageKind::Review => {
-                Station::Building
-            }
-            StageKind::Qc => Station::QualityControl,
+            StageKind::Triage => Station::Triage,
+            StageKind::Spec => Station::Design,
+            StageKind::Reproduce | StageKind::Build | StageKind::Integrate => Station::Build,
+            StageKind::Review => Station::AgentReview,
+            StageKind::Qc => Station::ShipQc,
             StageKind::Ship | StageKind::Watch => Station::Ship,
         }
+    }
+
+    /// The station stage `index` of `line` stands at: a QC gate before the
+    /// line's first building stage is Design QC.
+    pub fn of_line_stage(line: &crate::pipeline::Pipeline, index: usize) -> Option<Station> {
+        let kind = line.stages.get(index)?.kind;
+        let first_build = line
+            .stages
+            .iter()
+            .position(|s| s.kind.builds() || s.kind == StageKind::Reproduce)
+            .unwrap_or(usize::MAX);
+        Some(match kind {
+            StageKind::Qc if index < first_build && line.builds() => Station::DesignQc,
+            k => Station::of_stage(k),
+        })
     }
 }
 
 /// The floor station an item stands at, or `None` once it is settled.
 ///
-/// Anything waiting on the user or stopped is in quality control, whatever its
-/// stage -- except a ship gate, which is the last check and stays in Ship.
-/// A pull-request review is intake work, so it stands in Triage.
+/// Anything waiting on the user or stopped stands at the QC station on its
+/// side of Build -- Design QC before it, Ship QC after -- except a ship gate,
+/// which is the last check and stays in Ship.
 pub fn station_of(item: &WorkItem) -> Option<Station> {
     if item.state.is_settled() {
         return None;
     }
-    let kind = item.stage_kind()?;
-    Some(match (&item.state, kind) {
-        (ItemState::Waiting(_), StageKind::Ship) => Station::Ship,
-        (ItemState::Waiting(_) | ItemState::Stopped { .. }, _) => Station::QualityControl,
-        (_, StageKind::Review) if item.line.needs_pull_request() => Station::Triage,
-        (_, k) => Station::of_stage(k),
+    let at = Station::of_line_stage(&item.line, item.stage)?;
+    Some(match &item.state {
+        ItemState::Waiting(_) | ItemState::Stopped { .. } => match at {
+            Station::Ship | Station::DesignQc | Station::ShipQc => at,
+            s if s < Station::Build => Station::DesignQc,
+            _ => Station::ShipQc,
+        },
+        _ => at,
     })
 }
 
@@ -949,24 +989,47 @@ mod tests {
     }
 
     #[test]
-    fn every_stage_falls_into_one_of_four_stations() {
-        assert_eq!(Station::of_stage(StageKind::Spec), Station::Triage);
+    fn every_stage_falls_into_one_of_seven_stations() {
+        assert_eq!(Station::of_stage(StageKind::Triage), Station::Triage);
+        assert_eq!(Station::of_stage(StageKind::Spec), Station::Design);
         for k in [StageKind::Reproduce, StageKind::Build, StageKind::Integrate] {
-            assert_eq!(Station::of_stage(k), Station::Building);
+            assert_eq!(Station::of_stage(k), Station::Build);
         }
-        assert_eq!(Station::of_stage(StageKind::Qc), Station::QualityControl);
+        assert_eq!(Station::of_stage(StageKind::Review), Station::AgentReview);
+        assert_eq!(Station::of_stage(StageKind::Qc), Station::ShipQc);
         assert_eq!(Station::of_stage(StageKind::Watch), Station::Ship);
     }
 
     #[test]
-    fn an_item_needing_the_user_stands_in_quality_control() {
+    fn every_built_in_line_walks_the_stations_in_order() {
+        for line in Pipeline::built_ins() {
+            let walked: Vec<Station> = (0..line.stages.len())
+                .filter_map(|i| Station::of_line_stage(&line, i))
+                .collect();
+            assert!(
+                walked.windows(2).all(|w| w[0] <= w[1]),
+                "{} goes backwards: {walked:?}",
+                line.id
+            );
+        }
+        let feature = Pipeline::feature();
+        let walked: Vec<Station> = (0..feature.stages.len())
+            .filter_map(|i| Station::of_line_stage(&feature, i))
+            .collect();
+        assert_eq!(walked, Station::ALL.to_vec());
+    }
+
+    #[test]
+    fn an_item_needing_the_user_stands_at_the_qc_on_its_side_of_build() {
         let mut i = item(Pipeline::bug_fix(), 1);
-        assert_eq!(station_of(&i), Some(Station::Building));
+        assert_eq!(station_of(&i), Some(Station::Build));
         i.state = ItemState::Stopped {
             why: "red".into(),
             kind: Default::default(),
         };
-        assert_eq!(station_of(&i), Some(Station::QualityControl));
+        assert_eq!(station_of(&i), Some(Station::ShipQc));
+        i.stage = 1;
+        assert_eq!(station_of(&i), Some(Station::DesignQc));
         i.state = ItemState::Scrapped {
             reason: "no".into(),
         };
@@ -974,7 +1037,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pull_request_review_is_triage_work() {
+    fn a_pull_request_review_is_agent_review_work() {
         let mut i = item(Pipeline::pr_review(), 2);
         i.stage = i
             .line
@@ -983,7 +1046,10 @@ mod tests {
             .position(|s| s.kind == StageKind::Review)
             .unwrap();
         i.state = ItemState::Running;
-        assert_eq!(station_of(&i), Some(Station::Triage));
+        assert_eq!(station_of(&i), Some(Station::AgentReview));
+        i.stage += 1;
+        i.state = ItemState::Waiting(Gate::default());
+        assert_eq!(station_of(&i), Some(Station::ShipQc));
     }
 
     fn item(line: Pipeline, n: u64) -> WorkItem {

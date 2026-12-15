@@ -22,19 +22,18 @@ use leptos::prelude::*;
 /// status says.
 pub(crate) fn station_of_plan(plan: &Plan, attention: Option<Attention>) -> Option<Station> {
     match (attention, plan.status) {
-        (Some(Attention::Question), _) | (_, PlanStatus::Failed) => Some(Station::QualityControl),
+        (Some(Attention::Question), _) | (_, PlanStatus::Failed) => Some(Station::ShipQc),
         (_, PlanStatus::Merged | PlanStatus::Archived) => None,
-        (Some(Attention::Proposal), _) => Some(Station::Triage),
-        (Some(_), _) | (_, PlanStatus::AwaitingReview) => Some(Station::QualityControl),
-        (None, PlanStatus::Drafting) => Some(Station::Building),
+        (Some(Attention::Proposal), _) => Some(Station::DesignQc),
+        (Some(_), _) | (_, PlanStatus::AwaitingReview) => Some(Station::ShipQc),
+        (None, PlanStatus::Drafting) => Some(Station::Build),
     }
 }
 
-/// The station an open request stands at: triage, unless it is waiting on
-/// the user.
+/// The station an open request stands at: triage, waiting on the user or not
+/// -- a request has no design yet.
 fn station_of_request(request: &Request) -> Option<Station> {
     match request.state {
-        kingdom_core::RequestState::NeedsYou { .. } => Some(Station::QualityControl),
         ref s if s.is_open() => Some(Station::Triage),
         _ => None,
     }
@@ -43,9 +42,12 @@ fn station_of_request(request: &Request) -> Option<Station> {
 /// What a station holds, under its name.
 fn station_blurb(station: Station) -> &'static str {
     match station {
-        Station::Triage => "Issues, pull requests and requests being sorted and planned",
-        Station::Building => "An agent is reproducing and building",
-        Station::QualityControl => "Needs your judgement before it goes on",
+        Station::Triage => "Issues, pull requests and requests being classified",
+        Station::Design => "An agent is designing the change",
+        Station::DesignQc => "A design waiting for your go-ahead or notes",
+        Station::Build => "An agent is building what the design says",
+        Station::AgentReview => "Another agent is reviewing the change",
+        Station::ShipQc => "Finished work waiting for your judgement",
         Station::Ship => "The last check, and the merge queue",
     }
 }
@@ -54,8 +56,9 @@ fn station_blurb(station: Station) -> &'static str {
 fn station_links(station: Station) -> &'static [(&'static str, &'static str)] {
     match station {
         Station::Triage => &[("/intake", "Intake"), ("/pulls", "Pull requests")],
-        Station::Building => &[],
-        Station::QualityControl => &[("/qc", "Reviews"), ("/andon", "Stopped")],
+        Station::Design | Station::Build | Station::AgentReview => &[],
+        Station::DesignQc => &[("/qc", "Reviews")],
+        Station::ShipQc => &[("/qc", "Reviews"), ("/andon", "Stopped")],
         Station::Ship => &[("/queue", "Queue"), ("/ledger", "Ledger")],
     }
 }
@@ -164,7 +167,7 @@ pub fn Floor() -> impl IntoView {
             view! {
                 <section
                     class=format!("station station-{}", station.key())
-                    class:gate=station == Station::QualityControl
+                    class:gate=station.is_gate()
                 >
                     <header>
                         <div class="name">
@@ -485,9 +488,9 @@ fn PlanCard(
         move || project_href(&format!("/order/{id}"), state.project.get().as_ref())
     };
     let edge = match station {
-        Station::Building => "running",
-        Station::QualityControl if plan.status == PlanStatus::Failed => "stopped",
-        Station::QualityControl | Station::Triage => "waiting",
+        Station::Design | Station::Build | Station::AgentReview => "running",
+        Station::ShipQc if plan.status == PlanStatus::Failed => "stopped",
+        Station::DesignQc | Station::ShipQc | Station::Triage => "waiting",
         Station::Ship => "",
     };
     let city = state
@@ -584,7 +587,7 @@ mod tests {
 
     #[test]
     fn a_question_or_failure_needs_quality_control() {
-        let qc = Some(Station::QualityControl);
+        let qc = Some(Station::ShipQc);
         assert_eq!(
             station_of_plan(&plan(PlanStatus::Drafting), Some(Attention::Question)),
             qc
@@ -594,14 +597,14 @@ mod tests {
     }
 
     #[test]
-    fn a_proposal_is_triage_and_a_drafting_plan_is_building() {
+    fn a_proposal_is_design_qc_and_a_drafting_plan_is_building() {
         assert_eq!(
             station_of_plan(&plan(PlanStatus::Drafting), Some(Attention::Proposal)),
-            Some(Station::Triage)
+            Some(Station::DesignQc)
         );
         assert_eq!(
             station_of_plan(&plan(PlanStatus::Drafting), None),
-            Some(Station::Building)
+            Some(Station::Build)
         );
         assert_eq!(station_of_plan(&plan(PlanStatus::Merged), None), None);
         assert_eq!(station_of_plan(&plan(PlanStatus::Archived), None), None);

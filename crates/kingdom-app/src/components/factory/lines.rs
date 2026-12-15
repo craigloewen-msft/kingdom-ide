@@ -1,15 +1,17 @@
-//! The lines screen: each line's stations, the autonomy it has earned, and
-//! its settings.
+//! The lines screen: each line laid along the seven stations every line
+//! walks, the model each agent station runs on, the autonomy the line has
+//! earned, and its settings.
 //!
 //! Autonomy is earned, not set. The form and the file editor can lower a
-//! line; only an approved promotion on the standards screen raises it, and the
+//! line; "Raise" lifts it one level once its record clears the bar, and the
 //! server refuses anything else. Every edit is written to the project's own
 //! `.factory/lines/<id>.toml`, copied from the built-in line first if need be.
 
 use super::metrics::pct;
 use crate::app::KingdomState;
 use crate::factory_api::LineCard;
-use kingdom_core::{Autonomy, Executor, GatePolicy, Isolation, Risk};
+use kingdom_core::flow::Station;
+use kingdom_core::{Autonomy, Executor, GatePolicy, Isolation, ModelOption, Risk, StageKind};
 use leptos::prelude::*;
 
 /// The project a per-project screen shows: the filter's, or -- when the
@@ -85,6 +87,17 @@ pub fn LinesPage() -> impl IntoView {
             }
         }
     });
+    let models = LocalResource::new(|| async {
+        let options = crate::api::list_models()
+            .await
+            .map(|c| c.options)
+            .unwrap_or_default();
+        let defaults = crate::factory_api::stage_defaults()
+            .await
+            .unwrap_or_default();
+        Models { options, defaults }
+    });
+    provide_context(models);
     let (notice, set_notice) = signal(None::<String>);
     let reload = Callback::new(move |note: String| {
         set_notice.set(Some(note));
@@ -121,10 +134,11 @@ pub fn LinesPage() -> impl IntoView {
                 <div>
                     <h1>"Lines"</h1>
                     <p>
-                        "The pipelines work flows through. A line earns autonomy by its record \
-                         \u{2014} items finished, accepted first time, no escapes \u{2014} and \
-                         loses it on an escape. You can always lower one; raising it is a \
-                         proposal you approve on the standards screen."
+                        "Every line walks the same seven stations, left to right: Triage, \
+                         Design, Design QC, Build, Agent review, Ship QC, Ship. A line may \
+                         skip a station. Pick the model each agent station runs on; a \
+                         station left on its default gets a cheap model for triage, the \
+                         strongest for design and review, and a standard one for building."
                     </p>
                 </div>
                 <div class="actions">
@@ -138,48 +152,80 @@ pub fn LinesPage() -> impl IntoView {
     }
 }
 
-fn executor_label(e: Executor) -> &'static str {
-    match e {
-        Executor::Agent => "agent",
-        Executor::Gate => "you, if needed",
-        Executor::Ship => "merge",
-        Executor::Pass => "not built yet",
+/// The models on offer and each stage kind's default, loaded once a page.
+#[derive(Debug, Clone, Default)]
+struct Models {
+    options: Vec<ModelOption>,
+    defaults: Vec<(StageKind, String)>,
+}
+
+fn station_blurb(station: Station) -> &'static str {
+    match station {
+        Station::Triage => "Classifies and routes the request",
+        Station::Design => "Designs the change",
+        Station::DesignQc => "You approve the design, or send it back",
+        Station::Build => "Builds what the design says",
+        Station::AgentReview => "Another agent reviews; real findings go back to Build",
+        Station::ShipQc => "You approve the result for shipping",
+        Station::Ship => "Rebase, merge, watch",
+    }
+}
+
+fn policy_label(gate: GatePolicy) -> &'static str {
+    match gate {
+        GatePolicy::Always => "always stops",
+        GatePolicy::Never => "stops only on high risk",
+        GatePolicy::Policy => "stops when autonomy or risk says",
     }
 }
 
 #[component]
 fn LineView(card: LineCard, project: String, reload: Callback<String>) -> impl IntoView {
     let line = card.line.clone();
-    let count = line.stages.len();
-    let stages = line
-        .stages
-        .iter()
-        .enumerate()
-        .map(|(n, s)| {
-            let executor = s.kind.executor();
-            let gate = executor == Executor::Gate;
-            let policy = match s.gate {
-                GatePolicy::Always => "always stops",
-                GatePolicy::Never => "stops only on high risk",
-                GatePolicy::Policy => "stops when autonomy or risk says",
-            };
-            let mut notes: Vec<String> = Vec::new();
-            if gate {
-                notes.push(policy.to_string());
-            }
-            if let Some(m) = &s.model {
-                notes.push(m.clone());
-            }
-            if let Some(w) = &s.window {
-                notes.push(format!("watched {w}"));
-            }
+    let track = Station::ALL
+        .into_iter()
+        .map(|station| {
+            let here: Vec<usize> = (0..line.stages.len())
+                .filter(|&i| Station::of_line_stage(&line, i) == Some(station))
+                .collect();
+            let skipped = here.is_empty();
+            let stages = here
+                .into_iter()
+                .map(|i| {
+                    let s = line.stages[i].clone();
+                    let executor = s.kind.executor();
+                    let detail = match executor {
+                        Executor::Agent => view! {
+                            <StageModel project=project.clone() line=line.id.clone() index=i stage=s.clone() reload=reload/>
+                        }
+                        .into_any(),
+                        Executor::Gate => view! { <div class="k">{policy_label(s.gate)}</div> }.into_any(),
+                        Executor::Ship => view! { <div class="k">"merge"</div> }.into_any(),
+                        Executor::Pass if s.kind == StageKind::Triage => {
+                            view! { <StageModel project=project.clone() line=line.id.clone() index=i stage=s.clone() reload=reload/> }
+                                .into_any()
+                        }
+                        Executor::Pass => view! { <div class="k">"walks through"</div> }.into_any(),
+                    };
+                    view! {
+                        <div class="stage">
+                            <div class="small">{s.kind.label()}</div>
+                            {detail}
+                            {s.window.clone().map(|w| view! { <div class="k">{format!("watched {w}")}</div> })}
+                        </div>
+                    }
+                })
+                .collect_view();
             view! {
-                <div class="pnode" class:gate=gate class:auto={executor == Executor::Pass}>
-                    <h4>{s.kind.label()}</h4>
-                    <div class="d">{executor_label(executor)}</div>
-                    {(!notes.is_empty()).then(|| view! { <div class="k">{notes.join(" \u{b7} ")}</div> })}
+                <div class="pnode" class:gate=station.is_gate() class:skipped=skipped>
+                    <h4>{station.label()}</h4>
+                    <div class="d">{station_blurb(station)}</div>
+                    {if skipped {
+                        view! { <div class="k">"not on this line"</div> }.into_any()
+                    } else {
+                        stages.into_any()
+                    }}
                 </div>
-                {(n + 1 < count).then(|| view! { <div class="parrow">"\u{2192}"</div> })}
             }
         })
         .collect_view();
@@ -194,9 +240,9 @@ fn LineView(card: LineCard, project: String, reload: Callback<String>) -> impl I
                     .then(|| view! { <span class="small muted">{format!("takes {}", line.accepts.join(", "))}</span> })}
                 <span class="right small muted">{format!("{} on the line now", card.in_flight)}</span>
             </div>
-            <div class="pipeline">{stages}</div>
+            <div class="pipeline stations7">{track}</div>
             <div class="grid g2">
-                <AutonomyPanel card=card.clone()/>
+                <AutonomyPanel card=card.clone() project=project.clone() reload=reload/>
                 <Settings card=card.clone() project=project.clone() reload=reload/>
             </div>
             <RawEditor card=card project=project reload=reload/>
@@ -204,8 +250,91 @@ fn LineView(card: LineCard, project: String, reload: Callback<String>) -> impl I
     }
 }
 
+/// The model picker for one agent station of a line.
 #[component]
-fn AutonomyPanel(card: LineCard) -> impl IntoView {
+fn StageModel(
+    project: String,
+    line: String,
+    index: usize,
+    stage: kingdom_core::Stage,
+    reload: Callback<String>,
+) -> impl IntoView {
+    let state = expect_context::<KingdomState>();
+    let models = expect_context::<LocalResource<Models>>();
+    let current = stage.model.clone().unwrap_or_default();
+    let kind = stage.kind;
+    let label = kind.label();
+    let set = Action::new(move |model: &String| {
+        let (project, line, model) = (project.clone(), line.clone(), model.clone());
+        async move {
+            match crate::factory_api::set_stage_model(project, line.clone(), index, model.clone())
+                .await
+            {
+                Ok(_) => {
+                    state.error.set(None);
+                    let what = if model.is_empty() {
+                        "its default".to_string()
+                    } else {
+                        model
+                    };
+                    reload.run(format!("{label} on {line} now runs on {what}."));
+                }
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+        }
+    });
+    view! {
+        <select
+            class="stage-model"
+            title="The model this station runs on"
+            on:change=move |ev| {
+                set.dispatch(event_target_value(&ev));
+            }
+        >
+            {move || {
+                let m = models.get().unwrap_or_default();
+                let default = m
+                    .defaults
+                    .iter()
+                    .find(|(k, _)| *k == kind)
+                    .map(|(_, id)| format!("Default ({id})"))
+                    .unwrap_or_else(|| "Default (the run's model)".to_string());
+                let mut ids: Vec<String> = m.options.iter().filter(|o| o.can_act).map(|o| o.id.clone()).collect();
+                if !current.is_empty() && !ids.contains(&current) {
+                    ids.push(current.clone());
+                }
+                let cur = current.clone();
+                view! {
+                    <option value="" selected=cur.is_empty()>{default}</option>
+                    {ids
+                        .into_iter()
+                        .map(|id| {
+                            let on = id == cur;
+                            view! { <option value=id.clone() selected=on>{id.clone()}</option> }
+                        })
+                        .collect_view()}
+                }
+            }}
+        </select>
+    }
+}
+
+#[component]
+fn AutonomyPanel(card: LineCard, project: String, reload: Callback<String>) -> impl IntoView {
+    let state = expect_context::<KingdomState>();
+    let line_id = card.line.id.clone();
+    let raise = Action::new(move |_: &()| {
+        let (project, line) = (project.clone(), line_id.clone());
+        async move {
+            match crate::factory_api::promote_line(project, line).await {
+                Ok(l) => {
+                    state.error.set(None);
+                    reload.run(format!("{} raised to {}.", l.name, l.autonomy));
+                }
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+        }
+    });
     let r = &card.record;
     let level = r.level;
     let toward = (r.finished as f64 / card.bar_items.max(1) as f64).min(1.0);
@@ -215,7 +344,11 @@ fn AutonomyPanel(card: LineCard) -> impl IntoView {
         view! {
             <div class="callout green small">
                 <b>{format!("Earned {to}. ")}</b>
-                "A promotion waits for you on the standards screen."
+                <button class="btn sm primary" disabled=move || raise.pending().get() on:click=move |_| {
+                    raise.dispatch(());
+                }>
+                    {format!("Raise to {to}")}
+                </button>
             </div>
         }
     });

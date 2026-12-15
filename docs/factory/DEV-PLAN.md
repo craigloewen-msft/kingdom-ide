@@ -373,7 +373,7 @@ its own improvements.*
 | **M4.6 Ledger screen** | Shipped items, how they shipped, QC, cost, lead time, outcome | Matches `mocks/ledger.html` |
 | **M4.7 Lines screen** | Line list, pipeline view, autonomy card with track record, limits/budgets. Edits write the TOML (a form, plus a raw editor) | Round-trip preserves comments (`toml_edit`) |
 | **M4.8 Promotion proposals** | When a line meets the bar (SPEC §5.1), raise a proposal. You approve it, and the autonomy change is written to the line file | Demotion stays automatic |
-| **M4.9 Standards + kaizen** | Charter file and an explicit "what agents read" recipe (from `system_prompt.rs`). A retro agent runs nightly and after escapes and files `KaizenProposal`s with evidence + an exact diff. **Apply** commits it through a normal work item. Untrusted text is never quoted into a diff | Matches `mocks/standards.html` |
+| **M4.9 Standards + kaizen** | Charter file and an explicit "what agents read" recipe (from `system_prompt.rs`). A retro agent runs nightly and after escapes and files `KaizenProposal`s with evidence + an exact diff. **Apply** commits it through a normal work item. Untrusted text is never quoted into a diff | Removed in WO-117; see below |
 
 **Demo:** after a few days of realm traffic: yield chart, a promotion proposal
 for Bug fix → L3, a kaizen diff to AGENTS.md from repeated rework notes.
@@ -438,26 +438,15 @@ acknowledging a demotion. Where it differs from the steps above:
     there first.
   - Autonomy can only be *lowered* here. The server refuses a raise from the
     form or the raw editor alike.
-  - Lines and Standards are per project. With "All projects" selected, the
+  - Lines are per project. With "All projects" selected, the
     page shows its own project picker.
-- **Promotion (M4.8).** The retro proposes a raise once `track_record` meets
-  the `Bar`: 30 finished items, 90% first-pass acceptance and 14 days
-  without an escape. Approving the proposal is the only way a level goes up.
-- **Standards and kaizen (M4.9).** `.factory/charter.md` is prose for
-  agents, and its `## Sensitive paths` globs make a change HIGH risk.
-  - The agent recipe shows exactly what a stage reads: base, guidance files
-    (used, duplicate or over the limit), charter and stage briefs.
-  - The retro is deterministic, not a model. It runs once a day per project,
-    after every escape, and on demand. Its rules:
-    - collisions on a shared line → isolation
-    - repeated QC notes → guidance
-    - weakened tests twice → a rule
-    - a line at the bar → promotion
-  - The retro quotes only the user's own QC notes, never request text, and
-    never cites an order twice for one rule.
-  - Applying a **Guidance** proposal opens a work order on the Small change
-    line rather than editing the file.
-  - Proposals live in `<drawer>/kaizen/K-n.json`.
+- **Promotion (M4.8).** "Raise" on the lines screen lifts a line one level
+  once `track_record` meets the `Bar`: 30 finished items, 90% first-pass
+  acceptance and 14 days without an escape. The server refuses it otherwise.
+- **Standards and kaizen (M4.9) -- removed.** The screen, `KaizenProposal`
+  and the retro were taken out when the lines became seven stations with a
+  model per station (WO-117). `.factory/charter.md` and its `## Sensitive
+  paths` globs remain.
 
 ---
 

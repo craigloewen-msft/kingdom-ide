@@ -53,7 +53,7 @@ pub async fn catalogue() -> ModelCatalogue {
 /// (see `tools::child_environment`). A plan reviewing this repository was shown
 /// a red suite it had not caused. Injecting it keeps the decision pure and lets
 /// the override be tested rather than only suffered.
-fn default_id(options: &[kingdom_core::ModelOption], preferred: Option<&str>) -> String {
+pub(crate) fn default_id(options: &[kingdom_core::ModelOption], preferred: Option<&str>) -> String {
     if let Some(wanted) = preferred {
         if options.iter().any(|o| o.id == wanted) {
             return wanted.to_string();
@@ -103,13 +103,27 @@ pub fn browser_tester_id(
 /// with [`CHEAP_FOR_BROWSING`].
 const MID_TIER: &[&str] = &["sonnet", "gpt-5-mini", "gpt-4.1", "haiku", "mini"];
 
+/// The strongest models, best first, for designing and reviewing.
+const TOP_TIER: &[&str] = &["opus", "gpt-5", "sonnet"];
+
+/// The first model on offer that can take tools, matching `tiers` in order.
+fn first_of(options: &[kingdom_core::ModelOption], tiers: &[&str]) -> Option<String> {
+    tiers.iter().find_map(|needle| {
+        options
+            .iter()
+            .find(|o| o.can_act && o.id.to_ascii_lowercase().contains(needle))
+            .map(|o| o.id.clone())
+    })
+}
+
 /// Which model an agent stage the line names no model for is handed to, or
 /// `None` for "the run's own".
 ///
-/// Building and reviewing need the strongest model on offer, so they keep the
-/// run's. Writing a failing test and resolving a rebase are narrower jobs and
-/// go to the first mid-tier model that can take tools. A run on the mock stays
-/// on the mock, so an offline rehearsal never reaches for a real model.
+/// Each station has its tier: Triage the cheapest, Design and Agent review
+/// the strongest on offer (Opus first), and Build -- reproducing, building,
+/// integrating -- a mid-tier model, because it carries out a design someone
+/// stronger already made. A run on the mock stays on the mock, so an offline
+/// rehearsal never reaches for a real model.
 pub fn stage_model_id(
     options: &[kingdom_core::ModelOption],
     kind: kingdom_core::StageKind,
@@ -119,15 +133,13 @@ pub fn stage_model_id(
     if run_model == super::mock::MODEL_ID {
         return None;
     }
-    if !matches!(kind, StageKind::Reproduce | StageKind::Integrate) {
-        return None;
-    }
-    MID_TIER.iter().find_map(|needle| {
-        options
-            .iter()
-            .find(|o| o.can_act && o.id.to_ascii_lowercase().contains(needle))
-            .map(|o| o.id.clone())
-    })
+    let tiers = match kind {
+        StageKind::Triage => CHEAP_FOR_BROWSING,
+        StageKind::Spec | StageKind::Review => TOP_TIER,
+        StageKind::Reproduce | StageKind::Build | StageKind::Integrate => MID_TIER,
+        StageKind::Qc | StageKind::Ship | StageKind::Watch => return None,
+    };
+    first_of(options, tiers)
 }
 
 /// Combines two providers' credential states into the one the picker shows.
@@ -182,27 +194,34 @@ mod tests {
     }
 
     #[test]
-    fn routine_stages_go_to_a_mid_tier_model_and_the_hard_ones_stay_put() {
+    fn each_station_gets_its_tier_of_model() {
         use kingdom_core::StageKind;
         let options = vec![
-            option("copilot/claude-opus-5", true),
-            option("copilot/claude-haiku-4.5", false),
             option("copilot/claude-sonnet-4.5", false),
+            option("copilot/claude-haiku-4.5", false),
+            option("copilot/claude-opus-5.5", true),
         ];
-        let opus = "copilot/claude-opus-5";
+        let run = "copilot/claude-sonnet-4.5";
+        let pick = |k| stage_model_id(&options, k, run);
         assert_eq!(
-            stage_model_id(&options, StageKind::Reproduce, opus).as_deref(),
-            Some("copilot/claude-sonnet-4.5")
+            pick(StageKind::Triage).as_deref(),
+            Some("copilot/claude-haiku-4.5")
         );
         assert_eq!(
-            stage_model_id(&options, StageKind::Integrate, opus).as_deref(),
-            Some("copilot/claude-sonnet-4.5")
+            pick(StageKind::Spec).as_deref(),
+            Some("copilot/claude-opus-5.5")
         );
-        assert_eq!(stage_model_id(&options, StageKind::Build, opus), None);
-        assert_eq!(stage_model_id(&options, StageKind::Review, opus), None);
+        assert_eq!(
+            pick(StageKind::Review).as_deref(),
+            Some("copilot/claude-opus-5.5")
+        );
+        for k in [StageKind::Reproduce, StageKind::Build, StageKind::Integrate] {
+            assert_eq!(pick(k).as_deref(), Some("copilot/claude-sonnet-4.5"));
+        }
+        assert_eq!(pick(StageKind::Qc), None);
         // A rehearsal on the mock never reaches for a real model.
         assert_eq!(
-            stage_model_id(&options, StageKind::Reproduce, crate::llm::mock::MODEL_ID),
+            stage_model_id(&options, StageKind::Spec, crate::llm::mock::MODEL_ID),
             None
         );
     }

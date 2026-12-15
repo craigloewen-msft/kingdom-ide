@@ -54,8 +54,6 @@ crates/
                     earned the next level (promotion). Pure
     metrics.rs      Throughput, lead time, first-pass yield and its p-chart,
                     escapes, cost, the value stream -- from items. Pure
-    kaizen.rs       KaizenProposal and the deterministic retro that files
-                    them, each with its evidence. Pure
     charter.rs      .factory/charter.md, and its sensitive-path globs. Pure
     sample.rs       Placeholder starter plans
     mockdata/       The Proving Grounds: synthetic fixtures, in Rust.
@@ -104,8 +102,6 @@ crates/
                     own file (copied first), through toml_edit
       watch.rs      Watching shipped work for escapes: a revert, its issue
                     reopened, red CI. gh failing is never a signal
-      kaizen.rs     Filing, applying and dismissing kaizen proposals; the
-                    daily and after-escape retro
       intake.rs     Requests: sources from ~/.factory/sources.toml polled
                     through gh, a one-shot triage call per request, and
                     dispatch onto a line (or "needs you")
@@ -164,7 +160,7 @@ crates/
     components/     factory/ (the shell: brand, top bar with the project
                     filter, left nav; the floor; intake; QC; the andon and
                     its remedy bar; the plant; badges; metrics; the shipped
-                    ledger; lines; standards & kaizen), prompt_bar.rs, conversation.rs
+                    ledger; lines, with a model picker per station), prompt_bar.rs, conversation.rs
                     (a work order's page),
                     pull_requests.rs (`/pulls`: open pull requests and asking
                     for a review), review_report.rs (the findings card),
@@ -650,7 +646,6 @@ he opened:
     requests/RQ-n.json           one document per request intake took in
     events.jsonl                 every item transition, appended
     evidence/WO-n/               check logs, kept after the worktree goes
-    kaizen/K-n.json              one document per kaizen proposal
     archive/<plan-id>.patch      the work an archived plan set aside
   realms/<name>/                 the proving grounds
 ```

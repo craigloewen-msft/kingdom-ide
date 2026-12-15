@@ -124,7 +124,7 @@ async fn a_spec_is_kept_for_qc() {
     let waiting = until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
     assert_eq!(waiting.stage_kind(), Some(StageKind::Qc));
     let spec = waiting.spec.expect("the spec is kept for QC");
-    assert!(spec.contains("Spec done"), "{spec}");
+    assert!(spec.contains("Design done"), "{spec}");
 }
 
 /// The whole of M1 in one: an order goes in, the agent builds it, the check
@@ -939,13 +939,6 @@ async fn a_reverted_ship_escapes_and_lowers_its_line() {
         kingdom_core::Autonomy(1),
         "unfinished work on the line is lowered too"
     );
-    let filed = super::kaizen::all();
-    assert!(
-        filed
-            .iter()
-            .any(|p| matches!(p.change, kingdom_core::Change::Demoted { .. })),
-        "{filed:#?}"
-    );
 
     // Once is enough.
     assert_eq!(super::watch::check().await, 0);
@@ -955,114 +948,6 @@ async fn a_reverted_ship_escapes_and_lowers_its_line() {
 /// A line that has met the bar is proposed for promotion, and approving the
 /// proposal is what raises it; guidance proposals open a work order instead
 /// of editing the file themselves.
-#[tokio::test]
-async fn kaizen_proposals_are_applied_only_when_approved() {
-    let _gate = GLOBAL_KINGDOM.lock().await;
-    let floor = floor();
-    let now = kingdom_core::Timestamp::now().unwrap();
-
-    // A track record: thirty items shipped at L2, all accepted first time.
-    {
-        let mut k = lock().unwrap();
-        for n in 1..=30 {
-            let mut item = WorkItem::new(
-                WorkItemId::new(format!("WO-{n}")),
-                CityId::new("c1"),
-                "done before",
-                Pipeline::bug_fix(),
-                Some(kingdom_core::Timestamp(now.0 - 3_600_000)),
-            );
-            item.state = ItemState::Shipped {
-                commit: "abc".into(),
-                into: "main".into(),
-            };
-            item.verdicts = vec![kingdom_core::QcVerdict {
-                at: None,
-                verdict: kingdom_core::Verdict::Accept,
-            }];
-            item.finished_at = Some(kingdom_core::Timestamp(now.0 - 3_600_000));
-            k.items.push(item);
-        }
-    }
-
-    let raised = super::kaizen::retro(&CityId::new("c1")).unwrap();
-    let promote = raised
-        .iter()
-        .find(|p| matches!(p.change, kingdom_core::Change::Promote { .. }))
-        .unwrap_or_else(|| panic!("{raised:#?}"));
-    assert_eq!(
-        super::lines::find(&floor.project, "bug-fix")
-            .unwrap()
-            .autonomy,
-        kingdom_core::Autonomy(2),
-        "proposing changes nothing"
-    );
-    assert!(
-        super::kaizen::retro(&CityId::new("c1")).unwrap().is_empty(),
-        "an open proposal is not raised twice"
-    );
-
-    let applied = super::kaizen::apply(&promote.id).unwrap();
-    assert!(matches!(
-        applied.state,
-        kingdom_core::KaizenState::Applied { .. }
-    ));
-    assert_eq!(
-        super::lines::find(&floor.project, "bug-fix")
-            .unwrap()
-            .autonomy,
-        kingdom_core::Autonomy(3)
-    );
-    assert!(super::kaizen::apply(&promote.id).is_err(), "only once");
-
-    let root = PathBuf::from(&lock().unwrap().root);
-    let filed = super::kaizen::file(
-        &root,
-        vec![
-            kingdom_core::KaizenProposal {
-                id: String::new(),
-                project: CityId::new("c1"),
-                title: "Say how to run the tests".into(),
-                why: "QC kept asking.".into(),
-                items: Vec::new(),
-                evidence: Vec::new(),
-                change: kingdom_core::Change::Guidance {
-                    file: "AGENTS.md".into(),
-                    append: "- Run `make test`.".into(),
-                },
-                state: kingdom_core::KaizenState::Open,
-                raised_at: Some(now),
-                raised_by: "the retro".into(),
-                rule: "test".into(),
-            };
-            2
-        ],
-    );
-    let before = lock().unwrap().items.len();
-    let applied = super::kaizen::apply(&filed[0].id).unwrap();
-    let kingdom_core::KaizenState::Applied { note, .. } = &applied.state else {
-        panic!("{:?}", applied.state)
-    };
-    let opened = lock().unwrap().items.last().cloned().unwrap();
-    assert_eq!(lock().unwrap().items.len(), before + 1);
-    assert_eq!(opened.line.id, "change");
-    assert!(opened.request.contains("make test"));
-    assert!(note.contains(opened.id.as_str()), "{note}");
-    assert!(
-        !floor.project.join("AGENTS.md").exists(),
-        "the file is changed by the order, not the proposal"
-    );
-
-    assert!(super::kaizen::dismiss(&filed[1].id, " ").is_err());
-    let dismissed = super::kaizen::dismiss(&filed[1].id, "not now").unwrap();
-    assert!(matches!(
-        dismissed.state,
-        kingdom_core::KaizenState::Dismissed { .. }
-    ));
-}
-
-/// A user who never wrote a `sources.toml` still sees a project's open pull
-/// requests arrive on intake ("I am not seeing the Pull requests come in").
 #[tokio::test]
 async fn open_pull_requests_arrive_without_any_sources_configured() {
     let _gate = GLOBAL_KINGDOM.lock().await;

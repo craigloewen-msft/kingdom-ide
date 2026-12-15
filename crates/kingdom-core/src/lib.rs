@@ -26,7 +26,6 @@ pub mod flow;
 pub mod guards;
 pub mod ids;
 pub mod intake;
-pub mod kaizen;
 pub mod lease;
 pub mod metrics;
 pub mod mockdata;
@@ -54,7 +53,6 @@ pub use intake::{
     Decision, External, IntakeOverview, Request, RequestId, RequestState, SourceCard, SourceKind,
     SourceSpec, SourcesFile, TriageReport, Trust,
 };
-pub use kaizen::{Change, KaizenProposal, KaizenState};
 pub use lease::{Grant, Held, LeaseBook, LeaseMode, Leased};
 pub use metrics::Metrics;
 pub use model::*;
