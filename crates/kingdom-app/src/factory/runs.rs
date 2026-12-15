@@ -11,7 +11,9 @@
 //! report afterwards; nothing here decides what happens next.
 
 use crate::api::{lock, update};
-use kingdom_core::{ModelChoice, Plan, PlanId, Speaker, WorkItem, WorkItemId, WorkspaceMode};
+use kingdom_core::{
+    Entry, ModelChoice, Plan, PlanId, Speaker, WorkItem, WorkItemId, WorkspaceMode,
+};
 
 /// The run an item's stages happen in, opened if it has none yet.
 pub async fn ensure(item: &WorkItem) -> Result<PlanId, String> {
@@ -175,7 +177,19 @@ pub(crate) async fn choose(wanted: Option<&ModelChoice>) -> ModelChoice {
 /// `charter` is the project's `.factory/charter.md`. It is given whole once,
 /// at the first attempt of the line's first agent stage -- the run keeps one
 /// conversation for the whole item, so later stages already have it.
-pub fn stage_prompt(item: &WorkItem, stage: usize, attempt: u32, charter: Option<&str>) -> String {
+///
+/// `request_told` says the run's conversation already holds the request --
+/// it opens with it, or for a pull request with the review prompt that
+/// quotes its description -- so the stage points back to it rather than
+/// sending it again. A long PR body repeated at every stage and every
+/// retry would otherwise fill the model's context.
+pub fn stage_prompt(
+    item: &WorkItem,
+    stage: usize,
+    attempt: u32,
+    charter: Option<&str>,
+    request_told: bool,
+) -> String {
     let Some(s) = item.line.stages.get(stage) else {
         return String::new();
     };
@@ -193,7 +207,11 @@ pub fn stage_prompt(item: &WorkItem, stage: usize, attempt: u32, charter: Option
     // A sent-back attempt leads with what the user said this time; the
     // request itself is already in this run's conversation.
     if item.rework.is_none() {
-        out.push_str(&format!("\n\nThe request:\n{}", item.request.trim()));
+        if request_told {
+            out.push_str("\n\nThe request is at the start of this conversation.");
+        } else {
+            out.push_str(&format!("\n\nThe request:\n{}", item.request.trim()));
+        }
     }
     let first_agent_stage = item
         .line
@@ -253,7 +271,6 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
     let charter = super::engine::project_root(&item.project).and_then(|root| {
         std::fs::read_to_string(root.join(kingdom_core::charter::CHARTER_FILE)).ok()
     });
-    let prompt = stage_prompt(&item, stage, attempt, charter.as_deref());
     let (brief, workspace, city_name, choice) = {
         let mut kingdom = lock().map_err(|e| e.to_string())?;
         let plan = kingdom
@@ -265,6 +282,11 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
             .cloned()
             .ok_or_else(|| format!("{id}'s project is gone."))?;
         let brief = crate::llm::CityBrief::from_city(&city, &plan.workspace);
+        let request_told = plan
+            .transcript
+            .iter()
+            .any(|e| matches!(e, Entry::Message(m) if m.speaker == Speaker::User));
+        let prompt = stage_prompt(&item, stage, attempt, charter.as_deref(), request_told);
         update(&mut kingdom, &run, |p| {
             p.permissions = spec.permissions;
             p.hear_queued();

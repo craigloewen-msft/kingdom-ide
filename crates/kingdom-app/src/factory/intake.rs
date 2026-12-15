@@ -402,6 +402,7 @@ pub async fn fix_line(project: &CityId, pr: &External, title: &str, findings: &s
         state: RequestState::Triaging,
         triage: None,
         confirmed: true,
+        not_duplicate_of: Vec::new(),
         trouble: None,
         received_at: None,
         updated_at: None,

@@ -936,12 +936,29 @@ fn a_sent_back_stage_prompt_leads_with_the_new_comments_not_the_description() {
     );
     item.request = "ORIGINAL DESCRIPTION".into();
     item.rework = Some("NEW REVIEW COMMENT".into());
-    let prompt = super::runs::stage_prompt(&item, 0, 2, None);
+    let prompt = super::runs::stage_prompt(&item, 0, 2, None, true);
     assert!(prompt.contains("NEW REVIEW COMMENT"));
     assert!(
         !prompt.contains("ORIGINAL DESCRIPTION"),
         "a sent-back message must show the user's comments, not the main description again:\n{prompt}"
     );
+}
+
+#[test]
+fn a_later_stage_points_back_to_the_request_instead_of_repeating_it() {
+    let mut item = WorkItem::new(
+        WorkItemId::new("WO-1"),
+        CityId::new("c1"),
+        "title",
+        Pipeline::bug_fix(),
+        None,
+    );
+    item.request = "LONG PULL REQUEST DESCRIPTION".into();
+    let told = super::runs::stage_prompt(&item, 1, 1, None, true);
+    assert!(!told.contains("LONG PULL REQUEST DESCRIPTION"), "{told}");
+    assert!(told.contains("start of this conversation"), "{told}");
+    let first = super::runs::stage_prompt(&item, 0, 1, None, false);
+    assert!(first.contains("LONG PULL REQUEST DESCRIPTION"), "{first}");
 }
 
 #[test]
