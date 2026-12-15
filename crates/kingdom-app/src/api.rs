@@ -3103,6 +3103,40 @@ pub(crate) mod tests {
     ///
     /// `Failed` deliberately counts as live: it can be retried and its
     /// workspace is still there.
+    /// A stage that reports rather than proposes leaves its draft on disk;
+    /// the work order page and a review read it through `draft_workspace`.
+    #[test]
+    fn a_plans_unproposed_draft_is_found_in_its_workspace() {
+        use kingdom_core::{CityId, ModelChoice, PlanId, Workspace};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut kingdom = Kingdom::unopened();
+        kingdom.root = dir.path().to_string_lossy().into_owned();
+        kingdom.plans.push(Plan::opened(
+            PlanId::new("p1"),
+            CityId::new("c1"),
+            "A request",
+            &ModelChoice::new("mock", None),
+            Workspace::in_place("wt"),
+            Isolation::Shared,
+        ));
+
+        let found = |k: &Kingdom| {
+            draft_workspace(k, &PlanId::new("p1"))
+                .and_then(|w| crate::tools::propose_plan::draft_body(&w))
+        };
+        assert_eq!(found(&kingdom), None, "no draft yet");
+
+        let path = dir
+            .path()
+            .join("wt")
+            .join(crate::tools::propose_plan::DRAFT);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "# The plan").unwrap();
+        assert_eq!(found(&kingdom).as_deref(), Some("# The plan"));
+        assert!(draft_workspace(&kingdom, &PlanId::new("gone")).is_none());
+    }
+
     #[test]
     fn only_live_agents_are_counted_as_drawing_from_a_well() {
         use kingdom_core::{
@@ -4120,4 +4154,26 @@ pub(crate) mod tests {
         assert_eq!(plan.status, kingdom_core::PlanStatus::Drafting);
         assert!(said(&plan).contains(&"are you still there?"));
     }
+}
+
+/// The draft a plan's model has written at `.kingdom/draft.md` but not yet
+/// put to the user, if any.
+///
+/// A factory stage writes a proposal or a review there and ends with
+/// `report_stage` instead of `propose_plan` or `submit_review`, so the draft
+/// never becomes a [`kingdom_core::Proposal`]. A pull-request review in progress
+/// has one too. This lets the user read it anyway. An absent plan, or one with
+/// no draft, is `None` rather than an error: a draft can be missing for many
+/// ordinary reasons.
+#[server(PlanDraft, "/api")]
+pub async fn plan_draft(plan: String) -> Result<Option<String>, ServerFnError> {
+    let workspace = draft_workspace(&*lock()?, &PlanId::new(plan));
+    Ok(workspace.and_then(|w| crate::tools::propose_plan::draft_body(&w)))
+}
+
+/// Where [`plan_draft`] looks: the plan's workspace, grounded at the root.
+#[cfg(feature = "ssr")]
+fn draft_workspace(kingdom: &Kingdom, plan: &PlanId) -> Option<kingdom_core::Workspace> {
+    let plan = kingdom.plan(plan)?;
+    Some(grounded(&kingdom.root, &plan.workspace))
 }

@@ -1,18 +1,20 @@
-//! A work order's page, and the controls the user judges and stops it with.
+//! A work order's page -- the one screen for an item, QC's packet included -- and the controls the user judges and stops it with.
 //!
 //! `/order/:id` names either a work item (`WO-7`) or, as before the factory, a
 //! plan. A plan still opens its conversation; an item opens this page, which
 //! embeds its run's conversation as the logbook.
 
 use super::andon::RemedyBar;
-use super::intake::RestartFromIntake;
+use super::intake::{risk_class, RestartFromIntake};
 use super::items::{
     check_tally, history, now_doing, outcome_of, pill_of, ticking_clock, whereabouts, Stepper,
 };
 use crate::app::KingdomState;
 use crate::components::conversation::ConversationOf;
-use crate::components::Conversation;
-use kingdom_core::{CheckOutcome, ItemState, Verdict, WorkItem, WorkItemId};
+use crate::components::{Conversation, Prose, ReviewReport};
+use kingdom_core::{
+    CheckOutcome, ItemState, PlanId, ReviewComment, ReviewEvent, Verdict, WorkItem, WorkItemId,
+};
 use leptos::prelude::*;
 use leptos_router::hooks::use_params_map;
 
@@ -110,6 +112,7 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
                 {head}
                 <Stepper item=item/>
                 <ItemActions item=item/>
+                {move || item.get().map(|i| view! { <Packet item=i/> })}
                 <div class="grid g3 order-cols">
                     <Traveler item=item/>
                     <Trail item=item/>
@@ -608,5 +611,351 @@ mod tests {
         );
         let src = include_str!("order.rs");
         assert!(src.contains("<div class=\"grid g3 order-cols\">"));
+    }
+}
+
+#[component]
+fn Packet(item: WorkItem) -> impl IntoView {
+    let state = expect_context::<KingdomState>();
+    let id = item.id.to_string();
+    let changes = LocalResource::new({
+        let run = item.run.clone();
+        move || {
+            let run = run.clone();
+            async move {
+                match run {
+                    Some(r) => crate::api::plan_changes(r.to_string()).await.ok(),
+                    None => None,
+                }
+            }
+        }
+    });
+    let (reasons_needed, before) = match &item.state {
+        ItemState::Waiting(g) if g.reasons.is_empty() => (vec![g.why.clone()], g.before),
+        ItemState::Waiting(g) => (g.reasons.clone(), g.before),
+        _ => (Vec::new(), false),
+    };
+    let spec = is_spec(&item);
+    let spec_gate = item.line.spec_before_gate(item.stage).is_some();
+    // At the proposal's own stop the proposal is shown whole, above.
+    let summary = item.delivered().map(str::to_string).filter(|_| !spec_gate);
+    let proposal = spec_gate.then(|| {
+        item.spec
+            .clone()
+            .unwrap_or_else(|| item.delivered().unwrap_or_default().to_string())
+    });
+    let reasons = item.risk_reasons.clone();
+    let external = item.external.clone();
+    let id_signal = Signal::derive(move || id.clone());
+    let reviewed = item.run.clone().filter(|run| {
+        state
+            .kingdom
+            .with(|k| k.plan(run).is_some_and(|p| p.pr_review.is_some()))
+    });
+
+    view! {
+        <div class="card packet">
+            <h2>"Packet"</h2>
+            {(!reasons_needed.is_empty())
+                .then(|| {
+                    view! {
+                        <div class="callout blue small why-needed">
+                            <b>{packet_heading(&item, before)}</b>
+                            <ul>
+                                {reasons_needed
+                                    .into_iter()
+                                    .map(|r| view! { <li>{r}</li> })
+                                    .collect_view()}
+                            </ul>
+                        </div>
+                    }
+                })}
+            {proposal
+                .map(|text| {
+                    view! {
+                        <section class="proposal">
+                            <h3>"The agent's proposal"</h3>
+                            <p class="muted small">
+                                "Nothing has been built yet. Approve it and the line runs to shipping, \
+                                 stopping again only if something goes wrong; or ask for changes and \
+                                 the agent revises it."
+                            </p>
+                            <crate::components::Prose text=text class="proposal-body"/>
+                        </section>
+                    }
+                })}
+            {reviewed.map(|run| view! { <ReviewPacket item=id_signal run=run/> })}
+            <dl class="kv">
+                <dt>"Risk"</dt>
+                <dd>
+                    <span class=risk_class(item.risk)>{item.risk.label()}</span>
+                    {(!reasons.is_empty())
+                        .then(|| {
+                            view! {
+                                <ul class="small">
+                                    {reasons.iter().map(|r| view! { <li>{r.clone()}</li> }).collect_view()}
+                                </ul>
+                            }
+                        })}
+                </dd>
+                {external
+                    .map(|e| {
+                        view! {
+                            <dt>"From"</dt>
+                            <dd>
+                                <a href=e.url target="_blank" rel="noopener">{e.key}</a>
+                            </dd>
+                        }
+                    })}
+                <dt>"Request"</dt>
+                <dd class="request">{item.request.clone()}</dd>
+                {summary
+                    .map(|s| {
+                        let label = if spec { "Proposed plan" } else { "Delivered" };
+                        view! { <dt>{label}</dt><dd class="request">{s}</dd> }
+                    })}
+                {item
+                    .spec
+                    .clone()
+                    .filter(|_| !spec)
+                    .map(|s| {
+                        view! {
+                            <dt>"Spec"</dt>
+                            <dd class="spec">
+                                <details open>
+                                    <summary class="small muted">"What the spec promised"</summary>
+                                    <Prose text=s class="small"/>
+                                </details>
+                            </dd>
+                        }
+                    })}
+                {(!item.doubts.is_empty())
+                    .then(|| {
+                        view! {
+                            <dt>"Doubts"</dt>
+                            <dd>
+                                <ul class="small">
+                                    {item
+                                        .doubts
+                                        .iter()
+                                        .map(|d| view! { <li>{d.clone()}</li> })
+                                        .collect_view()}
+                                </ul>
+                            </dd>
+                        }
+                    })}
+                {check_tally(&item).map(|t| view! { <dt>"Checks"</dt><dd>{t}</dd> })}
+                <dt style:display=spec_gate.then_some("none")>"Changes"</dt>
+                <dd style:display=spec_gate.then_some("none")>
+                    <Suspense fallback=|| view! { <span class="muted small">"Reading\u{2026}"</span> }>
+                        {move || {
+                            changes
+                                .get()
+                                .map(|c| match c {
+                                    Some(c) if !c.files.is_empty() => {
+                                        view! {
+                                            <ul class="small mono">
+                                                {c
+                                                    .files
+                                                    .iter()
+                                                    .map(|f| {
+                                                        view! {
+                                                            <li>
+                                                                {f.path.clone()}
+                                                                <span class="ok">{format!(" +{}", f.added)}</span>
+                                                                <span class="no">{format!(" -{}", f.removed)}</span>
+                                                            </li>
+                                                        }
+                                                    })
+                                                    .collect_view()}
+                                            </ul>
+                                        }
+                                            .into_any()
+                                    }
+                                    Some(c) => {
+                                        view! {
+                                            <span class="muted small">
+                                                {c.note.unwrap_or_else(|| "No changes.".into())}
+                                            </span>
+                                        }
+                                            .into_any()
+                                    }
+                                    None => {
+                                        view! { <span class="muted small">"No run yet."</span> }
+                                            .into_any()
+                                    }
+                                })
+                        }}
+                    </Suspense>
+                </dd>
+            </dl>
+        </div>
+    }
+}
+
+/// A pull-request review waiting at QC: the findings, ready to file on GitHub
+/// or to turn into a fix. Filing, fixing or closing it is the user's verdict,
+/// so each also accepts the item.
+#[component]
+fn ReviewPacket(item: Signal<String>, run: PlanId) -> impl IntoView {
+    let state = expect_context::<KingdomState>();
+    let navigate = leptos_router::hooks::use_navigate();
+    let run = StoredValue::new(run);
+    let found = move || {
+        state.kingdom.with(|k| {
+            k.plan(&run.get_value()).and_then(|p| {
+                Some((
+                    p.pr_review.clone()?,
+                    p.workspace.mode.pull_request()?.clone(),
+                ))
+            })
+        })
+    };
+
+    let accept = move || async move {
+        match crate::factory_api::qc_verdict(item.get_untracked(), Verdict::Accept).await {
+            Ok(i) => absorb(state, i),
+            Err(e) => state.error.set(Some(e.to_string())),
+        }
+    };
+    let post = Action::new(
+        move |(comments, event): &(Vec<ReviewComment>, ReviewEvent)| {
+            let (comments, event) = (comments.clone(), *event);
+            async move {
+                match crate::api::post_review_comments(run.get_value().to_string(), comments, event)
+                    .await
+                {
+                    Ok(_) => accept().await,
+                    Err(e) => state.error.set(Some(e.to_string())),
+                }
+            }
+        },
+    );
+    let close = Action::new(move |(): &()| accept());
+    let (stale, set_stale) = signal(false);
+    let refresh = Action::new(move |(): &()| async move {
+        match crate::api::refresh_discussion(run.get_value().to_string()).await {
+            Ok((plan, wants_draft)) => {
+                state.kingdom.update(|k| k.insert(plan));
+                set_stale.set(wants_draft);
+            }
+            Err(e) => state.error.set(Some(e.to_string())),
+        }
+    });
+    let discussion = Memo::new(move |_| {
+        state.kingdom.with(|k| {
+            k.plan(&run.get_value())
+                .map(|p| (p.pr_discussion.clone(), p.pr_discussion_new.clone()))
+        })
+    });
+    let fix = Action::new(move |(): &()| {
+        let navigate = navigate.clone();
+        async move {
+            match crate::api::begin_fix(run.get_value().to_string()).await {
+                Ok(plan) => {
+                    accept().await;
+                    navigate(&format!("/plan/{}", plan.id), Default::default());
+                }
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+        }
+    });
+
+    move || {
+        found().map(|(review, pull)| {
+            view! {
+                <div class="review-packet">
+                    <ReviewReport
+                        review=review
+                        plan=run.get_value()
+                        pull=pull
+                        on_fix=Callback::new(move |()| {
+                            fix.dispatch(());
+                        })
+                        fixing=fix.pending()
+                        on_post=Callback::new(move |(c, e)| {
+                            post.dispatch((c, e));
+                        })
+                        on_archive=Callback::new(move |()| {
+                            close.dispatch(());
+                        })
+                        posting=Signal::derive(move || post.pending().get() || close.pending().get())
+                        discussion=Signal::derive(move || discussion.get().and_then(|d| d.0))
+                        new_ids=Signal::derive(move || discussion.get().map(|d| d.1).unwrap_or_default())
+                        on_refresh=Callback::new(move |()| {
+                            refresh.dispatch(());
+                        })
+                        refreshing=refresh.pending()
+                    />
+                    <Show when=move || stale.get()>
+                        <div class="callout amber small">
+                            "The pull request moved since this review. Open its conversation to \
+                             have the findings revised before you file them."
+                        </div>
+                    </Show>
+                    <a
+                        class="small"
+                        href=move || format!("/plan/{}", run.get_value())
+                    >
+                        "Open the review's conversation"
+                    </a>
+                </div>
+            }
+        })
+    }
+}
+
+/// Whether the item waits at its line's Spec stage: what it brings is a plan,
+/// not finished work.
+fn is_spec(item: &WorkItem) -> bool {
+    item.stage_kind() == Some(kingdom_core::StageKind::Spec)
+        || item.line.spec_before_gate(item.stage).is_some()
+}
+
+/// The heading over the reasons a packet needs the user. A spec says it is a
+/// plan to approve, so it never reads like finished work.
+fn packet_heading(item: &WorkItem, before: bool) -> &'static str {
+    if is_spec(item) {
+        "A plan to approve before anything is built:"
+    } else if before {
+        "Asks before it builds:"
+    } else {
+        "Why this needs you:"
+    }
+}
+
+#[cfg(test)]
+mod packet_tests {
+    use super::*;
+    use kingdom_core::{CityId, Pipeline, StageKind};
+
+    /// WO-55: a spec waiting at Quality control must say it is the plan to
+    /// approve, not read like finished work.
+    #[test]
+    fn a_spec_waiting_for_review_is_called_a_plan_to_approve() {
+        let line = Pipeline::built_ins()
+            .into_iter()
+            .find(|l| l.stages.iter().any(|s| s.kind == StageKind::Spec))
+            .unwrap();
+        let spec_at = line
+            .stages
+            .iter()
+            .position(|s| s.kind == StageKind::Spec)
+            .unwrap();
+        let mut i = WorkItem::new(
+            WorkItemId::numbered(1),
+            CityId::new("web"),
+            "Add x",
+            line,
+            None,
+        );
+        i.stage = spec_at;
+        i.state = ItemState::Waiting(Default::default());
+        assert_eq!(i.stage_kind(), Some(StageKind::Spec));
+        let h = packet_heading(&i, false).to_lowercase();
+        assert!(
+            h.contains("plan") || h.contains("spec"),
+            "heading was {h:?}"
+        );
     }
 }

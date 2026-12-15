@@ -25,7 +25,7 @@ use crate::components::PortsBadge;
 use crate::components::Prose;
 use crate::components::ReviewMargin;
 use crate::components::TerminalView;
-use crate::components::{ProposalCard, ReviewReport};
+use crate::components::{DraftCard, ProposalCard, ReviewReport};
 use kingdom_core::{
     Disposition, Entry, Permissions, Plan, PlanId, PlanStatus, Speaker, Timestamp, ToolCall,
 };
@@ -1456,6 +1456,12 @@ fn ConversationBody(
                             />
                         })}
                     </Show>
+
+                    <DraftCard
+                        plan=id.get_value()
+                        version=Signal::derive(move || live.with(|p| p.as_ref().map(|p| p.transcript.len()).unwrap_or(0)))
+                        hidden=Signal::derive(move || proposal.with(|p| p.is_some()) || findings.with(|f| f.is_some()))
+                    />
 
                     <Show when=move || proposal.get().is_some()>
                         {move || proposal.get().map(|put| view! {

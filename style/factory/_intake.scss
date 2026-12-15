@@ -20,4 +20,4 @@
   background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px; font-size: 12px;
 }
 .request-detail .request-body.untrusted { border-color: var(--amber); }
-.qc .kv dd.request { white-space: pre-wrap; }
+.packet .kv dd.request { white-space: pre-wrap; }

@@ -227,12 +227,9 @@ table.t tr.sel td { background: var(--amber-soft); }
 .slot.wait { background: var(--blue-soft); border-color: var(--blue); color: var(--blue); }
 
 /* ---------- inbox (QC) ---------- */
-.inbox { display: grid; grid-template-columns: 380px minmax(0, 1fr); gap: 14px; height: calc(100vh - 150px); }
 .inbox .list { overflow-y: auto; background: var(--panel); border: 1px solid var(--line-soft); border-radius: var(--radius); }
-.inbox .item { padding: 10px 12px; border-bottom: 1px solid var(--line-soft); cursor: pointer; display: grid; grid-template-columns: 18px 1fr; gap: 8px; }
+.inbox .item { padding: 10px 12px; border-bottom: 1px solid var(--line-soft); cursor: pointer; display: grid; color: inherit; text-decoration: none; grid-template-columns: 18px 1fr; gap: 8px; }
 .inbox .item:hover { background: var(--panel-2); }
-.inbox .item.sel { background: var(--amber-soft); box-shadow: inset 3px 0 0 var(--amber); }
-.inbox .detail { overflow-y: auto; }
 .risk { font-weight: 700; font-size: 11px; padding: 1px 6px; border-radius: 4px; }
 .risk.low { background: var(--green-soft); color: var(--green); }
 .risk.med { background: var(--amber-soft); color: var(--amber); }

@@ -404,3 +404,10 @@
     background: rgba(t.$gold, 0.14);
   }
 }
+
+// A draft the model wrote but has not put to the user (`DraftCard`).
+.draft-card {
+    max-height: 40vh;
+    overflow: auto;
+    summary { cursor: pointer; font-weight: 600; }
+}
