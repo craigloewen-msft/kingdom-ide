@@ -629,6 +629,9 @@ async fn poll_source(source: &SourceSpec, project: &CityId, path: &Path) -> Resu
         if let Some(reason) = settled {
             decline_waiting(project, &base, reason)?;
         }
+        if pull {
+            backfill_accepted(project, &base)?;
+        }
         let local = {
             let k = lock().map_err(|e| e.to_string())?;
             kingdom_core::sync::Local::of(&k.items, project, &base).map(|(i, l)| (i.id.clone(), l))
@@ -1260,6 +1263,53 @@ pub fn retriage(id: &RequestId) -> Result<Request, String> {
     Ok(r)
 }
 
+/// Gives a settled, accepted pull-request review that was never posted the
+/// mark of the head `plan_head` its plan read, so the pull request is watched
+/// like a posted review. A review accepted at QC rather than posted left none,
+/// and without one a pull request that moved on was never raised again.
+/// Anything else -- scrapped, still open, already marked -- is left alone.
+pub(crate) fn backfill_mark(item: &mut WorkItem, plan_head: &str) {
+    let accepted = matches!(item.state, kingdom_core::ItemState::Done { .. });
+    let pull = item
+        .external
+        .as_ref()
+        .is_some_and(|e| e.key.starts_with("pr:"));
+    if accepted && pull && item.reviewed.is_none() && !plan_head.is_empty() {
+        item.reviewed = Some(kingdom_core::ReviewedMark {
+            head: plan_head.to_string(),
+            comments: 0,
+            at: Timestamp::now(),
+        });
+    }
+}
+
+/// Fills in the mark [`backfill_mark`] describes for the item about `base`,
+/// from the head its review plan read.
+fn backfill_accepted(project: &CityId, base: &str) -> Result<(), String> {
+    let found = {
+        let k = lock().map_err(|e| e.to_string())?;
+        kingdom_core::sync::Local::of(&k.items, project, base).and_then(|(i, _)| {
+            let head = k
+                .plan(i.run.as_ref()?)?
+                .workspace
+                .mode
+                .pull_request()?
+                .head_sha
+                .clone();
+            Some((i.id.clone(), head))
+        })
+    };
+    let Some((id, head)) = found else {
+        return Ok(());
+    };
+    engine::amend(&id, |i| {
+        let mut next = i.clone();
+        backfill_mark(&mut next, &head);
+        (next.reviewed != i.reviewed).then_some(next)
+    })?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod pr_tests {
     use super::latest_mark;
@@ -1284,6 +1334,53 @@ mod pr_tests {
             at: None,
         });
         i
+    }
+
+    /// WO-149 (PR 56): a review accepted at QC without being posted left no
+    /// mark, so when the pull request moved on no re-review was raised and the
+    /// open pull request was shown nowhere. A poll must fill in the mark from
+    /// the head the review's plan read, and then raise the re-review.
+    #[test]
+    fn an_accepted_unposted_review_comes_back_when_the_pull_request_moves() {
+        use kingdom_core::sync::{reconcile, Local, Remote, RemoteState, Sync};
+        let p = CityId::new("p");
+        let base = "pr:o/r#4";
+        let mut accepted = review(1, base, None);
+        accepted.state = kingdom_core::ItemState::Done {
+            note: "Every stage is done.".into(),
+        };
+        let moved = Remote {
+            state: RemoteState::Open,
+            draft: false,
+            head: "h2".into(),
+            activity: 0,
+            reviewed: None,
+        };
+        let mut items = vec![accepted];
+        super::backfill_mark(&mut items[0], "h1");
+        let (_, local) = Local::of(&items, &p, base).unwrap();
+        assert_eq!(
+            reconcile(&moved, Some(&local)),
+            Some(Sync::Rereview { since: "h1".into() }),
+            "PR moved past the accepted review; it must come back"
+        );
+        // Unmoved: nothing to raise.
+        let still = Remote {
+            head: "h1".into(),
+            ..moved.clone()
+        };
+        assert_eq!(reconcile(&still, Some(&local)), None);
+
+        // A scrapped review stays the user's call: no mark, nothing raised.
+        let mut scrapped = review(2, base, None);
+        scrapped.state = kingdom_core::ItemState::Scrapped {
+            reason: "no".into(),
+        };
+        let mut items = vec![scrapped];
+        super::backfill_mark(&mut items[0], "h1");
+        assert!(items[0].reviewed.is_none());
+        let (_, local) = Local::of(&items, &p, base).unwrap();
+        assert_eq!(reconcile(&moved, Some(&local)), None);
     }
 
     #[test]
