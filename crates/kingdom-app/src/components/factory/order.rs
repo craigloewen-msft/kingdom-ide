@@ -5,6 +5,7 @@
 //! embeds its run's conversation as the logbook.
 
 use super::andon::RemedyBar;
+use super::intake::RestartFromIntake;
 use super::items::{activity, check_tally, outcome_of, pill_of, whereabouts, Stepper};
 use crate::app::KingdomState;
 use crate::components::conversation::ConversationOf;
@@ -187,7 +188,11 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
                                 }
                             }
                         </Show>
-
+                        {i.from_request.clone().filter(|_| !i.state.is_settled()).map(|r| {
+                            view! {
+                                <RestartFromIntake request=r.to_string() item=i.id.to_string()/>
+                            }
+                        })}
                     </div>
                     <Show when=move || stopped>
                         <RemedyBar item=for_remedy.get_value()/>

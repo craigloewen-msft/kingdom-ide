@@ -749,6 +749,31 @@ pub fn decline(id: &RequestId, reason: &str) -> Result<Request, String> {
     })
 }
 
+/// Takes a request back to the very start: scraps the work order it was
+/// dispatched as, if that is still unsettled, and sends it through triage
+/// again with nothing confirmed.
+pub fn restart(id: &RequestId) -> Result<Request, String> {
+    let r = request(id).ok_or_else(|| format!("{} is not in this factory.", id.as_str()))?;
+    if let RequestState::Dispatched { item } = &r.state {
+        if engine::item(item).is_some_and(|i| !i.state.is_settled()) {
+            engine::apply(
+                item,
+                kingdom_core::flow::Event::Verdict(kingdom_core::Verdict::Scrap {
+                    reason: "Restarted from intake".into(),
+                }),
+            )?;
+        }
+    }
+    let r = change(id, |r| {
+        r.state = RequestState::Triaging;
+        r.triage = None;
+        r.trouble = None;
+        r.confirmed = false;
+    })?;
+    engine::nudge();
+    Ok(r)
+}
+
 /// Sends a request back through triage.
 pub fn retriage(id: &RequestId) -> Result<Request, String> {
     let r = change(id, |r| {

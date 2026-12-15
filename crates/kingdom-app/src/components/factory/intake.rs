@@ -509,8 +509,9 @@ fn RequestDetail(request: Request) -> impl IntoView {
                     view! {
                         <div class="callout small">
                             "On the line as "
-                            <a href=href>{item}</a>
-                            "."
+                            <a href=href>{item.clone()}</a>
+                            ". "
+                            <RestartFromIntake request=id.get_value() item=item/>
                         </div>
                     }
                 })}
@@ -679,5 +680,60 @@ mod source_summary_tests {
         assert_eq!(source_summary(&o), (3, 1));
         o.trouble = Some("bad toml".into());
         assert_eq!(source_summary(&o), (3, 2));
+    }
+}
+
+/// "Restart from intake", confirmed inline: scraps the request's work order
+/// and sends the request back through triage.
+#[component]
+pub fn RestartFromIntake(request: String, item: String) -> impl IntoView {
+    let state = expect_context::<KingdomState>();
+    let (asking, set_asking) = signal(false);
+    let request = StoredValue::new(request);
+    let restart = Action::new(move |id: &String| {
+        let id = id.clone();
+        async move {
+            match crate::factory_api::restart_request(id).await {
+                Ok(_) => {
+                    state.error.set(None);
+                    if let Ok((requests, _)) = crate::factory_api::list_requests().await {
+                        state.requests.set(requests);
+                    }
+                }
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+            set_asking.set(false);
+        }
+    });
+    view! {
+        <Show
+            when=move || asking.get()
+            fallback=move || {
+                view! {
+                    <button
+                        class="btn ghost"
+                        title="Scrap its work order and take the request back to the start of intake."
+                        on:click=move |_| set_asking.set(true)
+                    >
+                        "Restart from intake"
+                    </button>
+                }
+            }
+        >
+            <span>{format!("Scrap {item} and restart? ")}</span>
+            <button
+                class="btn danger"
+                disabled=move || restart.pending().get()
+                on:click=move |_| {
+                    restart.dispatch(request.get_value());
+                }
+            >
+                "Confirm"
+            </button>
+            " "
+            <button class="btn ghost" on:click=move |_| set_asking.set(false)>
+                "Cancel"
+            </button>
+        </Show>
     }
 }

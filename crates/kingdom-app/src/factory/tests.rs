@@ -430,7 +430,21 @@ async fn a_trusted_issue_is_triaged_and_dispatched_on_its_own() {
     );
     assert_eq!(requests().len(), 1);
 
-    finish(&item.id).await;
+    let restarted = intake::restart(&id).unwrap();
+    assert!(!restarted.confirmed, "a restart needs the go-ahead again");
+    assert!(
+        matches!(
+            engine::item(&item.id).unwrap().state,
+            ItemState::Scrapped { .. }
+        ),
+        "its work order is scrapped"
+    );
+    let again = settled(&id).await;
+    let RequestState::Dispatched { item: next } = &again.state else {
+        panic!("it comes back through triage: {again:#?}");
+    };
+    assert_ne!(next, &item.id, "and goes on the line as a new work order");
+    finish(next).await;
 }
 
 /// Lets an item's run end before the test's factory goes.

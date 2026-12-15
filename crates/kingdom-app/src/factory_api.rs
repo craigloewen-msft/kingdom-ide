@@ -312,6 +312,12 @@ pub async fn retriage_request(id: String) -> Result<Request, ServerFnError> {
     crate::factory::intake::retriage(&request_id(id)).map_err(fail)
 }
 
+/// Scraps a request's work order and sends it back to the start of intake.
+#[server(RestartRequest, "/api")]
+pub async fn restart_request(id: String) -> Result<Request, ServerFnError> {
+    crate::factory::intake::restart(&request_id(id)).map_err(fail)
+}
+
 /// Accepts every one of `ids` that is still waiting at QC, low risk and
 /// green. Returns how many were accepted; anything that has changed since
 /// the user looked is left for him.
