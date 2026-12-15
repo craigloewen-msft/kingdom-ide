@@ -834,7 +834,7 @@ fn Packet(item: WorkItem) -> impl IntoView {
 fn ReviewPacket(item: Signal<String>, run: PlanId) -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let run = StoredValue::new(run);
-    let found = move || {
+    let found = Memo::new(move |_| {
         state.kingdom.with(|k| {
             k.plan(&run.get_value()).and_then(|p| {
                 Some((
@@ -843,7 +843,7 @@ fn ReviewPacket(item: Signal<String>, run: PlanId) -> impl IntoView {
                 ))
             })
         })
-    };
+    });
     let done = move |r: Result<WorkItem, ServerFnError>| match r {
         Ok(i) => {
             state.error.set(None);
@@ -874,7 +874,7 @@ fn ReviewPacket(item: Signal<String>, run: PlanId) -> impl IntoView {
     });
 
     move || {
-        found().map(|(review, pull)| {
+        found.get().map(|(review, pull)| {
             view! {
                 <div class="review-packet">
                     <ReviewReport
@@ -979,6 +979,22 @@ mod packet_tests {
         assert!(
             packet.contains("is_pull_request_review"),
             "Packet shows the review's verdict buttons whatever the item's state"
+        );
+    }
+
+    /// WO-147: the review card holds the "File comments" editor in local
+    /// signals, so it must only be rebuilt when *this* plan's review or pull
+    /// request changes -- not on every change to the folder. `ReviewPacket`'s
+    /// lookup must therefore be a `Memo`, not a plain closure over
+    /// `state.kingdom` that re-runs (and rebuilds the card) on any change.
+    #[test]
+    fn review_card_survives_unrelated_changes() {
+        let src = include_str!("order.rs");
+        let start = src.find("fn ReviewPacket(").unwrap();
+        let body = &src[start..start + src[start..].find("let done =").unwrap()];
+        assert!(
+            body.contains("let found = Memo::new"),
+            "ReviewPacket rebuilds the review card (closing File comments) on any change to the folder"
         );
     }
 
