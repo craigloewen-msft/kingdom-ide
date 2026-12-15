@@ -235,7 +235,7 @@ pub(crate) fn ItemCard(item: WorkItem) -> impl IntoView {
                 {item.title.clone()}
             </div>
             <div class="meta">
-                <span class=format!("tag {tag}")>{item.line.name.clone()}</span>
+                <span class=format!("tag {tag}")>{tag_label(&item)}</span>
                 <span class="proj">{city}</span>
                 <span class=format!("pill {tint}")>{label}</span>
                 {item.cost.usd_label().map(|usd| view! { <span class="cost mono">{usd}</span> })}
@@ -467,6 +467,19 @@ pub(crate) fn history(
     rows
 }
 
+/// What a card's line tag reads: the line's name, and the pull request's
+/// number when the item is about one -- "PR review · #18".
+fn tag_label(item: &WorkItem) -> String {
+    let pr = [&item.external, &item.fixes]
+        .into_iter()
+        .flatten()
+        .find(|e| e.key.starts_with("pr:"));
+    match pr {
+        Some(pr) => format!("{} · #{}", item.line.name, pr.number),
+        None => item.line.name.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,5 +593,25 @@ mod tests {
         // 2024-02-29T23:59:59Z, a leap day.
         assert_eq!(date_of(Some(Timestamp(1_709_251_199_000))), "29 Feb");
         assert_eq!(date_of(None), "");
+    }
+
+    #[test]
+    fn a_tag_names_the_pull_request_it_is_about() {
+        use kingdom_core::intake::External;
+        let ext = |key: &str, number| External {
+            key: key.into(),
+            number,
+            url: String::new(),
+        };
+        let mut i = item();
+        let name = i.line.name.clone();
+        assert_eq!(tag_label(&i), name);
+        i.external = Some(ext("issue:o/r#7", 7));
+        assert_eq!(tag_label(&i), name);
+        i.external = Some(ext("pr:o/r#18", 18));
+        assert_eq!(tag_label(&i), format!("{name} · #18"));
+        i.external = None;
+        i.fixes = Some(ext("pr:o/r#40", 40));
+        assert_eq!(tag_label(&i), format!("{name} · #40"));
     }
 }
