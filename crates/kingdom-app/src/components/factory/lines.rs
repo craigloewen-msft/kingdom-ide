@@ -98,6 +98,8 @@ pub fn LinesPage() -> impl IntoView {
         Models { options, defaults }
     });
     provide_context(models);
+    let tester_options =
+        Memo::new(move |_| models.get().map(|m| m.options.clone()).unwrap_or_default());
     let (notice, set_notice) = signal(None::<String>);
     let reload = Callback::new(move |note: String| {
         set_notice.set(Some(note));
@@ -142,6 +144,7 @@ pub fn LinesPage() -> impl IntoView {
                     </p>
                 </div>
                 <div class="actions">
+                    <crate::components::prompt_bar::BrowserTesterRow options=tester_options/>
                     <ProjectPick project=project set_picked=set_picked/>
                 </div>
             </div>

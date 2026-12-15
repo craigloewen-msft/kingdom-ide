@@ -98,6 +98,15 @@ pub fn browser_tester_id(
             return Some(wanted.to_string());
         }
     }
+    // MAI Flash first, by the user's choice (WO-121): both words, so neither
+    // another vendor's "flash" nor a larger MAI model is taken for it.
+    let mai_flash = options.iter().find(|o| {
+        let id = o.id.to_ascii_lowercase();
+        o.can_act && id.contains("mai") && id.contains("flash")
+    });
+    if let Some(o) = mai_flash {
+        return Some(o.id.clone());
+    }
     CHEAP_FOR_BROWSING.iter().find_map(|needle| {
         options
             .iter()
@@ -174,6 +183,36 @@ fn worse_of(a: CredentialState, b: CredentialState) -> CredentialState {
 mod tests {
     use super::*;
     use kingdom_core::ModelOption;
+
+    #[test]
+    fn mai_flash_is_the_automatic_browser_tester_ahead_of_haiku() {
+        let options = vec![
+            option("copilot/claude-haiku-4.5", false),
+            option("copilot/gemini-2.5-flash", false),
+            option("copilot/mai-ds-r1", false),
+            option("copilot/mai-flash", false),
+        ];
+        assert_eq!(
+            browser_tester_id(&options, None, "copilot/claude-opus-5").as_deref(),
+            Some("copilot/mai-flash")
+        );
+        // An explicit choice still wins over the default.
+        assert_eq!(
+            browser_tester_id(
+                &options,
+                Some("copilot/claude-haiku-4.5"),
+                "copilot/claude-opus-5"
+            )
+            .as_deref(),
+            Some("copilot/claude-haiku-4.5")
+        );
+        // Without MAI Flash, Haiku is still the fallback.
+        assert_eq!(
+            browser_tester_id(&options[..3], None, "copilot/claude-opus-5").as_deref(),
+            Some("copilot/claude-haiku-4.5")
+        );
+        assert_eq!(browser_tester_id(&options, None, "mock"), None);
+    }
 
     #[test]
     fn the_browser_tester_is_the_setting_then_a_cheap_model_then_nobody() {

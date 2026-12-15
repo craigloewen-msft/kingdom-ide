@@ -610,10 +610,11 @@ KINGDOM_MODEL=copilot/claude-opus-5";
 
 /// Which model browser tests are handed to. Kept in the King's profile
 /// rather than on the plan: it is a standing decision about cost, not about
-/// one piece of work. "Automatic" lets the server pick the cheapest that will
+/// one piece of work. Shown in the prompt bar and on the Lines screen.
+/// "Automatic" lets the server pick MAI Flash, else the cheapest that will
 /// do (`llm::catalogue::browser_tester_id`).
 #[component]
-fn BrowserTesterRow(options: Memo<Vec<ModelOption>>) -> impl IntoView {
+pub fn BrowserTesterRow(options: Memo<Vec<ModelOption>>) -> impl IntoView {
     let saved = Resource::new(|| (), |_| crate::api::load_browser_model());
     let pick = move |ev: leptos::ev::Event| {
         let value = event_target_value(&ev);
@@ -636,7 +637,7 @@ fn BrowserTesterRow(options: Memo<Vec<ModelOption>>) -> impl IntoView {
                     view! {
                         <select class="tester-select" on:change=pick>
                             <option value="" selected=current.is_empty()>
-                                "Automatic (cheapest)"
+                                "Automatic (MAI Flash, else cheapest)"
                             </option>
                             {can_act
                                 .into_iter()

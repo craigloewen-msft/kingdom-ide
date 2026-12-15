@@ -9,7 +9,7 @@ pub mod factory;
 mod markdown;
 mod note_composer;
 mod ports_badge;
-mod prompt_bar;
+pub mod prompt_bar;
 mod proposal;
 mod pull_requests;
 mod resizer;
