@@ -1,0 +1,31 @@
+name = "Feature change"
+accepts = ["feature"]
+autonomy = 2
+isolation = "isolated"
+repair_loops = 2
+sample_every = 5
+auto_dispatch = "med"
+
+[[stage]]
+kind = "triage"
+
+[[stage]]
+kind = "spec"
+
+[[stage]]
+kind = "qc"
+gate = "always"
+
+[[stage]]
+kind = "build"
+model = "copilot/claude-opus-5.5"
+
+[[stage]]
+kind = "review"
+model = "copilot/mai-code-2"
+
+[[stage]]
+kind = "qc"
+
+[[stage]]
+kind = "ship"
