@@ -707,22 +707,20 @@ async fn stop(service: &RunningService) {
     }
 }
 
-/// Answers whether this plan's wells are up, waiting for a raise already in
-/// flight.
+/// Makes sure this plan's wells are up, raising any that are missing.
 ///
-/// What `turn.rs` and `terminal.rs` call. Neither of them raises anything any
-/// more -- opening a shell is not a reason to start a database -- but both must
-/// still **refuse** when a well the plan was promised is missing, which is the
+/// What `turn.rs` and `terminal.rs` call. A well this plan was promised but
+/// that no reconcile has raised yet is raised here; one that cannot be is
+/// refused with the runtime's own reason, which is the
 /// promise `docs/shared-resources.md` makes: a project whose manifest is broken
 /// refuses to start an agent rather than running one with no database and
 /// saying nothing.
 ///
-/// # Why it awaits rather than merely checking
+/// # Why it holds the guard
 ///
-/// Because a kingdom opens by *spawning* its reconcile, so a turn beginning a
-/// second later would otherwise look at a half-raised city and refuse over a
-/// well that was seconds from being up. Taking the same guard means this waits
-/// for that pass and then reads a settled answer.
+/// Because a kingdom opens by *spawning* its reconcile, which may not have
+/// run yet. Holding the same guard means this never races that pass, and
+/// raising is idempotent, so raising twice adopts rather than restarts.
 pub async fn require(plan: &PlanId, city_root: &Path) -> Result<(), ServiceError> {
     // Reads the manifests before waiting on anything: a city that declares
     // nothing -- the overwhelming majority -- is answered here, without
@@ -740,9 +738,35 @@ pub async fn require(plan: &PlanId, city_root: &Path) -> Result<(), ServiceError
         return Ok(());
     }
 
-    // Whatever pass is in flight finishes first. Dropped immediately: this
-    // reads state, it does not change it.
-    drop(raising().await);
+    // Whatever pass is in flight finishes first, and the guard is **held**
+    // from here: a well missing for this plan is raised now, under it, rather
+    // than refused. Opening a plan only *spawns* its reconcile, so a first turn
+    // regularly gets here before that pass has taken the guard (WO-112).
+    let _raising = raising().await;
+
+    for (scope, manifest) in &declared {
+        let key = scope.key();
+        let mut drawers: HashSet<PlanId> = HashSet::new();
+        let mut missing = false;
+        {
+            let registry = registry();
+            for spec in &manifest.services {
+                let id = (key.clone(), spec.name.clone());
+                if !registry.running.contains_key(&id) {
+                    missing = true;
+                }
+                // `raise` replaces the drawers, so keep everyone already in.
+                if let Some(users) = registry.users.get(&id) {
+                    drawers.extend(users.iter().cloned());
+                }
+            }
+        }
+        if missing {
+            drawers.insert(plan.clone());
+            // The runtime's own reason, not a generic "not running".
+            raise(scope, &drawers).await?;
+        }
+    }
 
     let mut standing: Vec<(String, u16)> = Vec::new();
     for (scope, manifest) in declared {
@@ -753,10 +777,9 @@ pub async fn require(plan: &PlanId, city_root: &Path) -> Result<(), ServiceError
             let Some(service) = registry.running.get(&id) else {
                 return Err(ServiceError::Failed {
                     name: spec.name.clone(),
-                    detail: "it is declared by this project but is not running. \
-                             Kingdom raises it when an agent that needs it is \
-                             open; the shared resources screen says why it is \
-                             not up."
+                    detail: "it is declared by this project but did not come \
+                             up when raised; the shared resources screen says \
+                             why."
                         .to_string(),
                 });
             };
@@ -2938,6 +2961,39 @@ mod tests {
             has_git: true,
             dirty_files: 0,
             structure: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod require_raises_missing {
+    use super::*;
+
+    /// WO-112: a plan whose project declares `db`, with nothing raised yet
+    /// (the spawned reconcile has not run), must have `require` bring the well
+    /// up -- or report the runtime's own reason -- never the generic
+    /// "declared but is not running" refusal, which only checks.
+    #[tokio::test]
+    async fn a_declared_well_that_is_not_up_yet_is_raised_not_refused() {
+        let home = tempfile::tempdir().expect("a temporary profile");
+        let _profile = crate::profile::testing::Profile::at(home.path());
+        let city = tempfile::tempdir().expect("a temporary city");
+        let manifest = city.path().join(kingdom_core::services::MANIFEST_PATH);
+        std::fs::create_dir_all(manifest.parent().expect("a parent")).expect("the .kingdom dir");
+        std::fs::write(
+            &manifest,
+            "[[service]]\nname = \"db\"\nimage = \"mongo:7\"\nport = 27017\n",
+        )
+        .expect("a manifest");
+        let plan = PlanId::new("plan-wo-112");
+
+        let got = require(&plan, city.path()).await;
+
+        if let Err(ServiceError::Failed { detail, .. }) = &got {
+            assert!(
+                !detail.contains("is not running"),
+                "require only checked; it should have raised `db` or given the real reason: {got:?}"
+            );
         }
     }
 }
