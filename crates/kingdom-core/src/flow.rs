@@ -9,7 +9,7 @@
 //! is tested as a table without a server.
 
 use crate::autonomy::{self, ReviewReason};
-use crate::pipeline::{Executor, StageKind};
+use crate::pipeline::{Executor, Stage, StageKind};
 use crate::stop::{self, Remedy, RemedyKind, StopKind};
 use crate::work::{
     CheckOutcome, CheckResult, Effect, Gate, ItemState, Landed, QcVerdict, ReportStatus, Risk,
@@ -122,6 +122,19 @@ impl std::fmt::Display for Refused {
     }
 }
 
+/// Brings an item's own copy of its line up to date where an old copy would
+/// strand it. A pull request review made before its line gained a Ship stage
+/// would otherwise end as Done on approval, with nothing sent to GitHub.
+/// Ship goes after every existing stage, so no stage index moves.
+pub fn upgrade_line(item: &mut WorkItem) {
+    if item.line.id == "pr-review"
+        && item.line.needs_pull_request()
+        && !item.line.stages.iter().any(|s| s.kind == StageKind::Ship)
+    {
+        item.line.stages.push(Stage::of(StageKind::Ship));
+    }
+}
+
 /// Applies `event` to `item`.
 pub fn advance(
     item: &WorkItem,
@@ -137,6 +150,7 @@ pub fn advance(
         )));
     }
     let mut next = item.clone();
+    upgrade_line(&mut next);
     let executor = item.stage_kind().map(|k| k.executor());
     let refuse = || {
         Refused(format!(
@@ -1745,6 +1759,50 @@ mod tests {
         let i = reviewed(&at_review(Pipeline::pr_review()), &["src/a.rs:3 bug"]);
         assert_eq!(i.stage_kind(), Some(StageKind::Qc));
         assert_eq!(i.repairs, 0);
+    }
+
+    /// WO-125: an order made before the review line gained Ship carries a
+    /// copy of the line without it. Approving it must not quietly end it as
+    /// Done with nothing sent to GitHub.
+    #[test]
+    fn approving_an_old_pull_request_review_never_ends_it_without_merging() {
+        let mut old = at_review(Pipeline::pr_review());
+        old.line.stages.retain(|s| s.kind != StageKind::Ship);
+        let i = reviewed(&old, &["src/a.rs:3 bug"]);
+        assert_eq!(i.stage_kind(), Some(StageKind::Qc));
+        if let Ok(after) = advance(
+            &i,
+            Event::Verdict(Verdict::Accept),
+            &Policy::for_item(&i),
+            AT,
+        ) {
+            assert!(
+                !matches!(after.state, ItemState::Done { .. }),
+                "Accept ended the review as Done without merging: {:?}",
+                after.state
+            );
+        }
+    }
+
+    #[test]
+    fn approving_an_old_pull_request_review_goes_on_to_ship() {
+        let mut old = at_review(Pipeline::pr_review());
+        old.line.stages.retain(|s| s.kind != StageKind::Ship);
+        let i = reviewed(&old, &["src/a.rs:3 bug"]);
+        let after = go(&i, Event::Verdict(Verdict::Accept));
+        assert_eq!(after.stage_kind(), Some(StageKind::Ship));
+    }
+
+    #[test]
+    fn upgrading_leaves_other_lines_alone() {
+        let mut i = item(Pipeline::bug_fix(), 1);
+        let before = i.line.stages.len();
+        upgrade_line(&mut i);
+        assert_eq!(i.line.stages.len(), before);
+        let mut pr = item(Pipeline::pr_review(), 2);
+        let before = pr.line.stages.len();
+        upgrade_line(&mut pr);
+        assert_eq!(pr.line.stages.len(), before);
     }
 
     /// Build's agent is at work; the guards read its change when it reports.
