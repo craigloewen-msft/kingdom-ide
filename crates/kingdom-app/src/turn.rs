@@ -601,7 +601,8 @@ pub(crate) async fn converse(
                         first = false;
 
                         update(&mut kingdom, &plan_id, |p| {
-                            p.working_on = Some(describe(&act.tool, &act.input));
+                            p.working_on =
+                                Some(kingdom_core::describe_action(&act.tool, &act.input));
                             p.begin_tool_call(
                                 ToolCall::started(
                                     act.id.clone(),
@@ -1040,42 +1041,6 @@ fn unfinished(plan: Option<&Plan>) -> String {
 /// The tool's name alone is close to useless to the user -- "bash" tells him
 /// nothing that "an agent is working" did not. The argument is the information,
 /// so it is what gets shown.
-fn describe(tool: &str, input: &serde_json::Value) -> String {
-    // Waiting on a person is not the same kind of busy as running a command,
-    // and "who is blocked behind whom" is one of the three questions this
-    // product exists to answer. It gets said in those words rather than being
-    // rendered as another tool name.
-    if tool == kingdom_core::ASK_USER_QUESTION {
-        return "Waiting on the King".to_string();
-    }
-
-    // Likewise a plan put to him. Not a command running and not a question
-    // either: the turn is over and the next move is his, which is a different
-    // sort of "busy" again and worth its own words.
-    if tool == "propose_plan" {
-        return "Awaiting the King's word".to_string();
-    }
-
-    // Findings, which are the same kind of ending: the turn is over and the
-    // next move is a reading.
-    if tool == "submit_review" {
-        return "Handing the King its findings".to_string();
-    }
-
-    let subject = ["cmd", "path", "pattern", "url", "selector", "query"]
-        .iter()
-        .find_map(|k| input.get(*k).and_then(|v| v.as_str()))
-        .unwrap_or_default()
-        .trim();
-
-    if subject.is_empty() {
-        return format!("Running {tool}");
-    }
-
-    let short: String = subject.chars().take(60).collect();
-    format!("{tool}: {short}")
-}
-
 /// Records a drafting outcome on the plan and marks it no longer busy.
 ///
 /// The clearing must happen on the failure path too: a plan left marked busy

@@ -14,6 +14,44 @@ use serde::{Deserialize, Serialize};
 /// a rename would have broken the other two silently.
 pub const ASK_USER_QUESTION: &str = "ask_user_question";
 
+/// What a tool call is doing, in a few words: "bash: cargo test", "Waiting on you".
+/// Shared by the agent loop (for `Plan::working_on`) and the activity views.
+pub fn describe_action(tool: &str, input: &serde_json::Value) -> String {
+    // Waiting on a person is not the same kind of busy as running a command,
+    // and "who is blocked behind whom" is one of the three questions this
+    // product exists to answer. It gets said in those words rather than being
+    // rendered as another tool name.
+    if tool == ASK_USER_QUESTION {
+        return "Waiting on you".to_string();
+    }
+
+    // Likewise a plan put to him. Not a command running and not a question
+    // either: the turn is over and the next move is his, which is a different
+    // sort of "busy" again and worth its own words.
+    if tool == "propose_plan" {
+        return "Waiting for your go-ahead".to_string();
+    }
+
+    // Findings, which are the same kind of ending: the turn is over and the
+    // next move is a reading.
+    if tool == "submit_review" {
+        return "Handing you its findings".to_string();
+    }
+
+    let subject = ["cmd", "path", "pattern", "url", "selector", "query"]
+        .iter()
+        .find_map(|k| input.get(*k).and_then(|v| v.as_str()))
+        .unwrap_or_default()
+        .trim();
+
+    if subject.is_empty() {
+        return format!("Running {tool}");
+    }
+
+    let short: String = subject.chars().take(60).collect();
+    format!("{tool}: {short}")
+}
+
 // ---------------------------------------------------------------------------
 // Kingdom & Cities
 // ---------------------------------------------------------------------------
@@ -5672,13 +5710,13 @@ mod attention_tests {
     #[test]
     fn a_pulse_says_what_the_rail_needs_and_no_more() {
         let mut plan = plan();
-        plan.working_on = Some("Waiting on the King".into());
+        plan.working_on = Some("Waiting on you".into());
         plan.begin_tool_call(asking());
 
         let pulse = plan.pulse();
         assert_eq!(pulse.id, plan.id);
         assert_eq!(pulse.needs, Some(Attention::Question));
-        assert_eq!(pulse.working_on.as_deref(), Some("Waiting on the King"));
+        assert_eq!(pulse.working_on.as_deref(), Some("Waiting on you"));
         assert_eq!(pulse.permissions, plan.permissions);
         assert!(!pulse.is_subagent);
     }

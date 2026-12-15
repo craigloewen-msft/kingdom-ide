@@ -6,7 +6,9 @@
 
 use super::andon::RemedyBar;
 use super::intake::RestartFromIntake;
-use super::items::{activity, check_tally, outcome_of, pill_of, whereabouts, Stepper};
+use super::items::{
+    check_tally, history, now_doing, outcome_of, pill_of, ticking_clock, whereabouts, Stepper,
+};
 use crate::app::KingdomState;
 use crate::components::conversation::ConversationOf;
 use crate::components::Conversation;
@@ -214,55 +216,78 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
     }
 }
 
-/// What the item's stations are running, waiting on and ran before: a
-/// quiet, collapsed panel under the item's status.
+/// What the item is doing now, what it is waiting on, and everything its
+/// agents and stations have run: a panel under the item's status, open while
+/// the item is moving.
 #[component]
 fn Activity(item: Memo<Option<WorkItem>>) -> impl IntoView {
-    let now = RwSignal::new(clock());
-    #[cfg(feature = "hydrate")]
-    if let Ok(handle) = leptos::leptos_dom::helpers::set_interval_with_handle(
-        move || now.set(clock()),
-        std::time::Duration::from_secs(1),
-    ) {
-        on_cleanup(move || handle.clear());
-    }
+    let state = expect_context::<KingdomState>();
+    let now = ticking_clock();
     move || {
         let i = item.get()?;
-        let (running, waiting, earlier) = activity(&i, now.get());
-        if running.is_none() && waiting.is_none() && earlier.is_empty() {
+        let t = now.get();
+        let (current, rows) = state.kingdom.with(|k| {
+            let plan = i.run.as_ref().and_then(|id| k.plan(id));
+            // Every run the item has had, and the helpers each one sent.
+            let mine: Vec<&kingdom_core::Plan> = k
+                .plans
+                .iter()
+                .filter(|p| p.managed_by.as_ref() == Some(&i.id))
+                .collect();
+            let mut runs: Vec<(&kingdom_core::Plan, Option<String>)> =
+                mine.iter().map(|p| (*p, None)).collect();
+            for p in &k.plans {
+                if let Some(s) = &p.spawned_by {
+                    if mine.iter().any(|m| m.id == s.parent) {
+                        runs.push((p, Some(format!("helper: {}", p.title))));
+                    }
+                }
+            }
+            (now_doing(&i, plan, t), history(&i, &runs, t))
+        });
+        if current.is_none() && rows.is_empty() {
             return None;
         }
-        let summary = running
-            .clone()
-            .map(|r| format!("Running: {r}"))
-            .or_else(|| waiting.clone().map(|w| format!("Waiting on {w}")))
-            .unwrap_or_else(|| format!("{} commands run", earlier.len()));
+        let live = rows.iter().filter(|r| r.live).count();
+        let summary = match &current {
+            Some((c, _)) => format!("Now: {c}"),
+            None => format!("{} actions", rows.len()),
+        };
+        let open = current.as_ref().is_some_and(|(_, l)| *l) || live > 0;
         Some(view! {
-            <details class="activity small">
-                <summary class="faint mono">{summary}</summary>
-                {running.map(|r| view! { <div class="mono">"Now: "{r}</div> })}
-                {waiting.map(|w| view! { <div class="mono">"Waiting on: "{w}</div> })}
-                <Show when={let n = earlier.len(); move || n > 0}>
-                    <div class="faint">"Earlier"</div>
-                </Show>
-                <ul class="mono faint">
-                    {earlier.into_iter().map(|e| view! { <li>{e}</li> }).collect_view()}
-                </ul>
+            <details class="activity small" open=open>
+                <summary class="mono">{summary}</summary>
+                <div class="faint">
+                    {format!("{} actions, {live} running now", rows.len())}
+                </div>
+                <table class="activity-timeline mono">
+                    {rows
+                        .into_iter()
+                        .map(|r| {
+                            let class = if r.live {
+                                "live"
+                            } else if r.failed {
+                                "failed"
+                            } else {
+                                ""
+                            };
+                            view! {
+                                <tr class=class>
+                                    <td class="faint">{crate::components::conversation::clock(
+                                        Some(kingdom_core::Timestamp(r.at)),
+                                    )}</td>
+                                    <td>
+                                        {r.by.map(|b| view! { <span class="faint">{b}" \u{b7} "</span> })}
+                                        {r.what}
+                                    </td>
+                                    <td class="result">{r.result}</td>
+                                </tr>
+                            }
+                        })
+                        .collect_view()}
+                </table>
             </details>
         })
-    }
-}
-
-fn clock() -> i64 {
-    #[cfg(feature = "hydrate")]
-    {
-        js_sys::Date::now() as i64
-    }
-    #[cfg(not(feature = "hydrate"))]
-    {
-        kingdom_core::Timestamp::now()
-            .map(|t| t.0)
-            .unwrap_or_default()
     }
 }
 

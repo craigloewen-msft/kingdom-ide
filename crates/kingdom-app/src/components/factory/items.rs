@@ -6,7 +6,7 @@
 //! watch an item cross the floor.
 
 use crate::app::KingdomState;
-use kingdom_core::{CheckOutcome, ItemState, StageKind, WorkItem};
+use kingdom_core::{CheckOutcome, Entry, ItemState, Plan, StageKind, ToolOutcome, WorkItem};
 use leptos::prelude::*;
 
 /// How often the item list is refreshed.
@@ -241,7 +241,54 @@ pub(crate) fn ItemCard(item: WorkItem) -> impl IntoView {
                 {item.cost.usd_label().map(|usd| view! { <span class="cost mono">{usd}</span> })}
             </div>
             <div class="meta">{whereabouts(&item)}</div>
+            <NowDoing item=item.clone()/>
         </a>
+    }
+}
+
+/// The card's live line: what the item is doing right now.
+#[component]
+fn NowDoing(item: WorkItem) -> impl IntoView {
+    let state = expect_context::<KingdomState>();
+    let now = ticking_clock();
+    move || {
+        let (text, live) = state.kingdom.with(|k| {
+            let plan = item.run.as_ref().and_then(|id| k.plan(id));
+            now_doing(&item, plan, now.get())
+        })?;
+        let tip = text.clone();
+        Some(view! {
+            <div class=if live { "activity-badge live" } else { "activity-badge" } title=tip>
+                <span class="dot"></span>
+                <span class="mono">{text}</span>
+            </div>
+        })
+    }
+}
+
+/// A clock that ticks once a second while the view is mounted.
+pub(crate) fn ticking_clock() -> RwSignal<i64> {
+    let now = RwSignal::new(clock());
+    #[cfg(feature = "hydrate")]
+    if let Ok(handle) = leptos::leptos_dom::helpers::set_interval_with_handle(
+        move || now.set(clock()),
+        std::time::Duration::from_secs(1),
+    ) {
+        on_cleanup(move || handle.clear());
+    }
+    now
+}
+
+fn clock() -> i64 {
+    #[cfg(feature = "hydrate")]
+    {
+        js_sys::Date::now() as i64
+    }
+    #[cfg(not(feature = "hydrate"))]
+    {
+        kingdom_core::Timestamp::now()
+            .map(|t| t.0)
+            .unwrap_or_default()
     }
 }
 
@@ -295,40 +342,129 @@ pub(crate) fn short_duration(ms: i64) -> String {
     }
 }
 
-/// What an item's station is running and has run, as of `now`, for the
-/// order page's activity panel: (now running, waiting on, earlier, newest first).
-pub(crate) fn activity(item: &WorkItem, now: i64) -> (Option<String>, Option<String>, Vec<String>) {
-    let running = item.running.as_ref().map(|r| {
-        format!(
-            "{} \u{b7} `{}` \u{b7} {}",
-            r.label,
-            r.cmd,
-            short_duration(r.elapsed_ms(now))
-        )
-    });
-    let waiting = item.waiting_on.as_ref().map(|w| match item.waiting_since {
-        Some(t) => format!("{w} \u{b7} {}", short_duration(now - t)),
-        None => w.clone(),
-    });
-    let earlier = item
-        .commands
-        .iter()
-        .rev()
-        .map(|r| {
-            let how = match r.exit {
-                Some(0) => "passed".to_string(),
-                Some(c) => format!("exit {c}"),
-                None => "did not finish".to_string(),
-            };
+/// What an item is doing this moment, in one line for its card, and whether
+/// something is actually moving (so the card can pulse). `plan` is the item's
+/// current run, if it has one; only its `working_on` and open tool call are
+/// read, which every tab keeps current from the pulse socket.
+pub(crate) fn now_doing(item: &WorkItem, plan: Option<&Plan>, now: i64) -> Option<(String, bool)> {
+    if let Some(r) = &item.running {
+        return Some((
             format!(
-                "{} \u{b7} `{}` \u{b7} {how} \u{b7} {}",
+                "{}: {} \u{b7} {}",
                 r.label,
                 r.cmd,
                 short_duration(r.elapsed_ms(now))
-            )
-        })
-        .collect();
-    (running, waiting, earlier)
+            ),
+            true,
+        ));
+    }
+    if let Some(w) = &item.waiting_on {
+        let since = item
+            .waiting_since
+            .map(|t| format!(" \u{b7} {}", short_duration(now - t)))
+            .unwrap_or_default();
+        return Some((format!("Waiting on {w}{since}"), false));
+    }
+    match &item.state {
+        ItemState::Waiting(_) => return Some(("Waiting on you".into(), false)),
+        ItemState::Queued => return Some(("Queued for a free slot".into(), false)),
+        s if s.is_settled() => return None,
+        _ => {}
+    }
+    let plan = plan?;
+    let doing = plan.working_on.as_deref()?;
+    let open = plan.transcript.iter().rev().find_map(|e| match e {
+        Entry::Tool(t) if t.outcome.is_none() => t.at,
+        _ => None,
+    });
+    match open {
+        // A tool call is in flight: say how long it has been going.
+        Some(t) if doing != "thinking" => Some((
+            format!("{doing} \u{b7} {}", short_duration(now - t.0)),
+            true,
+        )),
+        // Busy with no call open: the model is composing its next move.
+        _ if doing == "thinking" => Some(("Waiting on the model".into(), true)),
+        _ => Some((doing.to_string(), true)),
+    }
+}
+
+/// One row of an item's history. Newest first.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ActivityRow {
+    pub at: i64,
+    pub what: String,
+    pub result: String,
+    pub live: bool,
+    pub failed: bool,
+    /// Who ran it, when not the item's own agent: a helper agent or the factory.
+    pub by: Option<String>,
+}
+
+/// Every action an item's runs took -- the agent's tool calls, its helpers'
+/// and the factory's own commands -- merged into one list, newest first.
+pub(crate) fn history(
+    item: &WorkItem,
+    runs: &[(&Plan, Option<String>)],
+    now: i64,
+) -> Vec<ActivityRow> {
+    let mut rows: Vec<ActivityRow> = Vec::new();
+    for (plan, by) in runs {
+        for e in &plan.transcript {
+            let Entry::Tool(t) = e else { continue };
+            let at = t.at.map(|t| t.0).unwrap_or_default();
+            let took = |end: i64| {
+                if t.at.is_some() {
+                    format!(" \u{b7} {}", short_duration(end - at))
+                } else {
+                    String::new()
+                }
+            };
+            let (result, live, failed) = match &t.outcome {
+                None => (format!("running{}", took(now)), true, false),
+                Some(ToolOutcome::Refused { .. }) => ("refused".to_string(), false, true),
+                Some(ToolOutcome::Done { .. }) => (
+                    format!(
+                        "done{}",
+                        t.settled_at.map(|s| took(s.0)).unwrap_or_default()
+                    ),
+                    false,
+                    false,
+                ),
+            };
+            rows.push(ActivityRow {
+                at,
+                what: kingdom_core::describe_action(&t.tool, &t.input),
+                result,
+                live,
+                failed,
+                by: by.clone(),
+            });
+        }
+    }
+    let commands = item
+        .commands
+        .iter()
+        .map(|r| (r, false))
+        .chain(item.running.iter().map(|r| (r, true)));
+    for (r, live) in commands {
+        let result = match (live, r.exit) {
+            (true, _) => "running".to_string(),
+            (_, Some(0)) => "passed".to_string(),
+            (_, Some(c)) => format!("exit {c}"),
+            (_, None) => "did not finish".to_string(),
+        };
+        rows.push(ActivityRow {
+            at: r.started,
+            what: format!("{}: {}", r.label, r.cmd),
+            result: format!("{result} \u{b7} {}", short_duration(r.elapsed_ms(now))),
+            failed: !live && r.exit != Some(0),
+            live,
+            by: Some("factory".into()),
+        });
+    }
+    rows.sort_by_key(|r| std::cmp::Reverse(r.at));
+    rows
 }
 
 #[cfg(test)]
@@ -337,28 +473,90 @@ mod tests {
     use kingdom_core::{CityId, Pipeline, WorkItemId};
 
     #[test]
-    fn activity_shows_the_running_command_its_wait_and_history() {
+    fn the_card_says_what_runs_what_it_waits_on_or_what_the_agent_does() {
         let mut i = item();
+        i.state = ItemState::Running;
         i.command_started(kingdom_core::CommandRun::new("tests", "cargo test", 0));
+        assert_eq!(
+            now_doing(&i, None, 42_000),
+            Some(("tests: cargo test \u{b7} 42s".into(), true))
+        );
         i.command_finished(5_000, Some(101));
-        i.command_started(kingdom_core::CommandRun::new(
-            "ship: landing",
-            "git merge --squash",
-            10_000,
-        ));
         i.waiting_on = Some("merge queue, held by WO-2".into());
         i.waiting_since = Some(70_000);
-        let (now, waiting, earlier) = activity(&i, 145_000);
         assert_eq!(
-            now.unwrap(),
-            "ship: landing \u{b7} `git merge --squash` \u{b7} 2m 15s"
+            now_doing(&i, None, 145_000).unwrap().0,
+            "Waiting on merge queue, held by WO-2 \u{b7} 1m 15s"
         );
-        assert_eq!(waiting.unwrap(), "merge queue, held by WO-2 \u{b7} 1m 15s");
+        i.waiting_on = None;
+
+        let mut plan = plan();
+        plan.working_on = Some("thinking".into());
         assert_eq!(
-            earlier,
-            vec!["tests \u{b7} `cargo test` \u{b7} exit 101 \u{b7} 5s"]
+            now_doing(&i, Some(&plan), 0),
+            Some(("Waiting on the model".into(), true))
         );
+        let mut call =
+            kingdom_core::ToolCall::started("c1", "bash", serde_json::json!({"cmd": "ls"}));
+        call.at = Some(kingdom_core::Timestamp(10_000));
+        plan.transcript.push(Entry::Tool(call));
+        plan.working_on = Some("bash: ls".into());
+        assert_eq!(
+            now_doing(&i, Some(&plan), 13_000).unwrap().0,
+            "bash: ls \u{b7} 3s"
+        );
+
+        i.state = ItemState::Queued;
+        assert!(!now_doing(&i, Some(&plan), 0).unwrap().1);
+    }
+
+    #[test]
+    fn history_merges_tool_calls_helpers_and_commands_newest_first() {
+        let mut i = item();
+        i.command_started(kingdom_core::CommandRun::new("tests", "cargo test", 1_000));
+        i.command_finished(5_000, Some(101));
+        let mut run = plan();
+        let mut done =
+            kingdom_core::ToolCall::started("a", "read_file", serde_json::json!({"path": "x.rs"}));
+        done.at = Some(kingdom_core::Timestamp(0));
+        done.outcome = Some(ToolOutcome::done("ok"));
+        done.settled_at = Some(kingdom_core::Timestamp(2_000));
+        run.transcript.push(Entry::Tool(done));
+        let mut helper = plan();
+        let mut open =
+            kingdom_core::ToolCall::started("b", "bash", serde_json::json!({"cmd": "cargo build"}));
+        open.at = Some(kingdom_core::Timestamp(9_000));
+        helper.transcript.push(Entry::Tool(open));
+        let rows = history(
+            &i,
+            &[(&run, None), (&helper, Some("helper".into()))],
+            12_000,
+        );
+        let seen: Vec<_> = rows
+            .iter()
+            .map(|r| (r.what.as_str(), r.result.as_str(), r.live, r.failed))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("bash: cargo build", "running \u{b7} 3s", true, false),
+                ("tests: cargo test", "exit 101 \u{b7} 4s", false, true),
+                ("read_file: x.rs", "done \u{b7} 2s", false, false),
+            ]
+        );
+        assert_eq!(rows[0].by.as_deref(), Some("helper"));
         assert_eq!(short_duration(3_720_000), "1h 2m");
+    }
+
+    fn plan() -> Plan {
+        Plan::opened(
+            kingdom_core::PlanId::new("p"),
+            CityId::new("web"),
+            "do it",
+            &kingdom_core::ModelChoice::new("mock", None),
+            kingdom_core::Workspace::in_place("/tmp/web"),
+            kingdom_core::Isolation::Shared,
+        )
     }
 
     fn item() -> WorkItem {

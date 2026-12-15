@@ -771,7 +771,7 @@ mod tests {
         let mut rail = subscribe_to_pulses();
 
         let mut plan = a_plan("pulse-asking");
-        plan.working_on = Some("Waiting on the King".into());
+        plan.working_on = Some("Waiting on you".into());
         plan.begin_tool_call(kingdom_core::ToolCall::started(
             "q1",
             kingdom_core::ASK_USER_QUESTION,
@@ -786,7 +786,7 @@ mod tests {
         assert_eq!(heard.status, kingdom_core::PlanStatus::Drafting);
         assert_eq!(
             heard.working_on.as_deref(),
-            Some("Waiting on the King"),
+            Some("Waiting on you"),
             "the rail is told what the plan is doing, in the server's own words"
         );
     }
