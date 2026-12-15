@@ -13,6 +13,7 @@
 
 use kingdom_core::flow::Event;
 use kingdom_core::{ItemState, LeaseMode, Timestamp, WorkItem};
+use std::path::Path;
 
 /// Lands `item`'s work, or says why not. Always returns an event: shipping
 /// cannot leave an item without an answer.
@@ -74,13 +75,23 @@ pub async fn ship(item: &WorkItem) -> Event {
     doing("bringing the work onto the latest base");
     let message = commit_message(item);
     // Shipping runs no tests: Build's agent ran them. It brings the work onto
-    // the latest base, sends a conflict back to Build, and lands.
+    // the latest base, sends a conflict back to Build, and lands. When the base
+    // moved, the rebased tree was never compiled, so a Rust project gets a
+    // `cargo check` first: two orders can rebase cleanly yet not build together.
     let id = &item.id;
     super::engine::note_command_started(id, "ship: rebase onto base", "git rebase + squash");
     let ready = crate::worktree::ready_to_land(&city_root, &workspace, &message).await;
     super::engine::note_command_finished(id, Some(if ready.is_ok() { 0 } else { 1 }));
     match ready {
-        Ok(crate::worktree::Ready::Land { .. }) => {}
+        Ok(crate::worktree::Ready::Land { rebased: true }) => {
+            if let Some(why) = check_after_rebase(id, Path::new(&workspace.path)).await {
+                return Event::ShipNeedsRework {
+                    why,
+                    results: Vec::new(),
+                };
+            }
+        }
+        Ok(crate::worktree::Ready::Land { rebased: false }) => {}
         Ok(crate::worktree::Ready::InPlace(_)) => {}
         Ok(crate::worktree::Ready::Refused(why)) => return Event::ShipRefused { why },
         Ok(crate::worktree::Ready::Diverged(why)) => {
@@ -153,6 +164,47 @@ fn commit_message(item: &WorkItem) -> String {
     let title = item.title.trim();
     let title = if title.is_empty() { "Update" } else { title };
     format!("{title}\n\nFactory-Order: {}", item.id)
+}
+
+/// Compiles a Rust project rebased onto a moved base. `Some` is why it must go
+/// back to Build; a project that is not Rust is not checked.
+async fn check_after_rebase(id: &kingdom_core::WorkItemId, tree: &Path) -> Option<String> {
+    if !tree.join("Cargo.toml").is_file() {
+        return None;
+    }
+    super::engine::note_doing(id, Some("compiling the work on the latest base".into()));
+    super::engine::note_command_started(
+        id,
+        "ship: re-check after rebase",
+        "cargo check --workspace --all-targets",
+    );
+    let out = tokio::process::Command::new("cargo")
+        .args(["check", "--workspace", "--all-targets", "--quiet"])
+        .current_dir(tree)
+        .output()
+        .await;
+    let (code, why) = match out {
+        Ok(o) if o.status.success() => (0, None),
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr);
+            let tail: Vec<&str> = err.lines().rev().take(60).collect();
+            let tail: Vec<&str> = tail.into_iter().rev().collect();
+            (
+                o.status.code().unwrap_or(1),
+                Some(format!(
+                    "It rebased cleanly onto the latest base, but no longer compiles there. \
+                     Fix it on top of the new base.\n\n{}",
+                    tail.join("\n")
+                )),
+            )
+        }
+        Err(e) => (
+            1,
+            Some(format!("`cargo check` could not run after the rebase: {e}")),
+        ),
+    };
+    super::engine::note_command_finished(id, Some(code));
+    why
 }
 
 /// The pull request Ship merges for `item`: the one it reviewed, or the one

@@ -1072,3 +1072,67 @@ async fn a_pull_request_review_cannot_report_done_without_findings() {
         );
     assert_eq!(engine::accept_report(&run, report()), Ok(()));
 }
+
+/// WO-141: two orders that each rebase cleanly can still break the build
+/// together. WO-139 and WO-140 added the same field line a few lines apart;
+/// git replayed one onto the other without a conflict and the landed tree
+/// did not compile. Ship must not land work that was rebased onto commits it
+/// was never checked against without compiling it first.
+#[tokio::test]
+async fn a_clean_rebase_that_breaks_the_build_is_not_shipped() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let project = &floor.project;
+    let body = |extra_top: &str, extra_bottom: &str| {
+        format!(
+            "pub fn one() -> u32 {{ 1 }}\n{extra_top}\n// a\n// b\n// c\n// d\n// e\n// f\n\
+             pub fn two() -> u32 {{ 2 }}\n{extra_bottom}\n"
+        )
+    };
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"testburg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(project.join(".gitignore"), "target\n").unwrap();
+    std::fs::write(project.join("src/lib.rs"), body("", "")).unwrap();
+    git(project, &["add", "."]);
+    git(project, &["commit", "-qm", "a crate"]);
+
+    let item = engine::create(&CityId::new("c1"), "Add extra", line()).unwrap();
+    let id = item.id.clone();
+    let waiting = until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    let run = waiting.run.clone().expect("a run did the work");
+    let tree = PathBuf::from(crate::api::snapshot(&run).unwrap().workspace.path);
+
+    // The order's work adds `extra` near the top...
+    std::fs::write(tree.join("src/lib.rs"), body("pub fn extra() {}", "")).unwrap();
+    git(&tree, &["commit", "-qam", "extra at the top"]);
+    // ...and meanwhile another order landed the same `extra` near the bottom.
+    std::fs::write(project.join("src/lib.rs"), body("", "pub fn extra() {}")).unwrap();
+    git(project, &["commit", "-qam", "extra at the bottom"]);
+
+    engine::apply(&id, Event::Verdict(kingdom_core::Verdict::Accept)).unwrap();
+    let after = until(&id, "shipped or sent back", |i| {
+        i.state.is_settled() || matches!(i.state, ItemState::Waiting(_))
+    })
+    .await;
+
+    let check = std::process::Command::new("cargo")
+        .args(["check", "--quiet", "--offline"])
+        .current_dir(project)
+        .env("CARGO_TARGET_DIR", project.join("target"))
+        .output()
+        .expect("cargo runs");
+    assert!(
+        check.status.success(),
+        "main no longer compiles after shipping ({:?}):\n{}",
+        after.state,
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert!(
+        !matches!(after.state, ItemState::Shipped { .. }),
+        "work that does not compile on the new base was shipped"
+    );
+}
