@@ -917,7 +917,7 @@ fn review_environment(root: &Path) -> Vec<(String, String)> {
 
 /// Writes the hook [`review_environment`] points git at.
 ///
-/// Called by `api::begin_review` once a review's checkout is cut. Best-effort
+/// Called by a pull request review's run once a review's checkout is cut. Best-effort
 /// in the sense that a failure is returned for the caller to report, not
 /// swallowed: a review whose hook could not be written still has the other two
 /// locks, but the King should know one is missing.

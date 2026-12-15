@@ -657,8 +657,8 @@ pub async fn begin_plan(
     if prompt.is_empty() {
         return Err(ServerFnError::new("A request cannot be empty."));
     }
-    // A pull request is reviewed, never worked on: it opens through
-    // `begin_review`, which settles the remit that keeps it read-only. Letting
+    // A pull request is reviewed, never worked on: it opens as a work order
+    // on the PR review line, whose run settles the read-only remit. Letting
     // it in here would open one under `Propose`, one approval away from
     // editing somebody else's branch.
     if matches!(workspace, Some(WorkspaceMode::PullRequest(_))) {
@@ -666,11 +666,10 @@ pub async fn begin_plan(
             "A pull request is opened for review from the Pull requests screen.",
         ));
     }
-    // A fix opens from a review's findings, through `begin_fix`, which is
-    // what reads the pull request fresh and checks it can be pushed to.
+    // A fix is the review's own work order, moved onto a line that builds.
     if matches!(workspace, Some(WorkspaceMode::PullRequestFix(_))) {
         return Err(ServerFnError::new(
-            "A pull request is fixed from its review's findings, with \"Fix these findings\".",
+            "A pull request is fixed from its review's work order, with \"Fix these changes\".",
         ));
     }
 
@@ -727,7 +726,7 @@ pub async fn begin_plan(
 }
 
 /// Records a freshly opened plan and announces it: the half of opening that
-/// [`begin_plan`] and [`begin_review`] share.
+/// [`begin_plan`] and the factory's runs share.
 ///
 /// One function rather than two copies, because everything here is a promise
 /// the King relies on -- that isolation is written in the log, that a sealed
@@ -835,224 +834,6 @@ pub async fn list_pull_requests(
         std::path::Path::new(&kingdom.root).join(&city.path)
     };
     Ok(crate::github::list(&root).await)
-}
-
-/// Opens a plan to review one pull request, and returns before any review
-/// happens -- the same split [`begin_plan`] makes, for the same reason.
-///
-/// The pull request is read again here rather than trusted from the list the
-/// King was looking at: his list may be minutes old, and the court must be
-/// briefed on the commit it is actually handed. Then it is fetched into a
-/// worktree of its own, the push-refusing hook is written into it, and the
-/// plan is opened under [`kingdom_core::Permissions::Review`].
-///
-/// Nothing here, and nothing the plan can do, posts to GitHub.
-#[server(BeginReview, "/api")]
-pub async fn begin_review(
-    city: String,
-    number: u64,
-    notes: String,
-    choice: Option<ModelChoice>,
-    isolation: Option<kingdom_core::Isolation>,
-    mounts: Option<Vec<kingdom_core::services::MountSpec>>,
-) -> Result<Plan, ServerFnError> {
-    use kingdom_core::{CityId, PullRequestRef, WorkspaceMode};
-
-    let city_id = CityId::new(city);
-    let choice = crate::llm::catalogue::catalogue()
-        .await
-        .resolve(choice.as_ref());
-
-    let city_root = {
-        let kingdom = lock()?;
-        let Some(city) = kingdom.city(&city_id) else {
-            return Err(ServerFnError::new("No such project in this factory."));
-        };
-        std::path::Path::new(&kingdom.root).join(&city.path)
-    };
-
-    let isolation = isolation.unwrap_or_default();
-    // Before anything is fetched, for the reason `begin_plan` gives.
-    if isolation.is_isolated() {
-        crate::namespaces::availability().map_err(|e| ServerFnError::new(e.to_string()))?;
-    }
-
-    let (pull, remote) = crate::github::view(&city_root, number)
-        .await
-        .map_err(ServerFnError::new)?;
-    // What has already been said on it. A failure is noted, not fatal: the
-    // diff is still worth reviewing without the thread.
-    let discussion = crate::github::discussion(&city_root, number).await;
-
-    let mode = WorkspaceMode::PullRequest(PullRequestRef::of(&pull, remote));
-    let workspace = crate::worktree::prepare(&city_root, &mode, "")
-        .await
-        .map_err(|e| ServerFnError::new(e.to_string()))?;
-
-    // The pull request as it was actually checked out -- `prepare` records the
-    // commit it got, which differs from what was read if somebody pushed in
-    // between -- so the brief and the checkout agree.
-    let mut pull = pull;
-    if let Some(checked_out) = workspace.mode.pull_request() {
-        pull.head_sha = checked_out.head_sha.clone();
-    }
-
-    let plan_id = PlanId::new(format!("plan-{}", next_plan_number()));
-    let mut plan = Plan::opened_for_review(
-        plan_id,
-        city_id,
-        kingdom_core::pull_request::review_title(&pull),
-        kingdom_core::pull_request::review_prompt(&pull, &notes, discussion.as_ref().ok()),
-        &choice,
-        workspace.clone(),
-        isolation,
-    );
-    match discussion {
-        Ok(d) => plan.pr_discussion = Some(d),
-        Err(e) => plan.note(
-            kingdom_core::NoteKind::Failed,
-            format!(
-                "The pull request's comments could not be read ({e}). The review goes ahead \
-                 without them; \"Fetch latest comments\" will try again."
-            ),
-        ),
-    }
-
-    if let Err(e) = crate::tools::write_review_hooks(std::path::Path::new(&workspace.path)) {
-        plan.note(
-            kingdom_core::NoteKind::Failed,
-            format!(
-                "The hook that stops this checkout pushing could not be written ({e}). \
-                 `git push` is still refused by the review's git settings, and `gh` is \
-                 still logged out."
-            ),
-        );
-    }
-
-    open_plan(plan, mounts)
-}
-
-/// Opens a plan to fix what a review found, on the pull request's own branch.
-///
-/// The review is left exactly as it was -- read-only, its findings standing --
-/// and a **new** plan is opened beside it: an ordinary one, under
-/// [`kingdom_core::Permissions::Propose`]. It inherits the review's
-/// conversation, with the directive to fix as the user's next message (see
-/// [`Plan::opened_from_review`]), so the model starts with everything it
-/// already read and ran rather than learning it again. It proposes, the King
-/// approves, it works; finishing it pushes the work to the pull request rather
-/// than merging it locally. See `worktree::push_fix`.
-///
-/// The pull request is read again, for `begin_review`'s reason and one more:
-/// whether it can be pushed to at all. A fork closed to maintainers is refused
-/// here, before any work is spent on a fix that could never land.
-#[server(BeginFix, "/api")]
-pub async fn begin_fix(review: String) -> Result<Plan, ServerFnError> {
-    use kingdom_core::{ModelChoice, NoteKind, PullRequestRef, WorkspaceMode};
-
-    let review_id = PlanId::new(review);
-    let (reviewing, city_root, pr, findings) = {
-        let kingdom = lock()?;
-        let Some(reviewing) = kingdom.plan(&review_id) else {
-            return Err(ServerFnError::new(
-                "That review is no longer in the records.",
-            ));
-        };
-        let Some(pr) = reviewing.workspace.mode.pull_request() else {
-            return Err(ServerFnError::new(
-                "Only a review of a pull request has findings to fix.",
-            ));
-        };
-        let Some(findings) = reviewing.pr_review.clone() else {
-            return Err(ServerFnError::new(
-                "This review has no findings yet. Wait for the agent to hand them back.",
-            ));
-        };
-        let Some(city) = kingdom.city(&reviewing.city) else {
-            return Err(ServerFnError::new("That review's project is gone."));
-        };
-        (
-            // The whole plan, because its conversation is what the fix
-            // inherits. A snapshot: anything said in the review after this
-            // moment stays with the review.
-            reviewing.clone(),
-            std::path::Path::new(&kingdom.root).join(&city.path),
-            pr.clone(),
-            findings,
-        )
-    };
-    let choice = ModelChoice::new(reviewing.model.clone(), reviewing.effort);
-    let isolation = reviewing.isolation;
-    let mounts = reviewing.mounts.clone();
-
-    // Refused here, before a worktree is cut, rather than by
-    // `Plan::opened_from_review` after one already stands with no plan to own
-    // it.
-    if reviewing.mid_turn() {
-        return Err(ServerFnError::new(
-            "The review is still working. Wait for it to finish before fixing its findings.",
-        ));
-    }
-
-    if isolation.is_isolated() {
-        crate::namespaces::availability().map_err(|e| ServerFnError::new(e.to_string()))?;
-    }
-
-    // Fresh, for where its branch lives and who may push to it. The remote
-    // the review fetched from is kept: it is the one that answered.
-    let (pull, _) = crate::github::view(&city_root, pr.number)
-        .await
-        .map_err(ServerFnError::new)?;
-    let fresh = PullRequestRef::of(&pull, pr.remote.clone());
-    if let Some(why) = fresh.unpushable() {
-        return Err(ServerFnError::new(why));
-    }
-
-    // The review's own model, so the reasoning it carries over was signed by
-    // the model that will read it back.
-    let choice = crate::llm::catalogue::catalogue()
-        .await
-        .resolve(Some(&choice));
-    let mode = WorkspaceMode::PullRequestFix(fresh);
-    let workspace = crate::worktree::prepare(&city_root, &mode, "")
-        .await
-        .map_err(|e| ServerFnError::new(e.to_string()))?;
-    let Some(checked_out) = workspace.mode.fixing().cloned() else {
-        return Err(ServerFnError::new("The fix's checkout was not cut as one."));
-    };
-
-    let plan_id = PlanId::new(format!("plan-{}", next_plan_number()));
-    let plan = Plan::opened_from_review(
-        plan_id.clone(),
-        &reviewing,
-        kingdom_core::pull_request::fix_prompt(
-            &pr,
-            &checked_out,
-            &reviewing.workspace.path,
-            &findings,
-        ),
-        kingdom_core::pull_request::fix_title(&checked_out),
-        &choice,
-        workspace,
-        isolation,
-    )
-    .map_err(ServerFnError::new)?;
-    let plan = open_plan(plan, mounts)?;
-
-    // The review says where its findings went, so the two can be found from
-    // each other.
-    let mut kingdom = lock()?;
-    update(&mut kingdom, &review_id, |p| {
-        p.note(
-            NoteKind::Workspace,
-            format!(
-                "Fixing these findings in {} (\"{}\"). Finishing it pushes to `{}`.",
-                plan_id, plan.title, checked_out.head
-            ),
-        );
-    });
-
-    Ok(plan)
 }
 
 /// Files the comments the King picked and edited from a review's findings, as

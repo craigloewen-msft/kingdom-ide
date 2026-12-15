@@ -87,9 +87,19 @@ pub async fn qc_verdict(id: String, verdict: Verdict) -> Result<WorkItem, Server
     .map_err(fail)
 }
 
-/// "Fix these findings" on a pull request's review: the findings become a
-/// request that triage routes onto an ordinary line, tied to the pull
-/// request, and the review closes pointing at it. Returns the review.
+/// "Review" on the Pull requests screen: the pull request becomes a work
+/// order on the PR review line. Returns it.
+#[server(ReviewPullRequest, "/api")]
+pub async fn review_pull_request(project: String, number: u64) -> Result<WorkItem, ServerFnError> {
+    crate::factory::intake::review_pull_request(&kingdom_core::CityId::new(project), number)
+        .await
+        .map_err(fail)
+}
+
+/// "Fix these changes" on a pull request's review: the SAME order leaves
+/// the PR review line for the one triage picks from the findings (a bug
+/// fix, a change, a feature) and starts that line's work on the pull
+/// request's branch; its Ship pushes there. Returns the order.
 #[server(FixFindings, "/api")]
 pub async fn fix_findings(id: String) -> Result<WorkItem, ServerFnError> {
     let id = kingdom_core::WorkItemId::new(id);
@@ -99,23 +109,11 @@ pub async fn fix_findings(id: String) -> Result<WorkItem, ServerFnError> {
         .clone()
         .filter(|e| e.key.starts_with("pr:"))
         .ok_or_else(|| fail("Only a pull request's review has findings to fix."))?;
-    // The base key, so a fix of a re-review is still tied to the pull request.
-    let pr = kingdom_core::External {
-        key: pr.key.split('@').next().unwrap_or(&pr.key).to_string(),
-        ..pr
-    };
     let body = format!("{}\n\n{}", findings.title.trim(), findings.body.trim());
-    let request = crate::factory::intake::fix_findings(&item.project, &pr, &item.title, &body)
-        .map_err(fail)?;
+    let line = crate::factory::intake::fix_line(&item.project, &pr, &item.title, &body).await;
     crate::factory::engine::apply(
         &id,
-        kingdom_core::flow::Event::Verdict(Verdict::Close {
-            note: format!(
-                "Fix requested as {}: it goes through triage onto a line, and ships to {}.",
-                request.id.as_str(),
-                pr.label()
-            ),
-        }),
+        kingdom_core::flow::Event::Verdict(Verdict::Reroute { line, note: body }),
     )
     .map_err(fail)
 }

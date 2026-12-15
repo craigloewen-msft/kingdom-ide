@@ -306,68 +306,117 @@ pub fn order(project: &CityId, text: &str) -> Result<Request, String> {
     .ok_or_else(|| "That order is already recorded.".to_string())
 }
 
-/// The order that fixes what a review found on pull request `pr`. It goes
-/// through triage like any request and onto whichever line suits it, tied to
-/// the pull request so its run works on that branch and Ship pushes there.
-pub fn fix_findings(
-    project: &CityId,
-    pr: &External,
-    title: &str,
-    findings: &str,
-) -> Result<Request, String> {
-    let body = format!(
-        "Fix the findings of the review of {} ({}), on its own branch.\n\n{}",
-        pr.label(),
-        pr.url,
-        findings.trim()
-    );
-    // A retry -- the review did not close after this request was saved --
-    // finds the first request rather than filing a second fix.
-    let found = {
+/// The user asked, from the Pull requests screen, for pull request `number`
+/// to be reviewed: it is taken in as the poller would take it in, and put
+/// straight onto the PR review line, since his press is the triage. Returns
+/// the work order -- the one already reviewing it, if there is one.
+pub async fn review_pull_request(project: &CityId, number: u64) -> Result<WorkItem, String> {
+    let root = {
         let k = lock().map_err(|e| e.to_string())?;
-        existing_fix(&k.requests, &k.items, project, &pr.key)
+        let city = k.city(project).ok_or("No such project in this factory.")?;
+        Path::new(&k.root).join(&city.path)
     };
-    if let Some(found) = found {
-        return Ok(found);
+    let repository = github::repository(&root).await?;
+    let (pull, _) = github::view(&root, number).await?;
+    let base = format!("pr:{repository}#{number}");
+    let live = {
+        let k = lock().map_err(|e| e.to_string())?;
+        k.items
+            .iter()
+            .filter(|i| &i.project == project && !i.state.is_settled())
+            .find(|i| {
+                [&i.external, &i.fixes].iter().any(|e| {
+                    e.as_ref()
+                        .is_some_and(|e| e.key == base || e.key.starts_with(&format!("{base}@")))
+                })
+            })
+            .cloned()
+    };
+    if let Some(item) = live {
+        return Ok(item);
     }
-    receive(Arrival {
+    let (key, since) = match reviewed_mark(project, &base) {
+        Some(mark) => {
+            let comments = github::activity(&root, number)
+                .await
+                .map(|(_, c)| c)
+                .unwrap_or(mark.comments + 1);
+            (
+                kingdom_core::ReviewedMark::rereview_key(&base, &pull.head_sha, comments),
+                Some(mark.head),
+            )
+        }
+        None => (base, None),
+    };
+    let received = receive(Arrival {
+        project: project.clone(),
+        source: "Pull requests".into(),
+        kind: SourceKind::PullRequests,
+        trust: Trust::Trusted,
+        line_hint: Some("pr-review".into()),
+        title: pull.title.clone(),
+        body: pull.body.clone(),
+        author: Some(pull.author.clone()).filter(|a| !a.is_empty()),
+        labels: Vec::new(),
+        external: Some(External {
+            key,
+            number,
+            url: pull.url.clone(),
+        }),
+        fixes: None,
+        since,
+    })?
+    .ok_or("That pull request is already taken in; see Intake.")?;
+    confirm(&received.id, Some("pr-review")).inspect(|_| engine::nudge())
+}
+
+/// The line that fixes what a review found on pull request `pr`: triage
+/// reads the findings as it reads any request and picks among the lines
+/// that build. A bug fix when it cannot be asked or picks none of them.
+pub async fn fix_line(project: &CityId, pr: &External, title: &str, findings: &str) -> Pipeline {
+    let found = (|| {
+        let k = lock().ok()?;
+        let city = k.city(project)?;
+        Some((city.name.clone(), Path::new(&k.root).join(&city.path)))
+    })();
+    let Some((name, root)) = found else {
+        return Pipeline::bug_fix();
+    };
+    let (lines, _) = lines::for_project(&root);
+    let request = Request {
+        id: RequestId::new("RQ-0"),
         project: project.clone(),
         source: "Review findings".into(),
         kind: SourceKind::Manual,
-        trust: Trust::Trusted,
-        line_hint: None,
+        external: None,
         title: format!("Fix the review of {}: {}", pr.label(), title.trim()),
-        body,
+        body: findings.trim().to_string(),
         author: None,
         labels: Vec::new(),
-        external: None,
+        trust: Trust::Trusted,
+        line_hint: None,
         fixes: Some(pr.clone()),
         since: None,
-    })?
-    .ok_or_else(|| "That fix is already recorded.".to_string())
+        state: RequestState::Triaging,
+        triage: None,
+        confirmed: true,
+        trouble: None,
+        received_at: None,
+        updated_at: None,
+    };
+    let chosen = ask_model(&request, &name, &lines, &[]).await.ok();
+    pick_fix_line(&lines, chosen.as_ref().map(|r| r.line.as_str()))
 }
 
-/// The fix for pull request `key` in `project` that is still under way: in
-/// triage, or dispatched to an order that has not finished. A declined
-/// request, or one whose order has settled, leaves room for a new fix.
-pub(crate) fn existing_fix(
-    requests: &[Request],
-    items: &[WorkItem],
-    project: &CityId,
-    key: &str,
-) -> Option<Request> {
-    requests
-        .iter()
-        .filter(|r| &r.project == project && r.fixes.as_ref().is_some_and(|f| f.key == key))
-        .find(|r| match &r.state {
-            RequestState::Triaging | RequestState::Ready | RequestState::NeedsYou { .. } => true,
-            RequestState::Dispatched { item } => items
-                .iter()
-                .find(|i| &i.id == item)
-                .is_some_and(|i| !i.state.is_settled()),
-            RequestState::Duplicate { .. } | RequestState::Declined { .. } => false,
-        })
+/// The line `chosen` names, if it builds and works on a branch; else the
+/// project's bug-fix line.
+pub(crate) fn pick_fix_line(lines: &[Pipeline], chosen: Option<&str>) -> Pipeline {
+    let fits = |l: &&Pipeline| l.builds() && !l.needs_pull_request();
+    chosen
+        .and_then(|id| lines.iter().filter(fits).find(|l| l.id == id))
+        .or_else(|| lines.iter().filter(fits).find(|l| l.id == "bug-fix"))
         .cloned()
+        .unwrap_or_else(Pipeline::bug_fix)
 }
 
 // ------------------------------------------------------------------- tick --
@@ -946,61 +995,22 @@ mod pr_tests {
     }
 
     #[test]
-    fn a_retried_fix_finds_the_request_already_filed() {
-        let p = CityId::new("p");
-        let pr = External {
-            key: "pr:o/r#4".into(),
-            number: 4,
-            url: String::new(),
-        };
-        let mut first: kingdom_core::Request = serde_json::from_value(serde_json::json!({
-            "id": "RQ-1", "project": "p", "source": "Review findings", "kind": "manual",
-            "title": "Fix #4", "body": "", "trust": "trusted", "state": "Triaging"
-        }))
-        .unwrap();
-        first.fixes = Some(pr.clone());
-        let reqs = vec![first.clone()];
+    fn a_fix_goes_on_the_line_triage_picked_if_it_builds() {
+        let lines = [
+            Pipeline::bug_fix(),
+            Pipeline::change(),
+            Pipeline::feature(),
+            Pipeline::pr_review(),
+        ];
+        assert_eq!(super::pick_fix_line(&lines, Some("feature")).id, "feature");
+        assert_eq!(super::pick_fix_line(&lines, Some("change")).id, "change");
         assert_eq!(
-            super::existing_fix(&reqs, &[], &p, &pr.key).map(|r| r.id),
-            Some(first.id.clone())
+            super::pick_fix_line(&lines, Some("pr-review")).id,
+            "bug-fix"
         );
-        assert!(
-            super::existing_fix(&reqs, &[], &p, "pr:o/r#5").is_none(),
-            "another pull request"
-        );
-        assert!(
-            super::existing_fix(&reqs, &[], &CityId::new("q"), &pr.key).is_none(),
-            "another project"
-        );
-        let first_clone = first.clone();
-        let mut declined = first;
-        declined.state = kingdom_core::RequestState::Declined {
-            reason: "no".into(),
-        };
-        assert!(
-            super::existing_fix(&[declined], &[], &p, &pr.key).is_none(),
-            "declined fixes may be asked again"
-        );
-
-        // Dispatched: it blocks a second fix only while its order is live.
-        let mut order = review(9, "x", None);
-        order.state = kingdom_core::ItemState::Running;
-        let mut dispatched = first_clone;
-        dispatched.state = kingdom_core::RequestState::Dispatched {
-            item: order.id.clone(),
-        };
-        let reqs = [dispatched];
-        assert!(
-            super::existing_fix(&reqs, std::slice::from_ref(&order), &p, &pr.key).is_some(),
-            "a fix under way is the same fix"
-        );
-        order.state = kingdom_core::ItemState::Done {
-            note: "merged".into(),
-        };
-        assert!(
-            super::existing_fix(&reqs, &[order], &p, &pr.key).is_none(),
-            "a settled fix leaves room for a new one"
-        );
+        assert_eq!(super::pick_fix_line(&lines, Some("nope")).id, "bug-fix");
+        assert_eq!(super::pick_fix_line(&lines, None).id, "bug-fix");
+        assert_eq!(super::pick_fix_line(&[], None).id, "bug-fix");
     }
 
     #[test]

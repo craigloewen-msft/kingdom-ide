@@ -38,8 +38,9 @@
 //! own checkout, so there is nothing to choose.
 
 use super::prompt_bar::{resolved_choice, IsolationPicker, ModelPicker};
-use crate::api::{begin_review, list_models, list_pull_requests};
+use crate::api::{list_models, list_pull_requests};
 use crate::app::KingdomState;
+use crate::factory_api::review_pull_request;
 use kingdom_core::{City, CityId, ModelCatalogue, PullRequest, PullRequestList};
 use leptos::prelude::*;
 use leptos_router::hooks::use_navigate;
@@ -256,24 +257,11 @@ fn PullRow(
                 state.error.set(Some("Choose a project first.".to_string()));
                 return;
             };
-            match begin_review(
-                city.to_string(),
-                number,
-                notes,
-                choice,
-                Some(isolation),
-                mounts,
-            )
-            .await
-            {
-                Ok(plan) => {
+            let _ = (notes, choice, isolation, mounts);
+            match review_pull_request(city.to_string(), number).await {
+                Ok(item) => {
                     state.error.set(None);
-                    let href = format!("/plan/{}", plan.id);
-                    // Inserted rather than refetched, for `PromptBar`'s reason:
-                    // the chamber must find the plan in its own copy of the
-                    // kingdom the moment it lands.
-                    state.kingdom.update(|k| k.plans.push(plan));
-                    navigate(&href, Default::default());
+                    navigate(&format!("/order/{}", item.id), Default::default());
                 }
                 Err(e) => state.error.set(Some(e.to_string())),
             }
@@ -461,19 +449,10 @@ fn BatchReview(
             outcomes.set(Vec::new());
             // One after another; see the module doc for why not together.
             for number in numbers {
-                let opened = match begin_review(
-                    city.to_string(),
-                    number,
-                    notes.clone(),
-                    choice.clone(),
-                    Some(isolation),
-                    mounts.clone(),
-                )
-                .await
-                {
-                    Ok(plan) => {
-                        let found = (format!("/plan/{}", plan.id), plan.title.clone());
-                        state.kingdom.update(|k| k.plans.push(plan));
+                let _ = (&notes, &choice, isolation, &mounts);
+                let opened = match review_pull_request(city.to_string(), number).await {
+                    Ok(item) => {
+                        let found = (format!("/order/{}", item.id), item.title.clone());
                         selected.update(|s| {
                             s.remove(&number);
                         });

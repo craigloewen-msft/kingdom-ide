@@ -30,11 +30,13 @@ pub fn ReviewReport(
     plan: kingdom_core::PlanId,
     /// The pull request the findings are about, as it was checked out.
     pull: PullRequestRef,
-    /// Asks for a plan that fixes what was found, on the pull request itself.
-    on_fix: Callback<()>,
-    /// True while that plan is being opened, so the button cannot be pressed
-    /// twice into two fixes.
-    #[prop(into)]
+    /// Moves this work order onto a line that fixes what was found, on the
+    /// pull request's own branch. No button when absent: only a work order
+    /// can be fixed.
+    #[prop(optional)]
+    on_fix: Option<Callback<()>>,
+    /// True while that is being asked, so it cannot be pressed twice.
+    #[prop(optional, into)]
     fixing: Signal<bool>,
     /// Files the checked, edited comments on GitHub with the chosen outcome,
     /// then closes the review.
@@ -145,16 +147,17 @@ pub fn ReviewReport(
                 when=move || filing.get()
                 fallback=move || view! {
                     <div class="proposal-actions">
-                        <button
-                            class="proposal-accept report-fix"
-                            title="Open a new work order that proposes how to fix these findings. Once you \
-                                   approve it and the work is done, finishing it pushes the fix to \
-                                   the pull request's branch."
-                            disabled=move || fixing.get()
-                            on:click=move |_| on_fix.run(())
-                        >
-                            {move || if fixing.get() { "Opening\u{2026}" } else { "Fix these findings" }}
-                        </button>
+                        {on_fix.map(|fix| view! {
+                            <button
+                                class="proposal-accept report-fix"
+                                title="Move this work order onto a Bug fix, Change or Feature line: it \
+                                       designs, builds and ships the fix to the pull request's branch."
+                                disabled=move || fixing.get()
+                                on:click=move |_| fix.run(())
+                            >
+                                {move || if fixing.get() { "Moving\u{2026}" } else { "Fix these changes" }}
+                            </button>
+                        })}
                         <button
                             class="report-file"
                             title="Choose and edit the comments to post on the pull request"

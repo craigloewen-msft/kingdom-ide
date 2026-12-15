@@ -118,7 +118,7 @@ fn pull_request_of(item: &WorkItem) -> Option<u64> {
         .map(|e| e.number)
 }
 
-/// A run checked out on a pull request's head, as `api::begin_review` opens
+/// A run checked out on a pull request's head, as a pull request's review opens
 /// one: read again from GitHub, fetched into its own worktree, with the
 /// push-refusing hook written and the review's remit.
 async fn open_on_pull_request(

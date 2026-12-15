@@ -6,10 +6,10 @@
 //! rebuild the conversation exactly.
 
 use crate::api::{
-    annotate_file, annotate_proposal, approve_plan, begin_fix, delete_entry, draft_plan,
-    end_terminal, finish_plan, get_kingdom, plan_briefing, post_review_comments,
-    refresh_discussion, say, send_file_notes, send_notes, set_aside_plan, stop_plan, unqueue,
-    withdraw_file_note, withdraw_note,
+    annotate_file, annotate_proposal, approve_plan, delete_entry, draft_plan, end_terminal,
+    finish_plan, get_kingdom, plan_briefing, post_review_comments, refresh_discussion, say,
+    send_file_notes, send_notes, set_aside_plan, stop_plan, unqueue, withdraw_file_note,
+    withdraw_note,
 };
 use crate::app::KingdomState;
 use crate::components::prompt_bar::autogrow;
@@ -659,32 +659,6 @@ fn ConversationBody(
     // else happens.
     let offer_catch_up = Memo::new(move |_| {
         !is_subagent && live.with(|p| p.as_ref().is_some_and(merge_wants_the_court))
-    });
-
-    // Fixing a review's findings opens a new plan beside the review, and the
-    // King is taken straight to it: that is where the proposal will appear.
-    let navigate = leptos_router::hooks::use_navigate();
-    let fix = Action::new(move |review: &PlanId| {
-        let review = review.to_string();
-        let navigate = navigate.clone();
-        async move {
-            match begin_fix(review).await {
-                Ok(plan) => {
-                    state.error.set(None);
-                    let href = format!("/plan/{}", plan.id);
-                    // Inserted rather than refetched, for `PromptBar`'s reason:
-                    // the chamber must find the plan in its own copy of the
-                    // kingdom the moment it lands.
-                    state.kingdom.update(|k| k.insert(plan));
-                    navigate(&href, Default::default());
-                }
-                Err(e) => state.error.set(Some(e.to_string())),
-            }
-        }
-    });
-    let fixing_pending = fix.pending();
-    let on_fix = Callback::new(move |_: ()| {
-        fix.dispatch(id.get_value());
     });
 
     // Filing the King's chosen comments, then closing the review: posting is
@@ -1444,8 +1418,6 @@ fn ConversationBody(
                                 review=review
                                 plan=id.get_value()
                                 pull=pull
-                                on_fix=on_fix
-                                fixing=fixing_pending
                                 on_post=on_post
                                 on_archive=on_archive
                                 posting=posting

@@ -120,7 +120,7 @@ impl Gate {
 
 /// A verdict given at QC, kept so the line's first-pass yield can be read
 /// back without parsing the trail.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QcVerdict {
     #[serde(default)]
     pub at: Option<Timestamp>,
@@ -220,7 +220,7 @@ impl ItemState {
 }
 
 /// The user's judgement at QC.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Verdict {
     Accept,
     Rework {
@@ -235,6 +235,13 @@ pub enum Verdict {
     Close {
         note: String,
     },
+    /// A pull request's findings, to be fixed by this same item: it leaves
+    /// the PR review line for `line` (a bug fix, a change, a feature) and
+    /// starts that line's work on the pull request's branch.
+    Reroute {
+        line: Pipeline,
+        note: String,
+    },
 }
 
 impl Verdict {
@@ -245,6 +252,7 @@ impl Verdict {
             Verdict::Split => "Split",
             Verdict::Scrap { .. } => "Scrapped",
             Verdict::Close { .. } => "Closed",
+            Verdict::Reroute { .. } => "Fixing",
         }
     }
 }

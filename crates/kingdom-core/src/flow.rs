@@ -171,6 +171,12 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
             next.log(at, TrailKind::Scrapped, format!("Scrapped: {reason}"));
         }
 
+        (ItemState::Waiting(gate), Event::Verdict(Verdict::Reroute { line, note }))
+            if !gate.before =>
+        {
+            reroute(&mut next, item, line, note, at)?;
+        }
+
         (ItemState::Waiting(gate), Event::Verdict(Verdict::Close { note })) if !gate.before => {
             next.verdicts.push(QcVerdict {
                 at,
@@ -421,7 +427,7 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
                 return Err(Refused("Splitting an order is not built yet.".into()));
             }
             Verdict::Scrap { .. } => unreachable!("handled above"),
-            Verdict::Close { .. } => {
+            Verdict::Close { .. } | Verdict::Reroute { .. } => {
                 return Err(Refused(
                     "Only finished work at quality control can be closed.".into(),
                 ))
@@ -477,7 +483,7 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
                 return Err(Refused("Splitting an order is not built yet.".into()));
             }
             Verdict::Scrap { .. } => unreachable!("handled above"),
-            Verdict::Close { .. } => {
+            Verdict::Close { .. } | Verdict::Reroute { .. } => {
                 return Err(Refused(
                     "Only finished work at quality control can be closed.".into(),
                 ))
@@ -520,6 +526,77 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
         next.updated_at = at;
     }
     Ok(next)
+}
+
+/// Moves a pull request's review onto the line that fixes its findings.
+/// The same item carries on: its id, trail and cost stay; what belonged to
+/// the review -- its run, report, checks -- does not.
+fn reroute(
+    next: &mut WorkItem,
+    item: &WorkItem,
+    line: &crate::pipeline::Pipeline,
+    note: &str,
+    at: Option<Timestamp>,
+) -> Result<(), Refused> {
+    let Some(pr) = item
+        .external
+        .clone()
+        .filter(|_| item.line.id == "pr-review")
+    else {
+        return Err(Refused(
+            "Only a pull request's review can be turned into its fix.".into(),
+        ));
+    };
+    if line.id == "pr-review" {
+        return Err(Refused("A fix needs a line that builds.".into()));
+    }
+    next.verdicts.push(QcVerdict {
+        at,
+        verdict: Verdict::Reroute {
+            line: line.clone(),
+            note: note.to_string(),
+        },
+    });
+    next.log(
+        at,
+        TrailKind::Verdict,
+        format!(
+            "Fixes requested: moved from {} to {}. {note}",
+            item.line.name, line.name
+        ),
+    );
+    next.line = line.clone();
+    next.external = None;
+    // The base key: a fix of a re-review (`pr:o/r#4@sha`) is for the pull request.
+    next.fixes = Some(crate::intake::External {
+        key: pr.key.split('@').next().unwrap_or(&pr.key).to_string(),
+        ..pr
+    });
+    next.since = None;
+    next.reviewed = None;
+    next.run = None;
+    next.report = None;
+    next.spec = None;
+    next.spec_approved = None;
+    next.cleared = None;
+    next.checks.clear();
+    next.doubts.clear();
+    next.attempts = 0;
+    next.repairs = 0;
+    next.pending_effect = None;
+    next.rework = Some(note.to_string());
+    if !note.trim().is_empty() {
+        next.request = format!("{}\n\nFindings to fix:\n{note}", item.request);
+    }
+    // Triage is done: the findings chose this line.
+    let first = next
+        .line
+        .stages
+        .iter()
+        .position(|s| s.kind != StageKind::Triage)
+        .unwrap_or(0);
+    enter(next, first, at);
+    Ok(())
 }
 
 /// Moves the item to stage `s`, walking through anything that needs no work:
@@ -1080,6 +1157,20 @@ mod tests {
             repro: None,
             fixes: vec![],
         })
+    }
+
+    #[test]
+    fn only_a_pull_requests_review_at_qc_can_be_rerouted() {
+        let reroute = Event::Verdict(Verdict::Reroute {
+            line: Pipeline::bug_fix(),
+            note: "x".into(),
+        });
+        // An ordinary line at QC: not a review, nothing to reroute.
+        let at_qc = to_qc(1);
+        assert!(advance(&at_qc, reroute.clone(), AT).is_err());
+        // A PR review not yet at QC.
+        let i = item(Pipeline::pr_review(), 1);
+        assert!(advance(&i, reroute, AT).is_err());
     }
 
     const REPRO: &str = "cargo test date_picker_month";
