@@ -216,6 +216,36 @@ impl External {
     }
 }
 
+/// What a pull request looked like when the user filed his review of it.
+/// GitHub holds the review itself; this is only what is needed to notice
+/// that the pull request has moved on since.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ReviewedMark {
+    /// The head commit the review was of.
+    pub head: String,
+    /// How many comments and reviews the pull request had, counting his.
+    #[serde(default)]
+    pub comments: u64,
+    #[serde(default)]
+    pub at: Option<Timestamp>,
+}
+
+impl ReviewedMark {
+    /// Whether a pull request now at `head` with `comments` has something new
+    /// to review: a commit, or a comment that was not there before.
+    pub fn moved(&self, head: &str, comments: u64) -> bool {
+        (!head.is_empty() && head != self.head) || comments > self.comments
+    }
+
+    /// The external key a re-review arrives under: a distinct one per head
+    /// and comment count, so each change is one request and a repeat poll is
+    /// none.
+    pub fn rereview_key(base: &str, head: &str, comments: u64) -> String {
+        let short: String = head.chars().take(12).collect();
+        format!("{base}@{short}+{comments}")
+    }
+}
+
 /// Where a request is in intake.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RequestState {
@@ -400,6 +430,13 @@ pub struct Request {
     /// The line the source asked for, if any.
     #[serde(default)]
     pub line_hint: Option<String>,
+    /// The pull request this request asks to fix, when it came from a
+    /// review's findings. The order it becomes works on that branch.
+    #[serde(default)]
+    pub fixes: Option<External>,
+    /// For a pull request reviewed before: the head it was reviewed at.
+    #[serde(default)]
+    pub since: Option<String>,
     pub state: RequestState,
     #[serde(default)]
     pub triage: Option<TriageReport>,
@@ -427,6 +464,19 @@ impl Request {
         let mut out = format!("Title: {}\n", self.title.trim());
         if let Some(e) = &self.external {
             out.push_str(&format!("Link: {}\n", e.url));
+        }
+        if let Some(e) = &self.fixes {
+            out.push_str(&format!(
+                "Fixes: {} ({}). The work is done on its branch and pushed to it.\n",
+                e.label(),
+                e.url
+            ));
+        }
+        if let Some(since) = &self.since {
+            out.push_str(&format!(
+                "Reviewed before at {since}: review only what changed since \
+                 (`git diff {since}..HEAD`) and the comments that are new.\n"
+            ));
         }
         if let Some(a) = &self.author {
             out.push_str(&format!("Reported by: {a}\n"));
@@ -708,6 +758,25 @@ mod tests {
     }
 
     #[test]
+    fn a_reviewed_pull_request_moves_on_a_new_commit_or_comment() {
+        let mark = ReviewedMark {
+            head: "abc".into(),
+            comments: 3,
+            at: None,
+        };
+        assert!(!mark.moved("abc", 3), "nothing new");
+        assert!(mark.moved("def", 3), "a new commit");
+        assert!(mark.moved("abc", 4), "a new comment");
+        assert!(!mark.moved("", 3), "an unread head is no signal");
+        let a = ReviewedMark::rereview_key("pr:o/r#4", "def0123456789", 3);
+        assert_eq!(a, "pr:o/r#4@def012345678+3");
+        assert_ne!(
+            a,
+            ReviewedMark::rereview_key("pr:o/r#4", "def0123456789", 4)
+        );
+    }
+
+    #[test]
     fn untrusted_text_is_fenced_and_cannot_close_its_own_fence() {
         let r = Request {
             id: RequestId::numbered(1),
@@ -721,6 +790,8 @@ mod tests {
             labels: vec![],
             trust: Trust::Untrusted,
             line_hint: None,
+            fixes: None,
+            since: None,
             state: RequestState::Triaging,
             triage: None,
             confirmed: false,

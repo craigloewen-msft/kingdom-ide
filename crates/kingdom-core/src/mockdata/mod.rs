@@ -61,6 +61,11 @@ pub use fixtures::{fixture, fixture_names, fixtures, DEFAULT_FIXTURE};
 /// already says.
 pub type StarterPlansFn = fn(&[City]) -> Vec<Plan>;
 
+/// A fixture may provide work orders after its plans exist. The pair is
+/// written once, so ordinary records stay authoritative after the user pokes
+/// at the proving ground.
+pub type StarterItemsFn = fn(&[City], &[Plan]) -> Vec<crate::WorkItem>;
+
 /// A whole synthetic dev folder.
 #[derive(Debug, Clone)]
 pub struct FixtureSpec {
@@ -74,6 +79,8 @@ pub struct FixtureSpec {
     pub cities: Vec<CitySpec>,
     /// How this fixture's opening model is fabricated.
     pub starter_plans: StarterPlansFn,
+    /// How this fixture opens the production line.
+    pub starter_items: StarterItemsFn,
 }
 
 impl FixtureSpec {
@@ -84,11 +91,17 @@ impl FixtureSpec {
             seed,
             cities: Vec::new(),
             starter_plans: starter_plans::default_plans,
+            starter_items: starter_plans::default_items,
         }
     }
 
     pub fn starter_plans(mut self, starter_plans: StarterPlansFn) -> Self {
         self.starter_plans = starter_plans;
+        self
+    }
+
+    pub fn starter_items(mut self, starter_items: StarterItemsFn) -> Self {
+        self.starter_items = starter_items;
         self
     }
 

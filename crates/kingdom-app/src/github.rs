@@ -278,6 +278,135 @@ fn is_unprocessable(error: &str) -> bool {
 
 /// Whether GitHub refused the outcome because the pull request is the
 /// reviewer's own.
+/// Where a pull request stands on GitHub, as Ship reads it while it waits
+/// for a merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullState {
+    /// Merged, as this commit on that branch.
+    Merged { commit: String, into: String },
+    /// Closed without being merged.
+    Closed,
+    /// Still open: merging is waiting on something, such as its checks.
+    Open,
+}
+
+pub(crate) fn parse_pull_state(json: &str) -> Result<PullState, String> {
+    let v: Value = serde_json::from_str(json)
+        .map_err(|e| format!("gh answered with something unreadable: {e}"))?;
+    let base = v
+        .get("baseRefName")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    Ok(
+        match v.get("state").and_then(Value::as_str).unwrap_or_default() {
+            "MERGED" => PullState::Merged {
+                commit: v
+                    .get("mergeCommit")
+                    .and_then(|c| c.get("oid"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                into: base,
+            },
+            "CLOSED" => PullState::Closed,
+            _ => PullState::Open,
+        },
+    )
+}
+
+/// Pull request `number`'s head commit and how many comments and reviews it
+/// has: what a filed review is marked with, so a later change brings it back.
+pub async fn activity(city_root: &Path, number: u64) -> Result<(String, u64), String> {
+    let repository = repository(city_root).await?;
+    let json = gh(
+        city_root,
+        &[
+            "pr",
+            "view",
+            &number.to_string(),
+            "--repo",
+            &repository,
+            "--json",
+            "number,title,url,headRefOid,comments,reviews",
+        ],
+    )
+    .await?;
+    let row = parse_listed(&format!("[{json}]"))?
+        .pop()
+        .ok_or("gh answered, but not with a pull request.")?;
+    Ok((row.head, row.comments))
+}
+
+/// Reads whether pull request `number` is merged yet.
+pub async fn pull_state(city_root: &Path, number: u64) -> Result<PullState, String> {
+    let repository = repository(city_root).await?;
+    let json = gh(
+        city_root,
+        &[
+            "pr",
+            "view",
+            &number.to_string(),
+            "--repo",
+            &repository,
+            "--json",
+            "state,mergeCommit,baseRefName",
+        ],
+    )
+    .await?;
+    parse_pull_state(&json)
+}
+
+/// The `gh` commands that approve pull request `number` and ask GitHub to
+/// merge it: squashed, its branch deleted, and with `--auto` so a pull
+/// request still waiting on required checks merges the moment they pass
+/// rather than being refused.
+pub(crate) fn approve_and_merge_args(repository: &str, number: u64) -> [Vec<String>; 2] {
+    let n = number.to_string();
+    let base = |verb: &str| -> Vec<String> {
+        ["pr", verb, &n, "--repo", repository]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    };
+    let mut approve = base("review");
+    approve.push("--approve".into());
+    let mut merge = base("merge");
+    merge.extend(["--squash", "--delete-branch", "--auto"].map(String::from));
+    [approve, merge]
+}
+
+/// Approves pull request `number` and asks GitHub to merge it, with the
+/// user's own `gh`. Approval GitHub refuses because the pull request is his
+/// own is skipped rather than fatal: he may still merge it. Returns where it
+/// stands after.
+pub async fn approve_and_merge(city_root: &Path, number: u64) -> Result<PullState, String> {
+    let repository = repository(city_root).await?;
+    // Already done, by a Ship that was interrupted, or by hand on GitHub.
+    if let Ok(state @ (PullState::Merged { .. } | PullState::Closed)) =
+        pull_state(city_root, number).await
+    {
+        return Ok(state);
+    }
+    let [approve, merge] = approve_and_merge_args(&repository, number);
+    let approve: Vec<&str> = approve.iter().map(String::as_str).collect();
+    match gh(city_root, &approve).await {
+        Ok(_) => {}
+        Err(e) if is_own_pull_request(&e) => {}
+        Err(e) => return Err(format!("GitHub would not approve #{number}: {e}")),
+    }
+    let merge: Vec<&str> = merge.iter().map(String::as_str).collect();
+    if let Err(e) = gh(city_root, &merge).await {
+        // `--auto` is refused where the repository has auto-merge off; a plain
+        // merge is then the only way, and its own refusal is the answer.
+        let plain: Vec<&str> = merge.iter().copied().filter(|a| *a != "--auto").collect();
+        if let Err(e2) = gh(city_root, &plain).await {
+            return Err(format!("GitHub would not merge #{number}: {e2}\n({e})"));
+        }
+    }
+    pull_state(city_root, number).await
+}
+
 fn is_own_pull_request(error: &str) -> bool {
     error.to_lowercase().contains("your own pull request")
 }
@@ -347,6 +476,10 @@ pub struct Listed {
     pub author: String,
     pub labels: Vec<String>,
     pub url: String,
+    /// A pull request's head commit. Empty for an issue.
+    pub head: String,
+    /// How many comments and reviews a pull request has. Zero for an issue.
+    pub comments: u64,
 }
 
 /// How many issues or pull requests one poll asks for.
@@ -393,7 +526,7 @@ pub async fn review_requests(
         "--limit",
         MOST_POLLED,
         "--json",
-        "number,title,body,author,labels,url",
+        "number,title,body,author,labels,url,headRefOid,comments,reviews",
     ];
     if asked_of_me {
         args.extend(["--search", "review-requested:@me"]);
@@ -436,6 +569,16 @@ pub(crate) fn parse_listed(json: &str) -> Result<Vec<Listed>, String> {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string(),
+                head: v
+                    .get("headRefOid")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                comments: ["comments", "reviews"]
+                    .iter()
+                    .filter_map(|k| v.get(*k).and_then(Value::as_array))
+                    .map(|a| a.len() as u64)
+                    .sum(),
             })
         })
         .collect())
@@ -686,6 +829,59 @@ mod tests {
       {"title": "no number, so not a pull request"},
       {"number": 9, "title": "Older", "author": null, "reviewDecision": ""}
     ]"#;
+
+    #[test]
+    fn approving_and_merging_asks_for_a_squash_that_waits_for_checks() {
+        let [approve, merge] = approve_and_merge_args("o/r", 7);
+        assert_eq!(approve, ["pr", "review", "7", "--repo", "o/r", "--approve"]);
+        assert_eq!(
+            merge,
+            [
+                "pr",
+                "merge",
+                "7",
+                "--repo",
+                "o/r",
+                "--squash",
+                "--delete-branch",
+                "--auto"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pull_requests_state_is_read_with_its_merge_commit() {
+        let merged = parse_pull_state(
+            r#"{"state":"MERGED","mergeCommit":{"oid":"abc"},"baseRefName":"main"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            merged,
+            PullState::Merged {
+                commit: "abc".into(),
+                into: "main".into()
+            }
+        );
+        assert_eq!(
+            parse_pull_state(r#"{"state":"OPEN","mergeCommit":null}"#).unwrap(),
+            PullState::Open
+        );
+        assert_eq!(
+            parse_pull_state(r#"{"state":"CLOSED"}"#).unwrap(),
+            PullState::Closed
+        );
+    }
+
+    #[test]
+    fn a_listed_pull_request_carries_its_head_and_how_much_was_said() {
+        let rows = parse_listed(
+            r#"[{"number":3,"title":"t","url":"u","headRefOid":"h1",
+                 "comments":[{},{}],"reviews":[{}]}]"#,
+        )
+        .unwrap();
+        assert_eq!(rows[0].head, "h1");
+        assert_eq!(rows[0].comments, 3);
+    }
 
     #[test]
     fn a_discussion_is_read_with_every_reply() {

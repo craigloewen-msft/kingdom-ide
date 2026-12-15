@@ -12,11 +12,16 @@
 //! base moves. The floor shows who is waiting behind whom.
 
 use kingdom_core::flow::Event;
-use kingdom_core::{ItemState, LeaseMode, WorkItem};
+use kingdom_core::{ItemState, LeaseMode, Timestamp, WorkItem};
 
 /// Lands `item`'s work, or says why not. Always returns an event: shipping
 /// cannot leave an item without an answer.
 pub async fn ship(item: &WorkItem) -> Event {
+    // A pull request lands on GitHub, not here: no local merge queue to wait
+    // in, and nothing of the user's branch is touched until it has merged.
+    if let Some(number) = pull_request_to_merge(item) {
+        return ship_pull_request(item, number).await;
+    }
     let who = item.id.clone();
     let _held = match super::leases::acquire(
         &super::leases::merge_queue(item.project.as_str()),
@@ -148,4 +153,241 @@ fn commit_message(item: &WorkItem) -> String {
     let title = item.title.trim();
     let title = if title.is_empty() { "Update" } else { title };
     format!("{title}\n\nFactory-Order: {}", item.id)
+}
+
+/// The pull request Ship merges for `item`: the one it reviewed, or the one
+/// its work fixes.
+pub(crate) fn pull_request_to_merge(item: &WorkItem) -> Option<u64> {
+    item.fixes
+        .as_ref()
+        .or(item.external.as_ref().filter(|e| e.key.starts_with("pr:")))
+        .map(|e| e.number)
+}
+
+/// How often a merge waiting on GitHub is checked, and for how long.
+const MERGE_POLL: std::time::Duration = std::time::Duration::from_secs(30);
+const MERGE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(3 * 60 * 60);
+
+/// Ships a pull request: pushes a fix's work to its branch, approves it and
+/// asks GitHub to merge it with the user's `gh`, waits until it has, then
+/// brings the project's own base up to date. Each step that is already done
+/// -- a fix already pushed, a pull request already merged -- is skipped, so
+/// a retry picks up where a refusal left off.
+async fn ship_pull_request(item: &WorkItem, number: u64) -> Event {
+    use crate::github::PullState;
+    use crate::worktree::Finish;
+
+    let Some(run) = item.run.clone() else {
+        return Event::ShipRefused {
+            why: format!("{} has no run, so there is nothing to merge.", item.id),
+        };
+    };
+    let found = {
+        let Ok(kingdom) = crate::api::lock() else {
+            return Event::ShipRefused {
+                why: "The factory's records could not be read.".into(),
+            };
+        };
+        kingdom.plan(&run).and_then(|p| {
+            let city = kingdom.city(&p.city)?;
+            Some((
+                p.workspace.clone(),
+                std::path::Path::new(&kingdom.root).join(&city.path),
+                std::path::PathBuf::from(&kingdom.root),
+                p.status.is_settled(),
+            ))
+        })
+    };
+    let Some((workspace, city_root, root, settled)) = found else {
+        return Event::ShipRefused {
+            why: format!("{}'s run is no longer in the records.", item.id),
+        };
+    };
+    let pr = workspace
+        .mode
+        .fixing()
+        .or(workspace.mode.pull_request())
+        .cloned();
+    let id = &item.id;
+    let doing = |what: String| super::engine::note_doing(id, Some(what));
+
+    // 1. A fix goes to the pull request's branch first.
+    if item.fixes.is_some() && !settled {
+        if workspace.mode.fixing().is_none() {
+            return Event::ShipRefused {
+                why: format!(
+                    "{id} fixes #{number}, but its run was not cut on that pull request's \
+                     branch, so there is nowhere to push it."
+                ),
+            };
+        }
+        doing(format!("pushing the fix to #{number}"));
+        crate::terminal::shutdown(&run);
+        crate::namespaces::shutdown(&run);
+        super::engine::note_command_started(id, "ship: push to the pull request", "git push");
+        let pushed = crate::worktree::push_fix(&city_root, &workspace, &commit_message(item)).await;
+        super::engine::note_command_finished(
+            id,
+            Some(i32::from(!matches!(pushed, Ok(Finish::Settled(_))))),
+        );
+        match pushed {
+            Ok(Finish::Settled(outcome)) => {
+                let _ =
+                    crate::api::conclude(&run, &workspace, &root, None, Finish::Settled(outcome))
+                        .await;
+            }
+            Ok(Finish::Diverged(why)) => {
+                return Event::ShipNeedsRework {
+                    why,
+                    results: Vec::new(),
+                }
+            }
+            Ok(Finish::Refused(why)) => return Event::ShipRefused { why },
+            Err(e) => {
+                return Event::ShipRefused {
+                    why: format!("git failed while pushing to #{number}: {e}"),
+                }
+            }
+        }
+    }
+
+    // 2. Approve it and ask GitHub to merge it.
+    doing(format!("approving #{number} and asking GitHub to merge it"));
+    super::engine::note_command_started(
+        id,
+        "ship: approve and merge",
+        "gh pr review + gh pr merge",
+    );
+    let asked = crate::github::approve_and_merge(&city_root, number).await;
+    super::engine::note_command_finished(id, Some(i32::from(asked.is_err())));
+    let mut state = match asked {
+        Ok(state) => state,
+        Err(why) => return Event::ShipRefused { why },
+    };
+
+    // 3. Watch until it has merged: auto-merge waits on required checks.
+    let started = std::time::Instant::now();
+    while state == PullState::Open {
+        if started.elapsed() > MERGE_PATIENCE {
+            return Event::ShipRefused {
+                why: format!(
+                    "#{number} is approved and set to merge, but GitHub has not merged it \
+                     yet -- most likely its checks are still running or failed. Retry to \
+                     look again."
+                ),
+            };
+        }
+        doing(format!(
+            "waiting for GitHub to merge #{number} (its checks may be running)"
+        ));
+        tokio::time::sleep(MERGE_POLL).await;
+        if !super::engine::item(id).is_some_and(|i| i.state == ItemState::Running) {
+            return Event::ShipRefused {
+                why: "Stopped while waiting for the merge.".into(),
+            };
+        }
+        state = match crate::github::pull_state(&city_root, number).await {
+            Ok(s) => s,
+            // A gh hiccup is no answer; look again next time.
+            Err(_) => PullState::Open,
+        };
+    }
+    let (commit, into) = match state {
+        PullState::Merged { commit, into } => (commit, into),
+        _ => {
+            return Event::ShipRefused {
+                why: format!("#{number} was closed on GitHub without being merged."),
+            }
+        }
+    };
+
+    // 4. Locally: the review's checkout goes, and the base catches up.
+    if item.fixes.is_none() && !settled {
+        crate::terminal::shutdown(&run);
+        crate::namespaces::shutdown(&run);
+        let patch = crate::store::archive_patch(&root, &run);
+        if let Ok(finish) = crate::worktree::close_review(&city_root, &workspace, &patch).await {
+            let _ = crate::api::conclude(&run, &workspace, &root, None, finish).await;
+        }
+    }
+    let tidied = match &pr {
+        Some(pr) => crate::worktree::catch_up_after_merge(&city_root, &pr.remote, &into).await,
+        None => String::new(),
+    };
+    let _ = super::engine::amend(id, |i| {
+        let mut next = i.clone();
+        let note = format!("Merged #{number} on GitHub. {tidied}");
+        next.log(Timestamp::now(), kingdom_core::TrailKind::Note, note.trim());
+        Some(next)
+    });
+    if let Some(fixes) = &item.fixes {
+        note_on_review(item, fixes, number);
+    }
+    Event::Shipped { commit, into }
+}
+
+/// Tells the review a fix came from that the fix has merged.
+fn note_on_review(item: &WorkItem, fixes: &kingdom_core::External, number: u64) {
+    let reviews: Vec<_> = crate::api::lock()
+        .map(|k| {
+            k.items
+                .iter()
+                .filter(|i| i.project == item.project && i.id != item.id)
+                .filter(|i| {
+                    i.external.as_ref().is_some_and(|e| {
+                        e.key == fixes.key || e.key.starts_with(&format!("{}@", fixes.key))
+                    })
+                })
+                .map(|i| i.id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    for review in reviews {
+        let _ = super::engine::amend(&review, |i| {
+            let mut next = i.clone();
+            next.log(
+                Timestamp::now(),
+                kingdom_core::TrailKind::Note,
+                format!("{} fixed its findings, and #{number} merged.", item.id),
+            );
+            Some(next)
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pull_request_to_merge;
+    use kingdom_core::{CityId, External, Pipeline, WorkItem, WorkItemId};
+
+    fn ext(key: &str, n: u64) -> External {
+        External {
+            key: key.into(),
+            number: n,
+            url: String::new(),
+        }
+    }
+
+    #[test]
+    fn ship_merges_the_pull_request_a_review_or_a_fix_is_about() {
+        let mut i = WorkItem::new(
+            WorkItemId::new("WO-1"),
+            CityId::new("p"),
+            "r",
+            Pipeline::bug_fix(),
+            None,
+        );
+        assert_eq!(pull_request_to_merge(&i), None, "plain work lands locally");
+        i.external = Some(ext("issue:o/r#2", 2));
+        assert_eq!(
+            pull_request_to_merge(&i),
+            None,
+            "an issue is not merged on GitHub"
+        );
+        i.fixes = Some(ext("pr:o/r#7", 7));
+        assert_eq!(pull_request_to_merge(&i), Some(7));
+        i.fixes = None;
+        i.external = Some(ext("pr:o/r#9@abc+1", 9));
+        assert_eq!(pull_request_to_merge(&i), Some(9));
+    }
 }

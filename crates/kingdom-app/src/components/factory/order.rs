@@ -81,6 +81,12 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
                                 <span class="faint">"\u{b7}"</span>
                                 <a href=e.url.clone() target="_blank" rel="noopener">{e.label()}</a>
                             })}
+                            {i.fixes.clone().map(|e| view! {
+                                <span class="faint">"\u{b7}"</span>
+                                <a href=e.url.clone() target="_blank" rel="noopener">
+                                    {format!("Fixes {}", e.label())}
+                                </a>
+                            })}
                             <span class="faint">"\u{b7}"</span>
                             <span class="small muted">
                                 {match i.cost.usd_label() {
@@ -168,7 +174,8 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
             };
             let stoppable = matches!(i.state, ItemState::Running | ItemState::Queued);
             let stopped = matches!(i.state, ItemState::Stopped { .. });
-            let waiting = matches!(i.state, ItemState::Waiting(_));
+            // A pull request's review is judged from its findings packet.
+            let waiting = matches!(i.state, ItemState::Waiting(_)) && !is_pull_request_review(&i);
             let id_now = i.id.to_string();
             let for_remedy = StoredValue::new(i.clone());
             view! {
@@ -793,13 +800,19 @@ fn Packet(item: WorkItem) -> impl IntoView {
     }
 }
 
-/// A pull-request review waiting at QC: the findings, ready to file on GitHub
-/// or to turn into a fix. Filing, fixing or closing it is the user's verdict,
-/// so each also accepts the item.
+/// A pull-request review waiting at QC: the findings, and the four things
+/// the user can do with them. This is the item's whole verdict -- no
+/// Accept/Send back bar stands beside it (see [`is_pull_request_review`]).
+///
+/// - Fix these findings: a new request, through triage onto a line, tied to
+///   the pull request; this review closes.
+/// - File comments: posted on GitHub; this review closes, marked, and comes
+///   back by itself when the pull request moves on.
+/// - Open on GitHub.
+/// - Approve and merge: accepts the item, so Ship approves and merges it.
 #[component]
 fn ReviewPacket(item: Signal<String>, run: PlanId) -> impl IntoView {
     let state = expect_context::<KingdomState>();
-    let navigate = leptos_router::hooks::use_navigate();
     let run = StoredValue::new(run);
     let found = move || {
         state.kingdom.with(|k| {
@@ -811,54 +824,33 @@ fn ReviewPacket(item: Signal<String>, run: PlanId) -> impl IntoView {
             })
         })
     };
-
-    let accept = move || async move {
-        match crate::factory_api::qc_verdict(item.get_untracked(), Verdict::Accept).await {
-            Ok(i) => absorb(state, i),
-            Err(e) => state.error.set(Some(e.to_string())),
+    let done = move |r: Result<WorkItem, ServerFnError>| match r {
+        Ok(i) => {
+            state.error.set(None);
+            absorb(state, i);
         }
+        Err(e) => state.error.set(Some(e.to_string())),
     };
+
     let post = Action::new(
         move |(comments, event): &(Vec<ReviewComment>, ReviewEvent)| {
             let (comments, event) = (comments.clone(), *event);
             async move {
-                match crate::api::post_review_comments(run.get_value().to_string(), comments, event)
-                    .await
-                {
-                    Ok(_) => accept().await,
-                    Err(e) => state.error.set(Some(e.to_string())),
-                }
+                done(crate::factory_api::file_review(item.get_untracked(), comments, event).await)
             }
         },
     );
-    let close = Action::new(move |(): &()| accept());
-    let (stale, set_stale) = signal(false);
-    let refresh = Action::new(move |(): &()| async move {
-        match crate::api::refresh_discussion(run.get_value().to_string()).await {
-            Ok((plan, wants_draft)) => {
-                state.kingdom.update(|k| k.insert(plan));
-                set_stale.set(wants_draft);
-            }
-            Err(e) => state.error.set(Some(e.to_string())),
-        }
+    let fix = Action::new(move |(): &()| async move {
+        done(crate::factory_api::fix_findings(item.get_untracked()).await)
+    });
+    let merge = Action::new(move |(): &()| async move {
+        done(crate::factory_api::qc_verdict(item.get_untracked(), Verdict::Accept).await)
     });
     let discussion = Memo::new(move |_| {
         state.kingdom.with(|k| {
             k.plan(&run.get_value())
                 .map(|p| (p.pr_discussion.clone(), p.pr_discussion_new.clone()))
         })
-    });
-    let fix = Action::new(move |(): &()| {
-        let navigate = navigate.clone();
-        async move {
-            match crate::api::begin_fix(run.get_value().to_string()).await {
-                Ok(plan) => {
-                    accept().await;
-                    navigate(&format!("/plan/{}", plan.id), Default::default());
-                }
-                Err(e) => state.error.set(Some(e.to_string())),
-            }
-        }
     });
 
     move || {
@@ -876,23 +868,14 @@ fn ReviewPacket(item: Signal<String>, run: PlanId) -> impl IntoView {
                         on_post=Callback::new(move |(c, e)| {
                             post.dispatch((c, e));
                         })
-                        on_archive=Callback::new(move |()| {
-                            close.dispatch(());
+                        posting=post.pending()
+                        on_merge=Callback::new(move |()| {
+                            merge.dispatch(());
                         })
-                        posting=Signal::derive(move || post.pending().get() || close.pending().get())
+                        merging=merge.pending()
                         discussion=Signal::derive(move || discussion.get().and_then(|d| d.0))
                         new_ids=Signal::derive(move || discussion.get().map(|d| d.1).unwrap_or_default())
-                        on_refresh=Callback::new(move |()| {
-                            refresh.dispatch(());
-                        })
-                        refreshing=refresh.pending()
                     />
-                    <Show when=move || stale.get()>
-                        <div class="callout amber small">
-                            "The pull request moved since this review. Open its conversation to \
-                             have the findings revised before you file them."
-                        </div>
-                    </Show>
                     <a
                         class="small"
                         href=move || format!("/plan/{}", run.get_value())
@@ -903,6 +886,15 @@ fn ReviewPacket(item: Signal<String>, run: PlanId) -> impl IntoView {
             }
         })
     }
+}
+
+/// Whether `item` is a pull request's review waiting for the user at QC,
+/// whose findings packet carries its verdict -- so the generic verdict bar
+/// must not stand beside it.
+pub(crate) fn is_pull_request_review(item: &WorkItem) -> bool {
+    item.line.needs_pull_request()
+        && matches!(&item.state, ItemState::Waiting(g) if !g.before)
+        && item.stage_kind() == Some(kingdom_core::StageKind::Qc)
 }
 
 /// Whether the item waits at its line's Spec stage: what it brings is a plan,

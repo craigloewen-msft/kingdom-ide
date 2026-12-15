@@ -404,13 +404,9 @@ impl Pipeline {
 
     /// The one line a pull request takes. Triage routes it here, the Review
     /// station checks it out read-only and hands back findings, and QC always
-    /// stops for the user. From QC he decides what follows: post the comments
-    /// he picks, or fix the findings -- a build on the pull request's own
-    /// branch (`begin_fix`) that pushes one commit to it, never merges it.
-    ///
-    /// There is deliberately no separate "fix" line: a pull request is never
-    /// landed by the factory, so a Build ► Ship line over it would
-    /// ship to the wrong place, and nothing could feed it.
+    /// stops for the user. From QC he files comments, asks for a fix (a new
+    /// order on an ordinary line, tied to the pull request), or accepts --
+    /// and Ship approves and merges it on GitHub with his `gh`.
     pub fn pr_review() -> Self {
         let mut line = Self::built_in(
             "pr-review",
@@ -420,6 +416,7 @@ impl Pipeline {
                 Stage::of(StageKind::Triage),
                 Stage::of(StageKind::Review),
                 Stage::of(StageKind::Qc).gated(GatePolicy::Always),
+                Stage::of(StageKind::Ship),
             ],
         );
         line.autonomy = Autonomy(1);
@@ -1133,7 +1130,7 @@ signals = ["issue_reopened"]
     }
 
     #[test]
-    fn a_pull_request_has_one_line_and_it_never_ships() {
+    fn a_pull_request_has_one_line_and_it_ships_through_github() {
         let lines: Vec<_> = Pipeline::built_ins()
             .into_iter()
             .filter(|l| l.needs_pull_request())
@@ -1142,12 +1139,16 @@ signals = ["issue_reopened"]
         let pr = &lines[0];
         assert_eq!(pr.id, "pr-review");
         assert!(!pr.builds(), "it only reads; the fix is begun from QC");
-        assert!(pr.stages.iter().all(|s| s.kind != StageKind::Ship));
         let kinds: Vec<_> = pr.stages.iter().map(|s| s.kind).collect();
         assert_eq!(
             kinds,
-            [StageKind::Triage, StageKind::Review, StageKind::Qc],
-            "no spec to approve: the review runs, then the user sees it"
+            [
+                StageKind::Triage,
+                StageKind::Review,
+                StageKind::Qc,
+                StageKind::Ship
+            ],
+            "no spec to approve: the review runs, the user judges, accepting merges it"
         );
         assert!(pr.brief(StageKind::Review).contains("browser_test"));
         assert!(pr.brief(StageKind::Review).contains("submit_review"));

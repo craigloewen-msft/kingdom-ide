@@ -180,6 +180,18 @@ pub fn advance(
             next.log(at, TrailKind::Scrapped, format!("Scrapped: {reason}"));
         }
 
+        (ItemState::Waiting(gate), Event::Verdict(Verdict::Close { note })) if !gate.before => {
+            next.verdicts.push(QcVerdict {
+                at,
+                verdict: Verdict::Close { note: note.clone() },
+            });
+            next.pending_effect = None;
+            next.doubts.clear();
+            next.finished_at = at;
+            next.state = ItemState::Done { note: note.clone() };
+            next.log(at, TrailKind::Verdict, note.clone());
+        }
+
         (ItemState::Queued, Event::Dispatched) => {
             let stage = item.stage;
             let attempt = item.attempts + 1;
@@ -418,6 +430,11 @@ pub fn advance(
                 return Err(Refused("Splitting an order is not built yet.".into()));
             }
             Verdict::Scrap { .. } => unreachable!("handled above"),
+            Verdict::Close { .. } => {
+                return Err(Refused(
+                    "Only finished work at quality control can be closed.".into(),
+                ))
+            }
         },
 
         (ItemState::Waiting(_), Event::Verdict(verdict)) => match verdict {
@@ -469,6 +486,11 @@ pub fn advance(
                 return Err(Refused("Splitting an order is not built yet.".into()));
             }
             Verdict::Scrap { .. } => unreachable!("handled above"),
+            Verdict::Close { .. } => {
+                return Err(Refused(
+                    "Only finished work at quality control can be closed.".into(),
+                ))
+            }
         },
 
         (ItemState::Running, Event::Shipped { commit, into })
@@ -1500,12 +1522,40 @@ mod tests {
     }
 
     #[test]
-    fn a_review_line_finishes_done_rather_than_shipped() {
+    fn a_review_line_ships_on_accept_and_closes_without_shipping() {
         let i = item(Pipeline::pr_review(), 1);
         let i = go(&i, Event::Dispatched);
-        let i = go(&i, report(&i, ReportStatus::Done));
-        let i = go(&i, Event::Verdict(Verdict::Accept));
-        assert!(matches!(i.state, ItemState::Done { .. }));
+        let at_qc = go(&i, report(&i, ReportStatus::Done));
+        assert!(matches!(at_qc.state, ItemState::Waiting(_)));
+
+        // Accepting it is approving and merging it: on to Ship.
+        let i = go(&at_qc, Event::Verdict(Verdict::Accept));
+        assert_eq!(i.stage_kind(), Some(StageKind::Ship));
+
+        // Filing comments, or turning it into a fix, closes it there.
+        let i = go(
+            &at_qc,
+            Event::Verdict(Verdict::Close {
+                note: "Reviewed on GitHub.".into(),
+            }),
+        );
+        assert_eq!(
+            i.state,
+            ItemState::Done {
+                note: "Reviewed on GitHub.".into()
+            }
+        );
+        assert!(matches!(
+            i.verdicts.last().map(|v| &v.verdict),
+            Some(Verdict::Close { .. })
+        ));
+    }
+
+    #[test]
+    fn only_finished_work_at_qc_can_be_closed() {
+        let close = Event::Verdict(Verdict::Close { note: "x".into() });
+        let i = item(Pipeline::pr_review(), 1);
+        assert!(advance(&i, close.clone(), &Policy::default(), AT).is_err());
     }
 
     #[test]

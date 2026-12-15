@@ -225,6 +225,10 @@ pub struct Arrival {
     pub author: Option<String>,
     pub labels: Vec<String>,
     pub external: Option<External>,
+    /// The pull request the work is a fix for, if any.
+    pub fixes: Option<External>,
+    /// The head a pull request was last reviewed at, for a re-review.
+    pub since: Option<String>,
 }
 
 /// Records a new request for triage. `None` when it is already recorded --
@@ -265,6 +269,8 @@ pub fn receive(arrival: Arrival) -> Result<Option<Request>, String> {
             labels: arrival.labels,
             trust: arrival.trust,
             line_hint: arrival.line_hint,
+            fixes: arrival.fixes,
+            since: arrival.since,
             state: RequestState::Triaging,
             triage: None,
             confirmed: false,
@@ -294,8 +300,74 @@ pub fn order(project: &CityId, text: &str) -> Result<Request, String> {
         author: None,
         labels: Vec::new(),
         external: None,
+        fixes: None,
+        since: None,
     })?
     .ok_or_else(|| "That order is already recorded.".to_string())
+}
+
+/// The order that fixes what a review found on pull request `pr`. It goes
+/// through triage like any request and onto whichever line suits it, tied to
+/// the pull request so its run works on that branch and Ship pushes there.
+pub fn fix_findings(
+    project: &CityId,
+    pr: &External,
+    title: &str,
+    findings: &str,
+) -> Result<Request, String> {
+    let body = format!(
+        "Fix the findings of the review of {} ({}), on its own branch.\n\n{}",
+        pr.label(),
+        pr.url,
+        findings.trim()
+    );
+    // A retry -- the review did not close after this request was saved --
+    // finds the first request rather than filing a second fix.
+    let found = {
+        let k = lock().map_err(|e| e.to_string())?;
+        existing_fix(&k.requests, &k.items, project, &pr.key)
+    };
+    if let Some(found) = found {
+        return Ok(found);
+    }
+    receive(Arrival {
+        project: project.clone(),
+        source: "Review findings".into(),
+        kind: SourceKind::Manual,
+        trust: Trust::Trusted,
+        line_hint: None,
+        title: format!("Fix the review of {}: {}", pr.label(), title.trim()),
+        body,
+        author: None,
+        labels: Vec::new(),
+        external: None,
+        fixes: Some(pr.clone()),
+        since: None,
+    })?
+    .ok_or_else(|| "That fix is already recorded.".to_string())
+}
+
+/// The fix for pull request `key` in `project` that is still under way: in
+/// triage, or dispatched to an order that has not finished. A declined
+/// request, or one whose order has settled, leaves room for a new fix.
+pub(crate) fn existing_fix(
+    requests: &[Request],
+    items: &[WorkItem],
+    project: &CityId,
+    key: &str,
+) -> Option<Request> {
+    requests
+        .iter()
+        .filter(|r| &r.project == project && r.fixes.as_ref().is_some_and(|f| f.key == key))
+        .find(|r| match &r.state {
+            RequestState::Triaging | RequestState::Ready | RequestState::NeedsYou { .. } => true,
+            RequestState::Dispatched { item } => items
+                .iter()
+                .find(|i| &i.id == item)
+                .is_some_and(|i| !i.state.is_settled()),
+            RequestState::Duplicate { .. } | RequestState::Declined { .. } => false,
+        })
+        .cloned()
 }
 
 // ------------------------------------------------------------------- tick --
@@ -447,25 +519,66 @@ async fn poll_source(source: &SourceSpec, project: &CityId, path: &Path) -> Resu
     let (repository, listed) = listed;
     let mut arrived = 0;
     for l in listed {
+        let base = format!("{key}:{repository}#{}", l.number);
+        // A pull request the user has already reviewed comes back only when
+        // it has moved on, as a review of what changed.
+        let (external_key, since) = match reviewed_mark(project, &base) {
+            Some(mark) if mark.moved(&l.head, l.comments) => (
+                kingdom_core::ReviewedMark::rereview_key(&base, &l.head, l.comments),
+                Some(mark.head),
+            ),
+            Some(_) => continue,
+            None => (base, None),
+        };
+        let title = match &since {
+            Some(_) => format!("Re-review: {}", l.title),
+            None => l.title,
+        };
         let received = receive(Arrival {
             project: project.clone(),
             source: source.name.clone(),
             kind: source.kind,
             trust: source.trust(),
             line_hint: source.line().map(str::to_string),
-            title: l.title,
+            title,
             body: l.body,
             author: Some(l.author).filter(|a| !a.is_empty()),
             labels: l.labels,
             external: Some(External {
-                key: format!("{key}:{repository}#{}", l.number),
+                key: external_key,
                 number: l.number,
                 url: l.url,
             }),
+            fixes: None,
+            since,
         })?;
         arrived += usize::from(received.is_some());
     }
     Ok(arrived)
+}
+
+/// The latest review the user filed of the pull request keyed `base`, if he
+/// has filed one: what it looked like then.
+fn reviewed_mark(project: &CityId, base: &str) -> Option<kingdom_core::ReviewedMark> {
+    let k = lock().ok()?;
+    latest_mark(&k.items, project, base)
+}
+
+/// The mark of the newest item about `base` (or a re-review of it) -- `None`
+/// if the newest has none, since that one is still being reviewed.
+pub(crate) fn latest_mark(
+    items: &[WorkItem],
+    project: &CityId,
+    base: &str,
+) -> Option<kingdom_core::ReviewedMark> {
+    let reviewed_by = |key: &str| key == base || key.starts_with(&format!("{base}@"));
+    items
+        .iter()
+        .filter(|i| &i.project == project)
+        .filter(|i| i.external.as_ref().is_some_and(|e| reviewed_by(&e.key)))
+        .max_by_key(|i| i.id.number().unwrap_or(0))?
+        .reviewed
+        .clone()
 }
 
 // ----------------------------------------------------------------- triage --
@@ -739,6 +852,8 @@ pub fn dispatch(id: &RequestId, line: Option<&str>) -> Result<WorkItem, String> 
         item.risk_reasons = reasons;
         item.from_request = Some(request.id.clone());
         item.external = request.external.clone();
+        item.fixes = request.fixes.clone();
+        item.since = request.since.clone();
         // Text from a stranger steers this work: it gets a machine of its
         // own, with nothing of the user's it was not given.
         if untrusted_work {
@@ -802,4 +917,113 @@ pub fn retriage(id: &RequestId) -> Result<Request, String> {
     })?;
     engine::nudge();
     Ok(r)
+}
+
+#[cfg(test)]
+mod pr_tests {
+    use super::latest_mark;
+    use kingdom_core::{CityId, External, Pipeline, ReviewedMark, WorkItem, WorkItemId};
+
+    fn review(n: u64, key: &str, mark: Option<&str>) -> WorkItem {
+        let mut i = WorkItem::new(
+            WorkItemId::new(format!("WO-{n}")),
+            CityId::new("p"),
+            "r",
+            Pipeline::pr_review(),
+            None,
+        );
+        i.external = Some(External {
+            key: key.into(),
+            number: 4,
+            url: String::new(),
+        });
+        i.reviewed = mark.map(|h| ReviewedMark {
+            head: h.into(),
+            comments: 1,
+            at: None,
+        });
+        i
+    }
+
+    #[test]
+    fn a_retried_fix_finds_the_request_already_filed() {
+        let p = CityId::new("p");
+        let pr = External {
+            key: "pr:o/r#4".into(),
+            number: 4,
+            url: String::new(),
+        };
+        let mut first: kingdom_core::Request = serde_json::from_value(serde_json::json!({
+            "id": "RQ-1", "project": "p", "source": "Review findings", "kind": "manual",
+            "title": "Fix #4", "body": "", "trust": "trusted", "state": "Triaging"
+        }))
+        .unwrap();
+        first.fixes = Some(pr.clone());
+        let reqs = vec![first.clone()];
+        assert_eq!(
+            super::existing_fix(&reqs, &[], &p, &pr.key).map(|r| r.id),
+            Some(first.id.clone())
+        );
+        assert!(
+            super::existing_fix(&reqs, &[], &p, "pr:o/r#5").is_none(),
+            "another pull request"
+        );
+        assert!(
+            super::existing_fix(&reqs, &[], &CityId::new("q"), &pr.key).is_none(),
+            "another project"
+        );
+        let first_clone = first.clone();
+        let mut declined = first;
+        declined.state = kingdom_core::RequestState::Declined {
+            reason: "no".into(),
+        };
+        assert!(
+            super::existing_fix(&[declined], &[], &p, &pr.key).is_none(),
+            "declined fixes may be asked again"
+        );
+
+        // Dispatched: it blocks a second fix only while its order is live.
+        let mut order = review(9, "x", None);
+        order.state = kingdom_core::ItemState::Running;
+        let mut dispatched = first_clone;
+        dispatched.state = kingdom_core::RequestState::Dispatched {
+            item: order.id.clone(),
+        };
+        let reqs = [dispatched];
+        assert!(
+            super::existing_fix(&reqs, std::slice::from_ref(&order), &p, &pr.key).is_some(),
+            "a fix under way is the same fix"
+        );
+        order.state = kingdom_core::ItemState::Done {
+            note: "merged".into(),
+        };
+        assert!(
+            super::existing_fix(&reqs, &[order], &p, &pr.key).is_none(),
+            "a settled fix leaves room for a new one"
+        );
+    }
+
+    #[test]
+    fn the_newest_review_of_a_pull_request_decides_whether_it_comes_back() {
+        let p = CityId::new("p");
+        let base = "pr:o/r#4";
+        assert_eq!(latest_mark(&[], &p, base), None, "never reviewed");
+        let first = review(1, base, Some("a"));
+        assert_eq!(
+            latest_mark(std::slice::from_ref(&first), &p, base)
+                .unwrap()
+                .head,
+            "a"
+        );
+        // A re-review under way, not yet filed: nothing to raise again.
+        let again = review(2, &format!("{base}@b+2"), None);
+        assert_eq!(latest_mark(&[first.clone(), again], &p, base), None);
+        let filed = review(2, &format!("{base}@b+2"), Some("b"));
+        assert_eq!(latest_mark(&[first, filed], &p, base).unwrap().head, "b");
+        // Another pull request is not mistaken for this one.
+        assert_eq!(
+            latest_mark(&[review(3, "pr:o/r#40", Some("z"))], &p, base),
+            None
+        );
+    }
 }

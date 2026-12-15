@@ -223,9 +223,18 @@ impl ItemState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Verdict {
     Accept,
-    Rework { note: String },
+    Rework {
+        note: String,
+    },
     Split,
-    Scrap { reason: String },
+    Scrap {
+        reason: String,
+    },
+    /// Finished at QC with nothing to ship: a pull request's review the user
+    /// answered on GitHub, or turned into a fix that is its own order.
+    Close {
+        note: String,
+    },
 }
 
 impl Verdict {
@@ -235,6 +244,7 @@ impl Verdict {
             Verdict::Rework { .. } => "Sent back for rework",
             Verdict::Split => "Split",
             Verdict::Scrap { .. } => "Scrapped",
+            Verdict::Close { .. } => "Closed",
         }
     }
 }
@@ -575,6 +585,18 @@ pub struct WorkItem {
     /// The issue or pull request it is about, if any.
     #[serde(default)]
     pub external: Option<crate::intake::External>,
+    /// The pull request this item's work is a fix for. Its run is cut on the
+    /// pull request's branch, and Ship pushes there and merges it on GitHub.
+    #[serde(default)]
+    pub fixes: Option<crate::intake::External>,
+    /// For a pull request reviewed before: the head it was reviewed at, so
+    /// this review reads only what changed since.
+    #[serde(default)]
+    pub since: Option<String>,
+    /// Set when the user filed this review on GitHub: what the pull request
+    /// looked like then, so a later commit or comment brings it back.
+    #[serde(default)]
+    pub reviewed: Option<crate::intake::ReviewedMark>,
     /// Why its risk is what it is, in the user's words.
     #[serde(default)]
     pub risk_reasons: Vec<String>,
@@ -668,6 +690,9 @@ impl WorkItem {
             cost: Cost::default(),
             from_request: None,
             external: None,
+            fixes: None,
+            since: None,
+            reviewed: None,
             risk_reasons: Vec::new(),
             repro: None,
             repro_red: None,

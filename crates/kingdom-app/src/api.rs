@@ -296,7 +296,8 @@ pub fn open_fixture(name: &str) -> Result<Kingdom, String> {
         .canonicalize()
         .map_err(|e| format!("Could not resolve {}: {e}", root.display()))?;
 
-    assemble(&root, Some(spec.starter_plans)).map_err(|e| e.to_string())
+    assemble_with_items(&root, Some(spec.starter_plans), Some(spec.starter_items))
+        .map_err(|e| e.to_string())
 }
 
 /// Opens the kingdom the King last chose, if there is one on record.
@@ -377,6 +378,15 @@ pub(crate) fn assemble(
     root: &std::path::Path,
     starter_plans: Option<kingdom_core::mockdata::StarterPlansFn>,
 ) -> Result<Kingdom, ServerFnError> {
+    assemble_with_items(root, starter_plans, None)
+}
+
+#[cfg(feature = "ssr")]
+fn assemble_with_items(
+    root: &std::path::Path,
+    starter_plans: Option<kingdom_core::mockdata::StarterPlansFn>,
+    starter_items: Option<kingdom_core::mockdata::StarterItemsFn>,
+) -> Result<Kingdom, ServerFnError> {
     use crate::scan::scan_kingdom;
 
     let cities = scan_kingdom(root)
@@ -394,12 +404,23 @@ pub(crate) fn assemble(
     let recorded = crate::store::load(root);
     let seeding_starter_plans = recorded.is_empty();
     let starter_plans = starter_plans.unwrap_or(kingdom_core::sample::starter_plans);
-    let plans = seed_starter_plans(recorded, &cities, starter_plans);
+    let mut plans = seed_starter_plans(recorded, &cities, starter_plans);
+    // A fixture may gain a new scenario after it has already been opened.
+    // Bring only the missing plans in; a saved scenario (possibly edited by
+    // the user) remains authoritative and is never rewritten.
+    let fixture_plans = starter_plans(&cities);
+    let mut added_plans = false;
+    for plan in fixture_plans {
+        if !plans.iter().any(|existing| existing.id == plan.id) {
+            plans.push(plan);
+            added_plans = true;
+        }
+    }
 
     // A fabricated model is fabricated exactly once per kingdom. Written
     // immediately so the next open reads it back as ordinary history rather
     // than seating a second one over the top of the first.
-    if seeding_starter_plans && !plans.is_empty() {
+    if (seeding_starter_plans || added_plans) && !plans.is_empty() {
         if let Err(e) = crate::store::save_all(root, &plans) {
             leptos::logging::warn!("could not record the starter work orders: {e}");
         }
@@ -412,6 +433,17 @@ pub(crate) fn assemble(
         std::sync::atomic::Ordering::Relaxed,
     );
 
+    let mut items = crate::factory::store::load(root);
+    if let Some(starter_items) = starter_items {
+        for item in starter_items(&cities, &plans) {
+            if !items.iter().any(|existing| existing.id == item.id) {
+                crate::factory::store::save(root, &item)
+                    .map_err(|e| ServerFnError::new(format!("Could not seed a work order: {e}")))?;
+                items.push(item);
+            }
+        }
+    }
+
     let kingdom = Kingdom {
         name: root
             .file_name()
@@ -423,7 +455,7 @@ pub(crate) fn assemble(
         plans,
         sandbox: crate::mock::is_proving_ground(root),
         // Work items, like plans, are history disk cannot tell us again.
-        items: crate::factory::store::load(root),
+        items,
         requests: crate::factory::intake::load(root),
     };
 

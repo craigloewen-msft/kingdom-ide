@@ -57,6 +57,7 @@ fn kingdom_mirror() -> FixtureSpec {
         "Five projects, mixed stacks -- the everyday proving ground.",
         MIRROR_SEED,
     )
+    .starter_plans(super::starter_plans::default_plans_with_review)
     .cities([
         rust_city("orchard")
             .dir(

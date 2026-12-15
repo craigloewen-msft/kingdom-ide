@@ -39,8 +39,17 @@ pub fn ReviewReport(
     /// Files the checked, edited comments on GitHub with the chosen outcome,
     /// then closes the review.
     on_post: Callback<(Vec<ReviewComment>, ReviewEvent)>,
-    /// Closes the review without filing anything.
-    on_archive: Callback<()>,
+    /// Closes the review without filing anything. No "Archive" button when
+    /// absent: on a work order, closing is one of the four actions.
+    #[prop(optional)]
+    on_archive: Option<Callback<()>>,
+    /// Approves the pull request and has the line merge it on GitHub. Shown
+    /// only on a work order waiting at quality control.
+    #[prop(optional)]
+    on_merge: Option<Callback<()>>,
+    /// True while that is being asked.
+    #[prop(optional, into)]
+    merging: Signal<bool>,
     /// True while comments are being filed or the review closed.
     #[prop(into)]
     posting: Signal<bool>,
@@ -51,8 +60,11 @@ pub fn ReviewReport(
     #[prop(into)]
     new_ids: Signal<Vec<String>>,
     /// Reads the thread again and, if anything moved, has the court re-review.
-    on_refresh: Callback<()>,
-    #[prop(into)] refreshing: Signal<bool>,
+    /// Absent on a work order, where intake brings a moved pull request back
+    /// by itself.
+    #[prop(optional)]
+    on_refresh: Option<Callback<()>>,
+    #[prop(optional, into)] refreshing: Signal<bool>,
 ) -> impl IntoView {
     // The comment editor. Seeded once per card: a revised review is a new
     // card, so edits never outlive the findings they were made against.
@@ -150,15 +162,17 @@ pub fn ReviewReport(
                         >
                             "File comments"
                         </button>
-                        <button
-                            class="report-refresh"
-                            title="Read the pull request's comments, threads and commits again. If \
-                                   anything is new, the agent re-evaluates and revises its review."
-                            disabled=move || refreshing.get()
-                            on:click=move |_| on_refresh.run(())
-                        >
-                            {move || if refreshing.get() { "Reading\u{2026}" } else { "Fetch latest comments" }}
-                        </button>
+                        {on_refresh.map(|refresh| view! {
+                            <button
+                                class="report-refresh"
+                                title="Read the pull request's comments, threads and commits again. If \
+                                       anything is new, the agent re-evaluates and revises its review."
+                                disabled=move || refreshing.get()
+                                on:click=move |_| refresh.run(())
+                            >
+                                {move || if refreshing.get() { "Reading\u{2026}" } else { "Fetch latest comments" }}
+                            </button>
+                        })}
                         <a
                             class="report-open"
                             href=url.clone()
@@ -168,10 +182,23 @@ pub fn ReviewReport(
                         >
                             {format!("Open #{number} on GitHub \u{2197}")}
                         </a>
-                        <span class="proposal-hint">
-                            "Nothing has been posted to GitHub. Ask about any of it below, have \
-                             the agent fix it, file its comments, or close the review with Done."
-                        </span>
+                        {on_merge.map(|merge| view! {
+                            <button
+                                class="report-merge"
+                                title="Approve the pull request on GitHub and ship it: GitHub merges it \
+                                       (once its checks pass), and your local base is brought up to date."
+                                disabled=move || merging.get()
+                                on:click=move |_| merge.run(())
+                            >
+                                {move || if merging.get() { "Approving\u{2026}" } else { "Approve and merge" }}
+                            </button>
+                        })}
+                        {on_merge.is_none().then(|| view! {
+                            <span class="proposal-hint">
+                                "Nothing has been posted to GitHub. Ask about any of it below, have \
+                                 the agent fix it, file its comments, or close the review with Done."
+                            </span>
+                        })}
                     </div>
                 }
             >
@@ -231,14 +258,16 @@ pub fn ReviewReport(
                                 post_label(outcome.get(), count())
                             }}
                         </button>
-                        <button
-                            class="report-archive"
-                            title="Post nothing and archive this review"
-                            disabled=move || posting.get()
-                            on:click=move |_| on_archive.run(())
-                        >
-                            "Archive"
-                        </button>
+                        {on_archive.map(|archive| view! {
+                            <button
+                                class="report-archive"
+                                title="Post nothing and archive this review"
+                                disabled=move || posting.get()
+                                on:click=move |_| archive.run(())
+                            >
+                                "Archive"
+                            </button>
+                        })}
                         <button
                             class="report-back"
                             disabled=move || posting.get()

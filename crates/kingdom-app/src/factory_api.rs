@@ -87,6 +87,115 @@ pub async fn qc_verdict(id: String, verdict: Verdict) -> Result<WorkItem, Server
     .map_err(fail)
 }
 
+/// "Fix these findings" on a pull request's review: the findings become a
+/// request that triage routes onto an ordinary line, tied to the pull
+/// request, and the review closes pointing at it. Returns the review.
+#[server(FixFindings, "/api")]
+pub async fn fix_findings(id: String) -> Result<WorkItem, ServerFnError> {
+    let id = kingdom_core::WorkItemId::new(id);
+    let (item, findings) = review_and_findings(&id)?;
+    let pr = item
+        .external
+        .clone()
+        .filter(|e| e.key.starts_with("pr:"))
+        .ok_or_else(|| fail("Only a pull request's review has findings to fix."))?;
+    // The base key, so a fix of a re-review is still tied to the pull request.
+    let pr = kingdom_core::External {
+        key: pr.key.split('@').next().unwrap_or(&pr.key).to_string(),
+        ..pr
+    };
+    let body = format!("{}\n\n{}", findings.title.trim(), findings.body.trim());
+    let request = crate::factory::intake::fix_findings(&item.project, &pr, &item.title, &body)
+        .map_err(fail)?;
+    crate::factory::engine::apply(
+        &id,
+        kingdom_core::flow::Event::Verdict(Verdict::Close {
+            note: format!(
+                "Fix requested as {}: it goes through triage onto a line, and ships to {}.",
+                request.id.as_str(),
+                pr.label()
+            ),
+        }),
+    )
+    .map_err(fail)
+}
+
+/// "File comments" on a pull request's review: files them on GitHub, marks
+/// the review with what the pull request looked like, and closes it. A new
+/// commit or comment after this brings it back through intake as a
+/// re-review. Returns the review.
+#[server(FileReview, "/api")]
+pub async fn file_review(
+    id: String,
+    comments: Vec<kingdom_core::ReviewComment>,
+    event: kingdom_core::ReviewEvent,
+) -> Result<WorkItem, ServerFnError> {
+    let id = kingdom_core::WorkItemId::new(id);
+    let (item, _) = review_and_findings(&id)?;
+    let run = item
+        .run
+        .clone()
+        .ok_or_else(|| fail("This review has no run."))?;
+    let url = crate::api::post_review_comments(run.to_string(), comments, event).await?;
+    let number = item.external.as_ref().map(|e| e.number).unwrap_or(0);
+    let root = project_root(&item.project)?;
+    // What it looks like now, counting what was just filed. If GitHub cannot
+    // be read, the review's own head stands in, and the next poll's count is
+    // then "new" -- one extra re-review, rather than a missed one.
+    let (head, count) = match crate::github::activity(&root, number).await {
+        Ok(a) => a,
+        Err(_) => {
+            let head = crate::api::lock()?
+                .plan(&run)
+                .and_then(|p| {
+                    p.workspace
+                        .mode
+                        .pull_request()
+                        .map(|pr| pr.head_sha.clone())
+                })
+                .unwrap_or_default();
+            (head, 0)
+        }
+    };
+    crate::factory::engine::amend(&id, |i| {
+        let mut next = i.clone();
+        next.reviewed = Some(kingdom_core::ReviewedMark {
+            head,
+            comments: count,
+            at: kingdom_core::Timestamp::now(),
+        });
+        Some(next)
+    })
+    .map_err(fail)?;
+    crate::factory::engine::apply(
+        &id,
+        kingdom_core::flow::Event::Verdict(Verdict::Close {
+            note: format!(
+                "Reviewed on GitHub: {url}. A new commit or comment brings it back for a re-review."
+            ),
+        }),
+    )
+    .map_err(fail)
+}
+
+/// A pull request's review item waiting at QC, and its findings.
+#[cfg(feature = "ssr")]
+fn review_and_findings(
+    id: &kingdom_core::WorkItemId,
+) -> Result<(WorkItem, kingdom_core::PullRequestReview), ServerFnError> {
+    let item = crate::factory::engine::item(id)
+        .ok_or_else(|| fail("That work order is not in this factory."))?;
+    if !matches!(item.state, kingdom_core::ItemState::Waiting(_)) {
+        return Err(fail(format!("{id} is not waiting for your judgement.")));
+    }
+    let findings = item
+        .run
+        .as_ref()
+        .and_then(|r| crate::api::lock().ok()?.plan(r)?.pr_review.clone())
+        .ok_or_else(|| fail("This review has no findings yet."))?;
+    Ok((item, findings))
+}
+
 /// Moves an item in the queue, and returns every item, as the queue now stands.
 #[server(MoveInQueue, "/api")]
 pub async fn move_in_queue(

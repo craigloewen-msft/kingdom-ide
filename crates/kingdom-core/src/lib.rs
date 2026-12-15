@@ -50,8 +50,8 @@ pub use discussion::{
 };
 pub use ids::*;
 pub use intake::{
-    Decision, External, IntakeOverview, Request, RequestId, RequestState, SourceCard, SourceKind,
-    SourceSpec, SourcesFile, TriageReport, Trust,
+    Decision, External, IntakeOverview, Request, RequestId, RequestState, ReviewedMark, SourceCard,
+    SourceKind, SourceSpec, SourcesFile, TriageReport, Trust,
 };
 pub use lease::{Grant, Held, LeaseBook, LeaseMode, Leased};
 pub use metrics::Metrics;

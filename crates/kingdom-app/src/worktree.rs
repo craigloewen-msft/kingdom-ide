@@ -1049,6 +1049,45 @@ fn exclude_worktree_dir(city_root: &Path) {
 }
 
 /// Runs one git command in a repository, returning its stdout.
+/// After GitHub merged a pull request into `base`: fetches `remote`, and
+/// fast-forwards the project's own `base` when it is the branch checked out,
+/// has no local changes and can move forward without a merge. Anything else
+/// is left exactly as it was, and said. Returns what was done, for the record.
+pub async fn catch_up_after_merge(city_root: &Path, remote: &str, base: &str) -> String {
+    if let Err(e) = git(city_root, &["fetch", "--no-tags", remote, base]).await {
+        return format!("Could not fetch {remote}/{base} afterwards: {e}");
+    }
+    let upstream = format!("{remote}/{base}");
+    let on = git(city_root, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .await
+        .map(|b| b.trim().to_string())
+        .unwrap_or_default();
+    if on != base {
+        return format!(
+            "Fetched {upstream}; {base} is not checked out here, so it was left alone."
+        );
+    }
+    let dirty = git(
+        city_root,
+        &["status", "--porcelain", "--untracked-files=no"],
+    )
+    .await
+    .map(|s| !s.trim().is_empty())
+    .unwrap_or(true);
+    if dirty {
+        return format!("Fetched {upstream}; {base} has local changes, so it was not moved.");
+    }
+    if !is_ancestor(city_root, "HEAD", &upstream).await {
+        return format!(
+            "Fetched {upstream}; {base} has commits of its own, so it was not fast-forwarded."
+        );
+    }
+    match git(city_root, &["merge", "--ff-only", &upstream]).await {
+        Ok(_) => format!("Fast-forwarded {base} to {upstream}."),
+        Err(e) => format!("Fetched {upstream}; fast-forwarding {base} failed: {e}"),
+    }
+}
+
 async fn git(cwd: &Path, args: &[&str]) -> Result<String, WorktreeError> {
     let output = tokio::process::Command::new("git")
         .args(args)

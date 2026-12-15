@@ -55,9 +55,20 @@ async fn open(item: &WorkItem) -> Result<PlanId, String> {
     }
 
     let id = PlanId::new(format!("plan-{}", crate::api::next_plan_number()));
-    let mut plan = match pull_request_of(item) {
-        Some(number) => open_on_pull_request(&id, item, &city_root, number, &choice).await?,
-        None => {
+    let mut plan = match (pull_request_of(item), &item.fixes) {
+        (Some(number), _) => open_on_pull_request(&id, item, &city_root, number, &choice).await?,
+        (None, Some(pr)) => {
+            let workspace = fix_workspace(&city_root, pr.number).await?;
+            Plan::opened(
+                id.clone(),
+                item.project.clone(),
+                &item.request,
+                &choice,
+                workspace,
+                isolation,
+            )
+        }
+        (None, None) => {
             let workspace = crate::worktree::prepare(
                 &city_root,
                 &WorkspaceMode::default(),
@@ -81,6 +92,22 @@ async fn open(item: &WorkItem) -> Result<PlanId, String> {
 
     super::engine::set_run(&item.id, &id)?;
     Ok(id)
+}
+
+/// A checkout of pull request `number`'s own branch, for an item that fixes
+/// it: read fresh from GitHub, refused up front if it could never be pushed.
+async fn fix_workspace(
+    city_root: &std::path::Path,
+    number: u64,
+) -> Result<kingdom_core::Workspace, String> {
+    let (pull, remote) = crate::github::view(city_root, number).await?;
+    let pr = kingdom_core::PullRequestRef::of(&pull, remote);
+    if let Some(why) = pr.unpushable() {
+        return Err(why);
+    }
+    crate::worktree::prepare(city_root, &WorkspaceMode::PullRequestFix(pr), "")
+        .await
+        .map_err(|e| format!("Could not check out #{number}'s branch: {e}"))
 }
 
 /// The pull request an item is about, if it is about one.
