@@ -661,16 +661,24 @@ fn Packet(item: WorkItem) -> impl IntoView {
     let reasons = item.risk_reasons.clone();
     let external = item.external.clone();
     let id_signal = Signal::derive(move || id.clone());
-    let has_review = item.run.clone().is_some_and(|run| {
-        state
-            .kingdom
-            .with(|k| k.plan(&run).is_some_and(|p| p.pr_review.is_some()))
+    // Tracked, not read once: the item can arrive before its plan does (a
+    // fresh load), and the card must appear when the findings land -- the
+    // verdict bar above already hides on them (WO-152). A bool, so the card is
+    // not rebuilt on unrelated changes to the folder.
+    let run = item.run.clone();
+    let has_review = Memo::new(move |_| {
+        run.as_ref().is_some_and(|run| {
+            state
+                .kingdom
+                .with(|k| k.plan(run).is_some_and(|p| p.pr_review.is_some()))
+        })
     });
-    let reviewed = item.run.clone().filter(|_| has_review);
     // Once the verdict is given the item leaves QC: retire the buttons and
     // say where it went, rather than offer actions it can no longer take.
-    let settled = has_review && !is_pull_request_review(&item);
-    let reviewed = reviewed.filter(|_| !settled);
+    let at_qc = is_pull_request_review(&item);
+    let settled = move || has_review.get() && !at_qc;
+    let run = item.run.clone();
+    let reviewed = move || run.clone().filter(|_| has_review.get() && at_qc);
     let settled_note = match &item.state {
         ItemState::Shipped { .. } => "Approved and merged.",
         ItemState::Done { .. } => "This review is finished.",
@@ -710,8 +718,10 @@ fn Packet(item: WorkItem) -> impl IntoView {
                         </section>
                     }
                 })}
-            {reviewed.map(|run| view! { <ReviewPacket item=id_signal run=run/> })}
-            {settled.then(|| view! { <p class="muted small review-settled">{settled_note}</p> })}
+            {move || reviewed().map(|run| view! { <ReviewPacket item=id_signal run=run/> })}
+            {move || {
+                settled().then(|| view! { <p class="muted small review-settled">{settled_note}</p> })
+            }}
             <dl class="kv">
                 <dt>"Risk"</dt>
                 <dd>
@@ -974,7 +984,7 @@ mod packet_tests {
         // The packet's review card must be gated on the item's state, so the
         // accepted item above shows no buttons.
         let src = include_str!("order.rs");
-        let start = src.find("let reviewed = item.run").unwrap();
+        let start = src.find("let has_review = Memo::new").unwrap();
         let packet = &src[start..start + src[start..].find("view! {").unwrap()];
         assert!(
             packet.contains("is_pull_request_review"),
@@ -995,6 +1005,20 @@ mod packet_tests {
         assert!(
             body.contains("let found = Memo::new"),
             "ReviewPacket rebuilds the review card (closing File comments) on any change to the folder"
+        );
+    }
+
+    /// WO-152: `Packet` must notice the plan's findings arriving after the item
+    /// did. A one-shot `state.kingdom.with(..)` in the body leaves an item that
+    /// sits idle at QC with neither the review card nor the verdict bar.
+    #[test]
+    fn packet_review_reacts_to_plan_loading() {
+        let src = include_str!("order.rs");
+        let start = src.find("fn Packet(").unwrap();
+        let body = &src[start..start + src[start..].find("let settled_note").unwrap()];
+        assert!(
+            body.contains("let has_review = Memo::new"),
+            "Packet decides once whether there is a review, so the card never appears when the plan loads late"
         );
     }
 
