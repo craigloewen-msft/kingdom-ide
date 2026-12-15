@@ -975,3 +975,83 @@ fn overruling_a_repeat_covers_every_request_triage_named() {
     r.state = RequestState::Ready;
     assert!(super::intake::claimed_repeats(&r).is_empty());
 }
+
+/// WO-138: a pull request's review that reports its stage done without ever
+/// calling `submit_review` reaches QC with no findings, where the order page
+/// hides the verdict bar for the (empty) findings packet and the user is left
+/// with no action at all. Such a report must be refused.
+#[tokio::test]
+async fn a_pull_request_review_cannot_report_done_without_findings() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let run = kingdom_core::PlanId::new("plan-review");
+    let mut item = WorkItem::new(
+        WorkItemId::numbered(138),
+        CityId::new("c1"),
+        "Closing note part 1",
+        Pipeline::pr_review(),
+        None,
+    );
+    item.stage = 1;
+    item.run = Some(run.clone());
+    item.pending_effect = Some(kingdom_core::Effect::StartRun {
+        stage: 1,
+        attempt: 1,
+    });
+    let mut plan = kingdom_core::Plan::opened(
+        run.clone(),
+        CityId::new("c1"),
+        "Review PR #22",
+        &kingdom_core::ModelChoice::new("mock", None),
+        kingdom_core::Workspace::in_place(floor.project.to_string_lossy()),
+        kingdom_core::Isolation::Shared,
+    );
+    plan.workspace.mode = kingdom_core::WorkspaceMode::PullRequest(kingdom_core::PullRequestRef {
+        number: 22,
+        title: "Closing note part 1".into(),
+        url: "https://github.com/acme/testburg/pull/22".into(),
+        base: "main".into(),
+        head: "author".into(),
+        head_sha: "abc".into(),
+        remote: "origin".into(),
+        from_fork: false,
+        head_repository: None,
+        maintainer_can_modify: true,
+    });
+    plan.permissions = kingdom_core::Permissions::Review;
+    plan.managed_by = Some(item.id.clone());
+    {
+        let mut k = lock().unwrap();
+        k.items.push(item.clone());
+        k.insert(plan);
+    }
+
+    let report = || crate::tools::report_stage::Report {
+        attempt: 1,
+        status: ReportStatus::Done,
+        summary: "Looks fine".into(),
+        evidence: vec![],
+        repro: None,
+        fixes: vec![],
+    };
+    let refused = engine::accept_report(&run, report());
+    assert!(
+        refused.as_ref().is_err_and(|e| e.contains("submit_review")),
+        "a review with no findings filed must be told to call submit_review: {refused:?}"
+    );
+    assert!(engine::item(&item.id).unwrap().report.is_none());
+
+    lock()
+        .unwrap()
+        .plans
+        .iter_mut()
+        .find(|p| p.id == run)
+        .unwrap()
+        .submit_review(
+            "Findings",
+            "body",
+            kingdom_core::Recommendation::Merge,
+            vec![],
+        );
+    assert_eq!(engine::accept_report(&run, report()), Ok(()));
+}

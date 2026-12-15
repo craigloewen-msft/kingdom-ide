@@ -397,6 +397,7 @@ pub async fn fix_line(project: &CityId, pr: &External, title: &str, findings: &s
         trust: Trust::Trusted,
         line_hint: None,
         fixes: Some(pr.clone()),
+        not_duplicate_of: Vec::new(),
         since: None,
         state: RequestState::Triaging,
         triage: None,

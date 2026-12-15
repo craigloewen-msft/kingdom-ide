@@ -837,7 +837,8 @@ pub const PR_REVIEW_BRIEF: &str =
      that claim: build and run it, and if anything a browser can show changed, walk that \
      workflow with `browser_test`; otherwise exercise it however it can be run, and run its \
      tests. Then read the code for bugs, risks and missing tests. File your findings and \
-     suggested comments with `submit_review`: the user reviews them at quality control. \
+     suggested comments with `submit_review` before you report the stage done: the user \
+     reviews them at quality control. \
      Nothing is sent back to be fixed from here.";
 
 #[cfg(test)]

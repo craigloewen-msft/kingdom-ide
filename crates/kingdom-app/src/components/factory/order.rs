@@ -175,7 +175,14 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
             let stoppable = matches!(i.state, ItemState::Running | ItemState::Queued);
             let stopped = matches!(i.state, ItemState::Stopped { .. });
             // A pull request's review is judged from its findings packet.
-            let waiting = matches!(i.state, ItemState::Waiting(_)) && !is_pull_request_review(&i);
+            // Without findings there is no packet, so the bar stands in for it.
+            let has_findings = i.run.as_ref().is_some_and(|r| {
+                state
+                    .kingdom
+                    .with(|k| k.plan(r).is_some_and(|p| p.pr_review.is_some()))
+            });
+            let waiting = matches!(i.state, ItemState::Waiting(_))
+                && !(is_pull_request_review(&i) && has_findings);
             let id_now = i.id.to_string();
             let for_remedy = StoredValue::new(i.clone());
             view! {

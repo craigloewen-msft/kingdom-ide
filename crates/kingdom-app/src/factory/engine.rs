@@ -829,6 +829,9 @@ pub fn accept_report(
         };
         path.join(crate::tools::propose_plan::DRAFT)
     });
+    let findings_missing = k
+        .plan(run)
+        .is_some_and(|p| p.is_review() && p.pr_review.is_none());
     let item = k
         .items
         .iter_mut()
@@ -855,6 +858,18 @@ pub fn accept_report(
         // The first report stands; saying it again is harmless, and refusing
         // would only keep the turn going.
         return Ok(());
+    }
+    // A pull request's review is judged at QC from its findings; without them
+    // the user would be handed nothing to act on.
+    if item.line.stages.get(stage).map(|s| s.kind) == Some(StageKind::Review)
+        && matches!(report.status, kingdom_core::ReportStatus::Done)
+        && findings_missing
+    {
+        return Err(
+            "This review has no findings filed yet. Call `submit_review` with your findings \
+             first, then report the stage done."
+                .into(),
+        );
     }
     if item.line.stages.get(stage).map(|s| s.kind) == Some(StageKind::Spec) {
         let written = draft
