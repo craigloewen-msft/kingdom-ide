@@ -661,11 +661,23 @@ fn Packet(item: WorkItem) -> impl IntoView {
     let reasons = item.risk_reasons.clone();
     let external = item.external.clone();
     let id_signal = Signal::derive(move || id.clone());
-    let reviewed = item.run.clone().filter(|run| {
+    let has_review = item.run.clone().is_some_and(|run| {
         state
             .kingdom
-            .with(|k| k.plan(run).is_some_and(|p| p.pr_review.is_some()))
+            .with(|k| k.plan(&run).is_some_and(|p| p.pr_review.is_some()))
     });
+    let reviewed = item.run.clone().filter(|_| has_review);
+    // Once the verdict is given the item leaves QC: retire the buttons and
+    // say where it went, rather than offer actions it can no longer take.
+    let settled = has_review && !is_pull_request_review(&item);
+    let reviewed = reviewed.filter(|_| !settled);
+    let settled_note = match &item.state {
+        ItemState::Shipped { .. } => "Approved and merged.",
+        ItemState::Done { .. } => "This review is finished.",
+        ItemState::Stopped { .. } => "Approved, but the merge stopped \u{2014} see above.",
+        ItemState::Scrapped { .. } => "This review was closed.",
+        _ => "Approved \u{2014} on the line to merge. Nothing more is needed from you here.",
+    };
 
     view! {
         <div class="card packet">
@@ -699,6 +711,7 @@ fn Packet(item: WorkItem) -> impl IntoView {
                     }
                 })}
             {reviewed.map(|run| view! { <ReviewPacket item=id_signal run=run/> })}
+            {settled.then(|| view! { <p class="muted small review-settled">{settled_note}</p> })}
             <dl class="kv">
                 <dt>"Risk"</dt>
                 <dd>
@@ -927,6 +940,47 @@ fn packet_heading(item: &WorkItem, before: bool) -> &'static str {
 mod packet_tests {
     use super::*;
     use kingdom_core::{CityId, Pipeline, StageKind};
+
+    /// WO-142: once "Approve and merge" moves a pull-request review off QC,
+    /// its findings card must stop offering the verdict buttons. The item
+    /// after Accept is no longer a review awaiting the user, and `Packet`
+    /// must gate the actions on that rather than on the plan having a review.
+    #[test]
+    fn approving_a_review_retires_its_verdict_buttons() {
+        let line = Pipeline::pr_review();
+        let qc = line
+            .stages
+            .iter()
+            .position(|s| s.kind == StageKind::Qc)
+            .unwrap();
+        let mut i = WorkItem::new(
+            WorkItemId::numbered(1),
+            CityId::new("web"),
+            "Review #7",
+            line,
+            None,
+        );
+        i.stage = qc;
+        i.state = ItemState::Waiting(Default::default());
+        assert!(is_pull_request_review(&i), "setup: waiting at QC");
+        let after = kingdom_core::flow::advance(
+            &i,
+            kingdom_core::flow::Event::Verdict(kingdom_core::Verdict::Accept),
+            None,
+        )
+        .unwrap();
+        assert!(!is_pull_request_review(&after), "accepted item still at QC");
+
+        // The packet's review card must be gated on the item's state, so the
+        // accepted item above shows no buttons.
+        let src = include_str!("order.rs");
+        let start = src.find("let reviewed = item.run").unwrap();
+        let packet = &src[start..start + src[start..].find("view! {").unwrap()];
+        assert!(
+            packet.contains("is_pull_request_review"),
+            "Packet shows the review's verdict buttons whatever the item's state"
+        );
+    }
 
     /// WO-55: a spec waiting at Quality control must say it is the plan to
     /// approve, not read like finished work.
