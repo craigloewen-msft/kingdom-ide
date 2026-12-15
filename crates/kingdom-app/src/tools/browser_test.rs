@@ -90,6 +90,7 @@ impl Tool for BrowserTest {
         let tester = crate::llm::catalogue::browser_tester_id(
             &catalogue.options,
             crate::profile::browser_model().as_deref(),
+            &caller_model(shop),
         );
 
         let tasks = match tests(&input, tester.as_deref()) {
@@ -116,6 +117,14 @@ impl Tool for BrowserTest {
             Err(why) => Refusal::Refused(why).into(),
         }
     }
+}
+
+/// The model the calling plan runs on, or empty if it cannot be read.
+fn caller_model(shop: &Sandbox) -> String {
+    crate::api::lock()
+        .ok()
+        .and_then(|k| k.plan(shop.plan()).map(|p| p.model.clone()))
+        .unwrap_or_default()
 }
 
 /// Reads the call into errands for `tester`, or says what was wrong.
@@ -221,7 +230,8 @@ mod tests {
             model("copilot/claude-opus-4.5"),
             model("copilot/claude-haiku-4.5"),
         ];
-        let tester = crate::llm::catalogue::browser_tester_id(&offered, None);
+        let tester =
+            crate::llm::catalogue::browser_tester_id(&offered, None, "copilot/claude-opus-4.5");
         assert_eq!(tester.as_deref(), Some("copilot/claude-haiku-4.5"));
 
         let sent = tests(

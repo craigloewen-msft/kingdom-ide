@@ -81,10 +81,18 @@ const CHEAP_FOR_BROWSING: &[&str] = &["haiku", "gpt-5-mini", "gpt-4.1-mini", "mi
 /// Failing both, `None`: the work still gets done, just at the caller's price.
 /// A parameter rather than a read of the world, for the reason given on
 /// [`default_id`].
+///
+/// A caller on the mock stays on the mock, as [`stage_model_id`] keeps a
+/// rehearsal's stages there: an offline rehearsal must never hand its browser
+/// test to a real model (WO-118, where a mock review's test went to Claude).
 pub fn browser_tester_id(
     options: &[kingdom_core::ModelOption],
     preferred: Option<&str>,
+    caller: &str,
 ) -> Option<String> {
+    if caller == super::mock::MODEL_ID {
+        return None;
+    }
     if let Some(wanted) = preferred.map(str::trim).filter(|w| !w.is_empty()) {
         if options.iter().any(|o| o.id == wanted) {
             return Some(wanted.to_string());
@@ -175,22 +183,40 @@ mod tests {
             option("copilot/claude-haiku-4.5", false),
         ];
         assert_eq!(
-            browser_tester_id(&options, Some("copilot/claude-opus-5")).as_deref(),
+            browser_tester_id(
+                &options,
+                Some("copilot/claude-opus-5"),
+                "copilot/claude-opus-5"
+            )
+            .as_deref(),
             Some("copilot/claude-opus-5")
         );
         // An unserved preference falls through rather than pointing at nothing.
         assert_eq!(
-            browser_tester_id(&options, Some("copilot/gone")).as_deref(),
+            browser_tester_id(&options, Some("copilot/gone"), "copilot/claude-opus-5").as_deref(),
             Some("copilot/claude-haiku-4.5")
         );
         assert_eq!(
-            browser_tester_id(&[option("copilot/claude-opus-5", true)], None),
+            browser_tester_id(
+                &[option("copilot/claude-opus-5", true)],
+                None,
+                "copilot/claude-opus-5"
+            ),
             None
         );
         // A cheap model that cannot take tools cannot drive a browser.
         let mut mute = option("copilot/claude-haiku-4.5", false);
         mute.can_act = false;
-        assert_eq!(browser_tester_id(&[mute], None), None);
+        assert_eq!(
+            browser_tester_id(&[mute], None, "copilot/claude-opus-5"),
+            None
+        );
+        // A rehearsal on the mock keeps its browser tests on the mock, even
+        // with a cheap model and a preference both on offer.
+        assert_eq!(
+            browser_tester_id(&options, Some("copilot/claude-opus-5"), "mock"),
+            None
+        );
     }
 
     #[test]

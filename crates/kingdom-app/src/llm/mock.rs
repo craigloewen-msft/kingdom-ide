@@ -220,6 +220,13 @@ impl MockModel {
         if brief.tools.is_empty() && prompt.starts_with("[TRIAGE") {
             return Ok(triage_reply(&prompt));
         }
+        // A browsing errand -- what `browser_test` sends -- drives the browser,
+        // so a rehearsal exercises the real Chrome path end to end.
+        if brief.tools.iter().any(|t| t.name == "browser_navigate")
+            && !brief.tools.iter().any(|t| t.name == "bash")
+        {
+            return Ok(browse_reply(brief, &prompt));
+        }
         let reviewing = brief.tools.iter().any(|t| t.name == "submit_review");
         // A plan fixing a review's findings is the propose-approve-work path
         // whatever its prompt hashes to, so that path can be rehearsed offline
@@ -611,7 +618,12 @@ impl MockModel {
                     }])
                     .saying("I'll look at what this pull request changed before I judge it."),
                 ),
-                Some(looked) => {
+                Some(_) if !tried_in_browser(brief) => {
+                    browser_test_act(format!("mock-review-browse-{}", reviews_so_far(brief) + 1))
+                }
+                Some(_) => {
+                    let looked = latest_report_of(brief, "bash").unwrap_or_default();
+                    let tried = latest_report_of(brief, "browser_test").unwrap_or_default();
                     let nth = reviews_so_far(brief) + 1;
                     let draft = crate::tools::propose_plan::DRAFT;
                     let asked = if nth > 1 {
@@ -628,8 +640,8 @@ impl MockModel {
                          A rehearsal review of {} by the mock model. The history it read:\n\n\
                          ```\n{}\n```\n\n\
                          ## Tested in the browser\n\n\
-                         Nothing -- the mock model drives no browser. A real model starts \
-                         the project and exercises the change here.\n\n\
+                         The mock model sent the factory's own page to `browser_test`. \
+                         What came back:\n\n{}\n\n\
                          ## Findings\n\n\
                          - **Should fix** \u{2014} `src/lib.rs:1`: an example finding, so the \
                          card has something to show.\n\n\
@@ -640,6 +652,7 @@ impl MockModel {
                          (Drafted by the mock model \u{2014} no real review was done.)",
                         city.name,
                         looked.trim(),
+                        tried.trim(),
                     );
                     Reply::Acts(
                         Acts::plain(vec![
@@ -802,6 +815,9 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
     // reports, as a review conversation does; QC then shows them.
     let reviewing = header.contains(" -- Agent review,")
         && brief.tools.iter().any(|t| t.name == "submit_review");
+    if reviewing && !since.iter().any(|d| d.tool == "browser_test") {
+        return browser_test_act("mock-line-review-browse".to_string());
+    }
     if reviewing && !since.iter().any(|d| d.tool == "submit_review") {
         return managed_review(&brief.system_prompt.city.name);
     }
@@ -1135,6 +1151,93 @@ fn done_since_last_word(brief: &Brief) -> Option<String> {
     })
 }
 
+/// Where a rehearsal points the browser: the factory's own page, which is
+/// the one thing certain to be serving while the mock model is in use.
+const MOCK_BROWSE_URL: &str = "http://127.0.0.1:3000/";
+
+/// A review trying the change in a browser, as its remit asks, before it
+/// files findings.
+fn browser_test_act(id: String) -> Reply {
+    Reply::Acts(
+        Acts::plain(vec![Act {
+            id,
+            tool: "browser_test".to_string(),
+            input: serde_json::json!({
+                "tasks": [{ "task": format!(
+                    "Open {MOCK_BROWSE_URL}, take a screenshot, and report PASS if the \
+                     page loads. (Sent by the mock model.)"
+                ) }]
+            }),
+        }])
+        .saying("I'll try the change in a browser before I read its code."),
+    )
+}
+
+/// Whether this review has tried the change in a browser since the user
+/// last spoke.
+fn tried_in_browser(brief: &Brief) -> bool {
+    latest_report_of(brief, "browser_test").is_some()
+}
+
+/// The report of the latest finished call to `tool` since the user last spoke.
+fn latest_report_of(brief: &Brief, tool: &str) -> Option<String> {
+    let at = brief
+        .turns
+        .iter()
+        .rposition(|t| matches!(t, Turn::Message(u) if u.speaker == Speaker::User))?;
+    brief.turns.iter().skip(at).rev().find_map(|t| match t {
+        Turn::Tool(d) if !d.in_flight() && d.tool == tool => Some(d.report().to_string()),
+        _ => None,
+    })
+}
+
+/// A browsing errand: navigate to the first URL in the brief and take a
+/// screenshot, then report what came back.
+fn browse_reply(brief: &Brief, prompt: &str) -> Reply {
+    match done_since_last_word(brief) {
+        None => {
+            let url = prompt
+                .split_whitespace()
+                .find(|w| w.starts_with("http://") || w.starts_with("https://"))
+                .map(|w| w.trim_end_matches([',', '.', ')', ';']))
+                .unwrap_or(MOCK_BROWSE_URL);
+            Reply::Acts(
+                Acts::plain(vec![
+                    Act {
+                        id: "mock-browse-navigate".to_string(),
+                        tool: "browser_navigate".to_string(),
+                        input: serde_json::json!({ "url": url }),
+                    },
+                    Act {
+                        id: "mock-browse-screenshot".to_string(),
+                        tool: "browser_take_screenshot".to_string(),
+                        input: serde_json::json!({}),
+                    },
+                ])
+                .saying("I'll open the page and look at it."),
+            )
+        }
+        Some(_) => {
+            let navigated = latest_report_of(brief, "browser_navigate").unwrap_or_default();
+            let shot = latest_report_of(brief, "browser_take_screenshot").unwrap_or_default();
+            let verdict = if navigated.starts_with("Navigated") {
+                "PASS"
+            } else {
+                "FAIL"
+            };
+            Reply::Spoke(Draft {
+                summary: format!("{verdict}: the page was opened in the browser."),
+                body: format!(
+                    "{verdict}\n\n- Navigate: {}\n- Screenshot: {}\n\n\
+                     (Reported by the mock model.)",
+                    navigated.trim(),
+                    shot.trim()
+                ),
+            })
+        }
+    }
+}
+
 /// The result of a tool call already made, if there is one.
 fn done_already(brief: &Brief) -> Option<String> {
     brief.turns.iter().rev().find_map(|t| match t {
@@ -1279,5 +1382,63 @@ mod tests {
         };
         let tools: Vec<&str> = acts.calls.iter().map(|a| a.tool.as_str()).collect();
         assert_eq!(tools, ["patch", "propose_plan"]);
+    }
+
+    /// WO-118: a review is told to try the pull request in a browser first, but
+    /// the offline model never does, so the review-to-browser path (review ->
+    /// `browser_test` -> Browse subagent -> `browser_*`) is never exercised.
+    #[tokio::test]
+    async fn a_review_tries_the_change_in_the_browser_through_browser_test() {
+        use kingdom_core::{ToolCall, ToolOutcome};
+        let mut review = brief("Review pull request #42");
+        review.tools = crate::llm::ToolSpec::all(kingdom_core::Permissions::Review);
+        let mut look = ToolCall::started("mock-review-look-1", "bash", serde_json::json!({}));
+        look.outcome = Some(ToolOutcome::done("abc123 Fix login"));
+        review.turns.push(Turn::Tool(look));
+
+        let mut tools: Vec<String> = Vec::new();
+        let mut round = MockModel.take_turn(&review).await.unwrap();
+        for _ in 0..4 {
+            let Reply::Acts(acts) = round.reply else {
+                break;
+            };
+            tools.extend(acts.calls.iter().map(|a| a.tool.clone()));
+            let mut done = false;
+            for a in &acts.calls {
+                if a.tool == "submit_review" {
+                    done = true;
+                }
+                let mut call = ToolCall::started(&a.id, &a.tool, a.input.clone());
+                call.outcome = Some(ToolOutcome::done("ok"));
+                review.turns.push(Turn::Tool(call));
+            }
+            if done {
+                break;
+            }
+            round = MockModel.take_turn(&review).await.unwrap();
+        }
+        assert!(
+            tools.iter().any(|t| t == "browser_test"),
+            "a review must exercise the browser; it called only {tools:?}"
+        );
+    }
+
+    /// The errand `browser_test` sends is a Browse plan: the mock must drive
+    /// the browser there, or the tester does nothing.
+    #[tokio::test]
+    async fn a_browsing_errand_drives_the_browser() {
+        let mut errand = brief("[test] open http://127.0.0.1:3000 and check it loads");
+        errand.tools = crate::llm::ToolSpec::all(kingdom_core::Permissions::Browse);
+        let Reply::Acts(acts) = MockModel.take_turn(&errand).await.unwrap().reply else {
+            panic!("a browsing errand should act");
+        };
+        assert!(
+            acts.calls.iter().any(|a| a.tool == "browser_navigate"),
+            "got {:?}",
+            acts.calls
+                .iter()
+                .map(|a| a.tool.as_str())
+                .collect::<Vec<_>>()
+        );
     }
 }
