@@ -167,6 +167,7 @@ pub fn all(permissions: Permissions) -> Vec<Box<dyn Tool>> {
         tools.extend::<Vec<Box<dyn Tool>>>(vec![
             Box::new(browser::BrowserNavigate),
             Box::new(browser::BrowserClick),
+            Box::new(browser::BrowserClickAt),
             Box::new(browser::BrowserType),
             Box::new(browser::BrowserKeyPress),
             Box::new(browser::BrowserEval),
@@ -1658,6 +1659,7 @@ mod tests {
             "read_image",
             "browser_navigate",
             "browser_click",
+            "browser_click_at",
             "browser_eval",
             "browser_take_screenshot",
             "browser_recent_console_logs",

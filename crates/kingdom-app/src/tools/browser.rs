@@ -468,6 +468,7 @@ impl Tool for BrowserWaitForSelector {
 #[derive(Deserialize)]
 struct ClickInput {
     selector: Option<String>,
+    // Read only to refuse them by name: a point belongs to `browser_click_at`.
     x: Option<f64>,
     y: Option<f64>,
     #[serde(default)]
@@ -475,32 +476,22 @@ struct ClickInput {
     timeout: Option<String>,
 }
 
-/// What a click was aimed at: an element, or a place.
-#[derive(Debug)]
-enum Target {
-    Selector(String),
-    Point(f64, f64),
-}
-
-/// Reads the target out of the arguments, or says why it could not.
+/// The selector to click, or a refusal that names the tool the model wanted.
 ///
-/// Exactly one of the two forms, and a refusal that names which mistake was
-/// made rather than restating the schema -- a model told "invalid arguments"
-/// retries the same call, where one told it gave both corrects itself.
-fn target_of(input: &ClickInput) -> Result<Target, String> {
-    match (&input.selector, input.x, input.y) {
-        (Some(selector), None, None) => Ok(Target::Selector(selector.clone())),
-        (None, Some(x), Some(y)) => Ok(Target::Point(x, y)),
-        (Some(_), _, _) => {
-            Err("give either `selector` or `x`/`y`, not both: a click has one target.".to_string())
-        }
-        (None, None, None) => {
-            Err("give a `selector`, or `x` and `y` to click a point in the viewport.".to_string())
-        }
-        (None, _, _) => {
-            Err("clicking a point needs both `x` and `y`; only one was given.".to_string())
-        }
+/// A model told only "invalid arguments" retries the same call; one told
+/// which tool clicks a point switches to it.
+fn selector_of(input: &ClickInput) -> Result<String, String> {
+    if input.x.is_some() || input.y.is_some() {
+        return Err(
+            "`browser_click` takes only a `selector`; to click a point, \
+             call `browser_click_at` with `x` and `y`."
+                .to_string(),
+        );
     }
+    input
+        .selector
+        .clone()
+        .ok_or_else(|| "give the `selector` of the element to click.".to_string())
 }
 
 pub struct BrowserClick;
@@ -510,20 +501,17 @@ impl Tool for BrowserClick {
         "browser_click"
     }
     fn description(&self) -> String {
-        "Click by selector with CDP mouse events, not JavaScript click(), so \
-         framework and browser handlers receive trusted input. Give `x`/`y` \
-         instead of a selector to click a point in the viewport -- that is the \
-         only way to hit something inside a <canvas>, where every drawn thing \
-         is the same element. The pointer settles on the target before the \
-         press, so hover-driven interfaces react as they would to a person."
+        "Click an element by CSS selector with CDP mouse events, not JavaScript \
+         click(), so framework and browser handlers receive trusted input. The \
+         pointer settles on the element before the press, so hover-driven \
+         interfaces react as they would to a person. To click a point instead \
+         -- inside a <canvas>, say -- use `browser_click_at`."
             .into()
     }
     fn input_schema(&self) -> Value {
-        json!({"type":"object","properties":{
-            "selector":{"type":"string","description":"The element to click. Omit when clicking a point."},
-            "x":{"type":"number","description":"Viewport x, in CSS pixels. Use with `y`, instead of a selector."},
-            "y":{"type":"number","description":"Viewport y, in CSS pixels. Use with `x`, instead of a selector."},
-            "wait":{"type":"boolean","description":"Wait for the selector to be visible first. Ignored for a point."},
+        json!({"type":"object","required":["selector"],"properties":{
+            "selector":{"type":"string","description":"The element to click."},
+            "wait":{"type":"boolean","description":"Wait for the selector to be visible first."},
             "timeout":{"type":"string","description":"Default 30s."}}})
     }
     async fn run(&self, input: Value, shop: &Sandbox) -> ToolOutcome {
@@ -531,7 +519,7 @@ impl Tool for BrowserClick {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let target = match target_of(&i) {
+        let selector = match selector_of(&i) {
             Ok(v) => v,
             Err(e) => return bad(self.name(), e),
         };
@@ -539,20 +527,79 @@ impl Tool for BrowserClick {
             Ok(v) => v,
             Err(e) => return bad(self.name(), e),
         };
-        match target {
-            Target::Selector(selector) => outcome(
-                browsers()
-                    .click(&plan(shop), &selector, i.wait, t)
-                    .await
-                    .map(|_| format!("Clicked `{selector}`.")),
-            ),
-            Target::Point(x, y) => outcome(
-                browsers()
-                    .click_at(&plan(shop), x, y, t)
-                    .await
-                    .map(|_| format!("Clicked ({x}, {y}).")),
-            ),
-        }
+        outcome(
+            browsers()
+                .click(&plan(shop), &selector, i.wait, t)
+                .await
+                .map(|_| format!("Clicked `{selector}`.")),
+        )
+    }
+
+    fn waits_for(&self, input: &Value) -> Option<WaitBudget> {
+        deadline(input, DEFAULT_SETTLE)
+    }
+}
+
+#[derive(Deserialize)]
+struct ClickAtInput {
+    x: Option<f64>,
+    y: Option<f64>,
+    // Read only to refuse it by name: an element belongs to `browser_click`.
+    selector: Option<String>,
+    timeout: Option<String>,
+}
+
+/// The point to click, or a refusal that names the specific mistake.
+fn point_of(input: &ClickAtInput) -> Result<(f64, f64), String> {
+    if input.selector.is_some() {
+        return Err("`browser_click_at` takes only `x` and `y`; to click an \
+             element, call `browser_click` with its `selector`."
+            .to_string());
+    }
+    match (input.x, input.y) {
+        (Some(x), Some(y)) => Ok((x, y)),
+        _ => Err("clicking a point needs both `x` and `y`.".to_string()),
+    }
+}
+
+pub struct BrowserClickAt;
+#[async_trait::async_trait]
+impl Tool for BrowserClickAt {
+    fn name(&self) -> &'static str {
+        "browser_click_at"
+    }
+    fn description(&self) -> String {
+        "Click a point in the viewport, in CSS pixels, with CDP mouse events. \
+         The only way to hit something drawn inside a <canvas>, where every \
+         drawn thing is the same element. To click an element, prefer \
+         `browser_click` with its selector."
+            .into()
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type":"object","required":["x","y"],"properties":{
+            "x":{"type":"number","description":"Viewport x, in CSS pixels."},
+            "y":{"type":"number","description":"Viewport y, in CSS pixels."},
+            "timeout":{"type":"string","description":"Default 30s."}}})
+    }
+    async fn run(&self, input: Value, shop: &Sandbox) -> ToolOutcome {
+        let i: ClickAtInput = match parse(self.name(), input) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let (x, y) = match point_of(&i) {
+            Ok(v) => v,
+            Err(e) => return bad(self.name(), e),
+        };
+        let t = match duration(i.timeout.as_deref(), DEFAULT_SETTLE) {
+            Ok(v) => v,
+            Err(e) => return bad(self.name(), e),
+        };
+        outcome(
+            browsers()
+                .click_at(&plan(shop), x, y, t)
+                .await
+                .map(|_| format!("Clicked ({x}, {y}).")),
+        )
     }
 
     fn waits_for(&self, input: &Value) -> Option<WaitBudget> {
@@ -726,40 +773,49 @@ impl Tool for BrowserClearConsoleLogs {
 mod tests {
     use super::*;
 
-    fn clicking(value: Value) -> Result<Target, String> {
-        let input: ClickInput = serde_json::from_value(value).expect("the fixture parses");
-        target_of(&input)
+    fn click(value: Value) -> Result<String, String> {
+        selector_of(&serde_json::from_value(value).expect("the fixture parses"))
     }
 
-    /// Either form works, and nothing else is needed to express it.
-    #[test]
-    fn a_click_may_name_an_element_or_a_place() {
-        assert!(matches!(
-            clicking(json!({"selector": ".start-btn"})),
-            Ok(Target::Selector(s)) if s == ".start-btn"
-        ));
-        assert!(matches!(
-            clicking(json!({"x": 640.0, "y": 400.0})),
-            Ok(Target::Point(x, y)) if x == 640.0 && y == 400.0
-        ));
+    fn click_at(value: Value) -> Result<(f64, f64), String> {
+        point_of(&serde_json::from_value(value).expect("the fixture parses"))
     }
 
-    /// A click has one target, and a half-given point is not one.
-    ///
-    /// Each refusal names the *specific* mistake rather than restating the
-    /// schema, for the reason `Refusal`'s own docs give: a model told only that
-    /// its arguments were invalid retries the identical call, where one told it
-    /// gave both forms drops one and gets on with it.
+    /// Each tool takes its own form of target.
     #[test]
-    fn a_click_with_no_single_target_is_refused_by_name() {
-        let both = clicking(json!({"selector": "#map", "x": 1.0, "y": 2.0}))
-            .expect_err("two targets is not a click");
-        assert!(both.contains("not both"), "{both}");
+    fn each_click_tool_takes_its_own_target() {
+        assert_eq!(
+            click(json!({"selector": ".start-btn"})).unwrap(),
+            ".start-btn"
+        );
+        assert_eq!(
+            click_at(json!({"x": 640.0, "y": 400.0})).unwrap(),
+            (640.0, 400.0)
+        );
+    }
 
-        let neither = clicking(json!({})).expect_err("no target is not a click");
-        assert!(neither.contains("`x` and `y`"), "{neither}");
-
-        let half = clicking(json!({"x": 640.0})).expect_err("half a point is not a click");
+    /// Given the other tool's fields, each refuses by naming the other tool,
+    /// so the model switches rather than retrying the same call.
+    #[test]
+    fn a_click_given_the_other_target_names_the_other_tool() {
+        let point = click(json!({"selector": "#map", "x": 1.0, "y": 2.0})).unwrap_err();
+        assert!(point.contains("browser_click_at"), "{point}");
+        let element = click_at(json!({"selector": "#map", "x": 1.0, "y": 2.0})).unwrap_err();
+        assert!(element.contains("`browser_click`"), "{element}");
+        assert!(click(json!({})).is_err());
+        let half = click_at(json!({"x": 640.0})).unwrap_err();
         assert!(half.contains("both"), "{half}");
+    }
+
+    /// The schemas offer only one form each, so the model is never invited to
+    /// give both.
+    #[test]
+    fn each_click_schema_offers_one_form() {
+        let by_selector = BrowserClick.input_schema();
+        assert_eq!(by_selector["required"], json!(["selector"]));
+        assert!(by_selector["properties"].get("x").is_none());
+        let at_point = BrowserClickAt.input_schema();
+        assert_eq!(at_point["required"], json!(["x", "y"]));
+        assert!(at_point["properties"].get("selector").is_none());
     }
 }
