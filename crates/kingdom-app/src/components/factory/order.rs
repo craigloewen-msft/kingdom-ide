@@ -110,9 +110,10 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
                 {head}
                 <Stepper item=item/>
                 <ItemActions item=item/>
-                <div class="grid g2">
+                <div class="grid g3 order-cols">
                     <Traveler item=item/>
                     <Trail item=item/>
+                    <Activity item=item/>
                 </div>
                 <div class="card logbook">
                     <h2>"Logbook"</h2>
@@ -210,15 +211,14 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
     view! {
         <div class="item-actions">
             {callout}
-            <Activity item=item/>
             {move || state.error.get().map(|e| view! { <div class="callout red small">{e}</div> })}
         </div>
     }
 }
 
 /// What the item is doing now, what it is waiting on, and everything its
-/// agents and stations have run: a panel under the item's status, open while
-/// the item is moving.
+/// agents and stations have run: a column beside the traveler and trail whose
+/// timeline scrolls inside a bounded card.
 #[component]
 fn Activity(item: Memo<Option<WorkItem>>) -> impl IntoView {
     let state = expect_context::<KingdomState>();
@@ -245,21 +245,21 @@ fn Activity(item: Memo<Option<WorkItem>>) -> impl IntoView {
             }
             (now_doing(&i, plan, t), history(&i, &runs, t))
         });
-        if current.is_none() && rows.is_empty() {
-            return None;
-        }
         let live = rows.iter().filter(|r| r.live).count();
-        let summary = match &current {
-            Some((c, _)) => format!("Now: {c}"),
-            None => format!("{} actions", rows.len()),
-        };
-        let open = current.as_ref().is_some_and(|(_, l)| *l) || live > 0;
+        let empty = current.is_none() && rows.is_empty();
+        let summary = current.map(|(c, _)| format!("Now: {c}"));
         Some(view! {
-            <details class="activity small" open=open>
-                <summary class="mono">{summary}</summary>
+            <div class="card activity small">
+                <h2>"Activity"</h2>
+                {summary.map(|s| view! { <div class="mono now">{s}</div> })}
                 <div class="faint">
-                    {format!("{} actions, {live} running now", rows.len())}
+                    {if empty {
+                        "No activity yet.".to_string()
+                    } else {
+                        format!("{} actions, {live} running now", rows.len())
+                    }}
                 </div>
+                <div class="activity-scroll">
                 <table class="activity-timeline mono">
                     {rows
                         .into_iter()
@@ -286,7 +286,8 @@ fn Activity(item: Memo<Option<WorkItem>>) -> impl IntoView {
                         })
                         .collect_view()}
                 </table>
-            </details>
+                </div>
+            </div>
         })
     }
 }
@@ -586,5 +587,26 @@ fn Trail(item: Memo<Option<WorkItem>>) -> impl IntoView {
                 }}
             </div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The activity column must stay bounded and scroll inside, not grow the page.
+    #[test]
+    fn activity_column_is_bounded_and_scrolls() {
+        let css = include_str!("../../../../../style/factory/_floor.scss");
+        let card = &css[css.find(".card.activity {").expect("activity card rule")..];
+        let card = &card[..card.find("\n}").unwrap()];
+        assert!(
+            card.contains("max-height"),
+            "activity card has no height cap"
+        );
+        assert!(
+            card.contains("overflow-y: auto"),
+            "activity timeline does not scroll"
+        );
+        let src = include_str!("order.rs");
+        assert!(src.contains("<div class=\"grid g3 order-cols\">"));
     }
 }
