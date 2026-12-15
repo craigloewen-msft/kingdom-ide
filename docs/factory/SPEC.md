@@ -6,6 +6,11 @@
 > **Research it rests on:** [`research.md`](research.md), cited below as §n.
 > **Name:** "Factory" is a working name. Avoid "Foundry", which is already
 > taken by a Microsoft product.
+>
+> **Superseded (WO-126):** autonomy levels (L0–L4), promotion, demotion after an
+> escape, risk-based gating and the audit sample are removed. A line's QC
+> stages alone decide which reviews an item goes through: each gate is
+> `always` or `never`. Read every mention of autonomy below as history.
 
 ## 1. The pivot in one paragraph
 

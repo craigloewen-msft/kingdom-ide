@@ -37,7 +37,7 @@ crates/
                     and rendering a block back out. Pure and wasm-safe
     work.rs         The factory's unit of work: WorkItem ("WO-n"), its
                     state, trail, report, checks, verdicts and cost. Pure
-    pipeline.rs     A line: its stages, checks, gates, autonomy and risk
+    pipeline.rs     A line: its stages, checks, gates and risk
                     rules, and the built-in lines. Pure
     flow.rs         The item state machine: advance(item, event) is the ONLY
                     way an item changes. Pure, table-tested
@@ -49,9 +49,8 @@ crates/
                     queues behind them (LeaseBook). Pure
     plant.rs        What the plant screen shows: machine, slots, leases,
                     isolation by line. Pure
-    autonomy.rs     Whether an item needs a person (review_need, with EVERY
-                    reason), a line's track record, and whether it has
-                    earned the next level (promotion). Pure
+    gate.rs         What a QC gate shows the user when it stops. Whether it
+                    stops is the line's alone: `always` or `never`. Pure
     metrics.rs      Throughput, lead time, first-pass yield and its p-chart,
                     escapes, cost, the value stream -- from items. Pure
     charter.rs      .factory/charter.md, and its sensitive-path globs. Pure

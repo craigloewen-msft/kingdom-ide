@@ -82,8 +82,7 @@ pub fn write_raw(project_root: &Path, id: &str, text: &str) -> Result<Pipeline, 
     write_checked(&project_file(project_root, id), id, text)
 }
 
-/// Sets fields of a line, by key: `autonomy`, `isolation`, `wip`,
-/// `sample_every`, `repair_loops`, `auto_dispatch`, `name`, `budget.usd`,
+/// Sets fields of a line, by key: `isolation`, `wip`, `repair_loops`, `auto_dispatch`, `name`, `budget.usd`,
 /// `budget.wall_minutes`. An empty value removes an optional field.
 pub fn set_fields(
     project_root: &Path,
@@ -99,15 +98,6 @@ pub fn set_fields(
         set_one(&mut doc, key, value.trim())?;
     }
     write_checked(&path, id, &doc.to_string())
-}
-
-/// Sets a line's autonomy level for one project.
-pub fn set_autonomy(
-    project_root: &Path,
-    id: &str,
-    level: kingdom_core::Autonomy,
-) -> Result<Pipeline, String> {
-    set_fields(project_root, id, &[("autonomy", &level.0.to_string())])
 }
 
 /// Sets the model stage `index` of a line runs on, for one project; an empty
@@ -144,7 +134,7 @@ fn set_one(doc: &mut toml_edit::DocumentMut, key: &str, value: &str) -> Result<(
             .map_err(|_| format!("{key} must be a whole number, not \"{value}\"."))
     };
     match key {
-        "autonomy" | "repair_loops" | "sample_every" => doc[key] = v(int()?),
+        "repair_loops" => doc[key] = v(int()?),
         "wip" if value.is_empty() || value == "none" => {
             doc.remove(key);
         }
@@ -307,20 +297,20 @@ mod tests {
 
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::write(&path, format!("# ours\n{text}")).unwrap();
-        let line = set_autonomy(&project, "bug-fix", kingdom_core::Autonomy(3)).unwrap();
-        assert_eq!(line.autonomy.0, 3);
+        let line = set_fields(&project, "bug-fix", &[("repair_loops", "3")]).unwrap();
+        assert_eq!(line.repair_loops, 3);
         let line = set_fields(&project, "bug-fix", &[("budget.usd", "2.5"), ("wip", "")]).unwrap();
         assert_eq!(line.budget.usd, Some(2.5));
         assert_eq!(line.wip, None);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("# ours"), "{text}");
-        assert_eq!(find(&project, "bug-fix").unwrap().autonomy.0, 3);
+        assert_eq!(find(&project, "bug-fix").unwrap().repair_loops, 3);
 
-        assert!(set_fields(&project, "bug-fix", &[("autonomy", "9")]).is_err());
+        assert!(set_fields(&project, "bug-fix", &[("autonomy", "2")]).is_err());
         assert!(set_fields(&project, "bug-fix", &[("colour", "red")]).is_err());
         assert!(write_raw(&project, "bug-fix", "[[stage]]\nkind = \"weld\"\n").is_err());
         assert_eq!(
-            find(&project, "bug-fix").unwrap().autonomy.0,
+            find(&project, "bug-fix").unwrap().repair_loops,
             3,
             "a bad edit is not written"
         );

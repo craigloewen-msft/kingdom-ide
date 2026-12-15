@@ -195,7 +195,6 @@ fn Board(m: Metrics) -> impl IntoView {
                     <thead>
                         <tr>
                             <th>"Line"</th>
-                            <th>"Level"</th>
                             <th>"Finished"</th>
                             <th>"First pass"</th>
                             <th>"Escapes"</th>
@@ -210,7 +209,6 @@ fn Board(m: Metrics) -> impl IntoView {
                                 view! {
                                     <tr>
                                         <td>{l.name.clone()}</td>
-                                        <td>{l.level.to_string()}</td>
                                         <td>{l.finished}</td>
                                         <td>{pct(l.first_pass_yield)}</td>
                                         <td class:no={l.escapes > 0}>{l.escapes}</td>

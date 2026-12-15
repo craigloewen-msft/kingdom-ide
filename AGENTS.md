@@ -81,9 +81,8 @@ the factory adds):
 | shared resources (the screen) | `SharedResource`, `ResourceInventory`, `wells.rs` |
 | the andon, a stop, a remedy | `ItemState::Stopped`, `StopKind`, `Remedy`, `stop.rs` |
 | a lease, waiting behind someone | `LeaseBook`, `Leased`, `factory/leases.rs` |
-| a line's autonomy, L0–L4; earning the next level | `Autonomy`, `autonomy::promotion`, `TrackRecord`, `Bar` |
-| why this needs you | `autonomy::review_need`, `ReviewReason` |
-| waiting for your go-ahead (L0) | `ItemState::Waiting` with `Gate.before` |
+| a QC gate that stops every item, or none | `GatePolicy::Always` / `Never` |
+| why this needs you | `gate::review_reasons`, `ReviewReason` |
 | an escape, the shipped ledger | `WatchOutcome::Escaped`, `factory/watch.rs`, `LedgerPage` |
 | the metrics screen | `metrics::compute`, `MetricsPage` |
 | the charter | `.factory/charter.md`, `charter.rs` |

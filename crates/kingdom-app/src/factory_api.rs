@@ -452,21 +452,10 @@ pub async fn accept_batch(ids: Vec<String>) -> Result<usize, ServerFnError> {
 
 // ------------------------------------------------------ measure & improve --
 
-/// A line as the lines screen shows it: the line, its record at its level,
-/// and what it still needs to earn the next.
+/// A line as the lines screen shows it.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LineCard {
     pub line: Pipeline,
-    pub record: kingdom_core::TrackRecord,
-    pub bar_items: usize,
-    pub bar_accepted: f64,
-    pub bar_clean_days: i64,
-    /// The level it has earned, when it has.
-    pub due: Option<kingdom_core::Autonomy>,
-    /// What is still missing for the next level.
-    pub missing: Vec<String>,
-    pub meaning: String,
-    pub next_meaning: Option<String>,
     /// The file the project would run it from, as text.
     pub raw: String,
     /// Whether the project already has its own file for it.
@@ -521,69 +510,26 @@ pub async fn factory_metrics(
     ))
 }
 
-/// A project's lines with their track records.
+/// A project's lines.
 #[server(LineCards, "/api")]
 pub async fn line_cards(project: String) -> Result<(Vec<LineCard>, Vec<String>), ServerFnError> {
-    use kingdom_core::autonomy::{meaning, promotion, track_record};
-    use kingdom_core::{Autonomy, Bar, Promotion};
     let project = kingdom_core::CityId::new(project);
     let root = project_root(&project)?;
     let items = crate::api::lock()?.items.clone();
-    let now = kingdom_core::Timestamp::now().ok_or_else(|| fail("The clock is unreadable."))?;
-    let bar = Bar::default();
     let (lines, errors) = crate::factory::lines::for_project(&root);
     let cards = lines
         .into_iter()
-        .map(|line| {
-            let record = track_record(&items, &project, &line.id, line.autonomy, now, &bar);
-            let (due, missing) = match promotion(&record, &bar) {
-                Promotion::Due { to } => (Some(to), Vec::new()),
-                Promotion::NotYet { missing } => (None, missing),
-                Promotion::AtTop => (None, Vec::new()),
-            };
-            let next = line.autonomy.0 + 1;
-            LineCard {
-                raw: crate::factory::lines::raw(&root, &line.id).unwrap_or_default(),
-                own_file: crate::factory::lines::project_file(&root, &line.id).exists(),
-                in_flight: items
-                    .iter()
-                    .filter(|i| {
-                        i.project == project && i.line.id == line.id && !i.state.is_settled()
-                    })
-                    .count(),
-                meaning: meaning(line.autonomy).to_string(),
-                next_meaning: (next <= Autonomy::MAX).then(|| meaning(Autonomy(next)).to_string()),
-                bar_items: bar.items,
-                bar_accepted: bar.accepted,
-                bar_clean_days: bar.clean_days,
-                record,
-                due,
-                missing,
-                line,
-            }
+        .map(|line| LineCard {
+            raw: crate::factory::lines::raw(&root, &line.id).unwrap_or_default(),
+            own_file: crate::factory::lines::project_file(&root, &line.id).exists(),
+            in_flight: items
+                .iter()
+                .filter(|i| i.project == project && i.line.id == line.id && !i.state.is_settled())
+                .count(),
+            line,
         })
         .collect();
     Ok((cards, errors.iter().map(|e| e.to_string()).collect()))
-}
-
-/// Refuses a change that raises a line's autonomy: that is earned, through
-/// an approved promotion, never typed.
-#[cfg(feature = "ssr")]
-fn no_raise(
-    root: &std::path::Path,
-    line: &str,
-    to: kingdom_core::Autonomy,
-) -> Result<(), ServerFnError> {
-    let now = crate::factory::lines::find(root, line)
-        .map_err(fail)?
-        .autonomy;
-    if to > now {
-        return Err(fail(format!(
-            "Autonomy is raised with \"Raise\" on the lines screen, once the line has \
-             earned it. It is at {now} here."
-        )));
-    }
-    Ok(())
 }
 
 /// Sets fields of a line for one project, by key. See `lines::set_fields`.
@@ -594,13 +540,6 @@ pub async fn set_line_fields(
     edits: Vec<(String, String)>,
 ) -> Result<Pipeline, ServerFnError> {
     let root = project_root(&kingdom_core::CityId::new(project))?;
-    if let Some((_, v)) = edits.iter().find(|(k, _)| k == "autonomy") {
-        let to = v
-            .trim()
-            .parse()
-            .map_err(|_| fail("Autonomy is a level from 0 to 4."))?;
-        no_raise(&root, &line, kingdom_core::Autonomy(to))?;
-    }
     let edits: Vec<(&str, &str)> = edits
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -616,36 +555,14 @@ pub async fn save_line_raw(
     text: String,
 ) -> Result<Pipeline, ServerFnError> {
     let root = project_root(&kingdom_core::CityId::new(project))?;
-    let parsed = Pipeline::from_toml(
+    Pipeline::from_toml(
         &line,
         &format!("{line}.toml"),
         &text,
         kingdom_core::LineOrigin::default(),
     )
     .map_err(|e| fail(e.to_string()))?;
-    no_raise(&root, &line, parsed.autonomy)?;
     crate::factory::lines::write_raw(&root, &line, &text).map_err(fail)
-}
-
-/// Raises a line one level, to the level its record has earned -- the only
-/// way autonomy goes up. Refused unless the record clears the bar now.
-#[server(PromoteLine, "/api")]
-pub async fn promote_line(project: String, line: String) -> Result<Pipeline, ServerFnError> {
-    let id = kingdom_core::CityId::new(project.clone());
-    let cards = line_cards(project).await?.0;
-    let card = cards
-        .iter()
-        .find(|c| c.line.id == line)
-        .ok_or_else(|| fail(format!("There is no line {line} here.")))?;
-    let to = card.due.ok_or_else(|| {
-        fail(format!(
-            "{} has not earned the next level yet: {}",
-            card.line.name,
-            card.missing.join("; ")
-        ))
-    })?;
-    let root = project_root(&id)?;
-    crate::factory::lines::set_autonomy(&root, &line, to).map_err(fail)
 }
 
 /// Sets the model one station of a line runs on; empty for the default.

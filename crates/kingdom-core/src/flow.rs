@@ -1,15 +1,15 @@
 //! The work-item state machine.
 //!
 //! [`advance`] is the only way an item changes stage or state. It is pure: an
-//! item, an event, a policy and a time in, the next item out, or a refusal
+//! item, an event and a time in, the next item out, or a refusal
 //! saying why the event does not apply. The engine performs whatever
 //! [`WorkItem::pending_effect`] the result asks for, and feeds the outcome back
 //! in as the next event. Because nothing here does I/O, every rule -- when an
 //! item stops for review, how many repair loops it gets, where rework goes --
 //! is tested as a table without a server.
 
-use crate::autonomy::{self, ReviewReason};
-use crate::pipeline::{Executor, Stage, StageKind};
+use crate::gate::{self, ReviewReason};
+use crate::pipeline::{Executor, GatePolicy, Stage, StageKind};
 use crate::stop::{self, Remedy, RemedyKind, StopKind};
 use crate::work::{
     CheckOutcome, CheckResult, Effect, Gate, ItemState, Landed, QcVerdict, ReportStatus, Risk,
@@ -94,24 +94,6 @@ impl Event {
     }
 }
 
-/// What the factory knows about an item beyond the item itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Policy {
-    /// Picked by the line's audit sample.
-    pub sampled: bool,
-}
-
-impl Policy {
-    /// The deterministic policy for an item: every `sample_every`th item is
-    /// sampled, so a test (or the user) can tell in advance which will be.
-    pub fn for_item(item: &WorkItem) -> Self {
-        let every = u64::from(item.line.sample_every.max(1));
-        Self {
-            sampled: item.number().is_multiple_of(every),
-        }
-    }
-}
-
 /// An event that does not apply to the item as it stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused(pub String);
@@ -136,12 +118,7 @@ pub fn upgrade_line(item: &mut WorkItem) {
 }
 
 /// Applies `event` to `item`.
-pub fn advance(
-    item: &WorkItem,
-    event: Event,
-    policy: &Policy,
-    at: Option<Timestamp>,
-) -> Result<WorkItem, Refused> {
+pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<WorkItem, Refused> {
     if item.state.is_settled() {
         return Err(Refused(format!(
             "{} is {} already.",
@@ -168,13 +145,13 @@ pub fn advance(
         }
 
         (ItemState::Stopped { .. }, Event::Remedy(remedy)) => {
-            apply_remedy(&mut next, item, remedy, policy, at)?;
+            apply_remedy(&mut next, item, remedy, at)?;
         }
 
         (ItemState::Stopped { .. }, Event::Resume) => {
             next.pending_effect = None;
             next.log(at, TrailKind::Resumed, "Resumed.");
-            enter(&mut next, item.stage, policy, at);
+            enter(&mut next, item.stage, at);
         }
 
         (_, Event::Verdict(Verdict::Scrap { reason })) => {
@@ -306,10 +283,10 @@ pub fn advance(
                                             next.doubts.push(doubt);
                                         }
                                     }
-                                    enter(&mut next, item.stage + 1, policy, at);
+                                    enter(&mut next, item.stage + 1, at);
                                 }
                             } else {
-                                enter(&mut next, item.stage + 1, policy, at);
+                                enter(&mut next, item.stage + 1, at);
                             }
                         }
                     }
@@ -364,7 +341,7 @@ pub fn advance(
                         TrailKind::Note,
                         format!("The repro fails before the fix, as it should: `{cmd}`."),
                     );
-                    enter(&mut next, item.stage + 1, policy, at);
+                    enter(&mut next, item.stage + 1, at);
                 }
                 CheckOutcome::Passed => again_or_stop(
                     &mut next,
@@ -428,7 +405,7 @@ pub fn advance(
                     TrailKind::Verdict,
                     format!("Go-ahead given for {}.", item.stage_label()),
                 );
-                enter(&mut next, item.stage, policy, at);
+                enter(&mut next, item.stage, at);
             }
             Verdict::Rework { note } => {
                 next.cleared = Some(item.stage);
@@ -438,7 +415,7 @@ pub fn advance(
                     TrailKind::Verdict,
                     format!("Go-ahead given for {}, with: {note}", item.stage_label()),
                 );
-                enter(&mut next, item.stage, policy, at);
+                enter(&mut next, item.stage, at);
             }
             Verdict::Split => {
                 return Err(Refused("Splitting an order is not built yet.".into()));
@@ -465,7 +442,7 @@ pub fn advance(
                 }
                 // A person has looked: the doubts that sent it here are settled.
                 next.doubts.clear();
-                enter(&mut next, item.stage + 1, policy, at);
+                enter(&mut next, item.stage + 1, at);
             }
             Verdict::Rework { note } if item.line.spec_before_gate(item.stage).is_some() => {
                 // Changes asked of a proposal: the Spec revises it. That is the
@@ -478,7 +455,7 @@ pub fn advance(
                 next.log(at, TrailKind::Verdict, format!("Changes requested: {note}"));
                 next.rework = Some(note.clone());
                 next.doubts.clear();
-                enter(&mut next, spec, policy, at);
+                enter(&mut next, spec, at);
             }
             Verdict::Rework { note } => {
                 let Some(build) = item.line.build_stage_before(item.stage) else {
@@ -494,7 +471,7 @@ pub fn advance(
                 next.log(at, TrailKind::Verdict, format!("Sent back: {note}"));
                 next.rework = Some(note.clone());
                 next.doubts.clear();
-                enter(&mut next, build, policy, at);
+                enter(&mut next, build, at);
             }
             Verdict::Split => {
                 return Err(Refused("Splitting an order is not built yet.".into()));
@@ -520,7 +497,7 @@ pub fn advance(
                 TrailKind::Shipped,
                 format!("Landed on {into} at {}.", short(commit)),
             );
-            enter(&mut next, item.stage + 1, policy, at);
+            enter(&mut next, item.stage + 1, at);
         }
 
         (ItemState::Running, Event::ShipNeedsRework { why, results })
@@ -546,8 +523,8 @@ pub fn advance(
 }
 
 /// Moves the item to stage `s`, walking through anything that needs no work:
-/// stations not built yet, and gates that policy says need no person.
-pub fn enter(item: &mut WorkItem, s: usize, policy: &Policy, at: Option<Timestamp>) {
+/// stations not built yet, and gates the line sets to `never`.
+pub fn enter(item: &mut WorkItem, s: usize, at: Option<Timestamp>) {
     item.stage = s;
     loop {
         item.attempts = 0;
@@ -580,10 +557,11 @@ pub fn enter(item: &mut WorkItem, s: usize, policy: &Policy, at: Option<Timestam
                 item.stage += 1;
             }
             Executor::Gate => {
-                let call = autonomy::review_need(item, stage.gate, policy.sampled);
-                if call.needed() {
-                    let reasons: Vec<String> =
-                        call.reasons.iter().map(ReviewReason::describe).collect();
+                if stage.gate == GatePolicy::Always {
+                    let reasons: Vec<String> = gate::review_reasons(item)
+                        .iter()
+                        .map(ReviewReason::describe)
+                        .collect();
                     let why = reasons.join(" ");
                     item.log(at, TrailKind::Gated, format!("Waiting for QC: {why}"));
                     item.state = ItemState::Waiting(Gate {
@@ -593,33 +571,17 @@ pub fn enter(item: &mut WorkItem, s: usize, policy: &Policy, at: Option<Timestam
                     });
                     return;
                 }
-                item.log(
-                    at,
-                    TrailKind::Skipped,
-                    format!("No review needed: {}", call.pass),
-                );
+                let noted: Vec<String> = gate::review_reasons(item)
+                    .iter()
+                    .skip(1)
+                    .map(ReviewReason::describe)
+                    .collect();
+                let mut note = "No review: this line's QC gate is set to never.".to_string();
+                if !noted.is_empty() {
+                    note = format!("{note} {}", noted.join(" "));
+                }
+                item.log(at, TrailKind::Skipped, note);
                 item.stage += 1;
-            }
-            Executor::Agent
-                if item.line.autonomy.0 == 0
-                    && stage.kind.builds()
-                    && item.cleared != Some(item.stage) =>
-            {
-                let why = format!(
-                    "The line runs at {}: {} starts only when you say so.",
-                    item.line.autonomy, stage.kind
-                );
-                item.log(
-                    at,
-                    TrailKind::Gated,
-                    format!("Waiting for your go-ahead: {why}"),
-                );
-                item.state = ItemState::Waiting(Gate {
-                    reasons: vec![why.clone()],
-                    why,
-                    before: true,
-                });
-                return;
             }
             Executor::Agent | Executor::Ship => {
                 item.state = ItemState::Queued;
@@ -735,7 +697,6 @@ fn apply_remedy(
     next: &mut WorkItem,
     item: &WorkItem,
     remedy: &Remedy,
-    policy: &Policy,
     at: Option<Timestamp>,
 ) -> Result<(), Refused> {
     let Some(kind) = item.stop_kind() else {
@@ -765,7 +726,7 @@ fn apply_remedy(
     match remedy.kind {
         RemedyKind::Retry => {
             next.log(at, TrailKind::Remedied, format!("{}.", offered.label));
-            enter(next, item.stage, policy, at);
+            enter(next, item.stage, at);
         }
         RemedyKind::Answer => {
             next.log(
@@ -774,7 +735,7 @@ fn apply_remedy(
                 format!("{}: {text}", offered.label),
             );
             next.rework = Some(text);
-            enter(next, item.stage, policy, at);
+            enter(next, item.stage, at);
         }
         RemedyKind::SendBack => {
             let Some(build) = item.line.build_stage_before(item.stage) else {
@@ -789,7 +750,7 @@ fn apply_remedy(
             );
             next.repairs = 0;
             next.rework = Some(text);
-            enter(next, build, policy, at);
+            enter(next, build, at);
         }
         RemedyKind::AllowOnce => {
             let Some(rule) = kind.waiver() else {
@@ -805,9 +766,9 @@ fn apply_remedy(
                     next.doubts.push(doubt);
                 }
                 next.rework = None;
-                enter(next, item.stage + 1, policy, at);
+                enter(next, item.stage + 1, at);
             } else {
-                enter(next, item.stage, policy, at);
+                enter(next, item.stage, at);
             }
         }
         RemedyKind::OwnNetwork => {
@@ -821,7 +782,7 @@ fn apply_remedy(
                 TrailKind::Remedied,
                 "Given a network of its own; its ports are its own now.",
             );
-            enter(next, item.stage, policy, at);
+            enter(next, item.stage, at);
         }
         RemedyKind::Scrap => {
             next.finished_at = at;
@@ -1009,7 +970,7 @@ pub fn intake_of(line: &crate::pipeline::Pipeline) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::{Autonomy, Pipeline};
+    use crate::pipeline::{GatePolicy, Pipeline};
     use crate::work::WorkItemId;
     use crate::{CityId, Isolation};
 
@@ -1096,18 +1057,17 @@ mod tests {
             line,
             AT,
         );
-        let policy = Policy::for_item(&item);
-        enter(&mut item, 0, &policy, AT);
+        enter(&mut item, 0, AT);
         // Past the proposal and its gate, unapproved: these tests are about
         // the stages after it. The spec tests below walk through it.
         if let Some(spec) = item.line.spec_before_gate(item.stage + 1) {
-            enter(&mut item, spec + 2, &policy, AT);
+            enter(&mut item, spec + 2, AT);
         }
         item
     }
 
     fn go(item: &WorkItem, event: Event) -> WorkItem {
-        advance(item, event, &Policy::for_item(item), AT).unwrap_or_else(|e| panic!("{e}"))
+        advance(item, event, AT).unwrap_or_else(|e| panic!("{e}"))
     }
 
     fn report(item: &WorkItem, status: ReportStatus) -> Event {
@@ -1187,8 +1147,7 @@ mod tests {
     /// A fresh order at its proposal gate: Spec has reported.
     fn at_spec_gate(line: Pipeline) -> WorkItem {
         let mut i = WorkItem::new(WorkItemId::numbered(70), CityId::new("web"), "t", line, AT);
-        let policy = Policy::for_item(&i);
-        enter(&mut i, 0, &policy, AT);
+        enter(&mut i, 0, AT);
         assert_eq!(i.stage_kind(), Some(StageKind::Spec));
         let i = go(&i, Event::Dispatched);
         let i = go(&i, report(&i, ReportStatus::Done));
@@ -1218,14 +1177,70 @@ mod tests {
     }
 
     #[test]
-    fn an_approved_proposal_runs_to_ship_without_stopping_again() {
-        let i = at_spec_gate(Pipeline::change());
+    fn an_approved_proposal_runs_to_ship_through_a_never_gate() {
+        let mut line = Pipeline::change();
+        line.stages[4].gate = GatePolicy::Never;
+        let i = at_spec_gate(line);
         let i = go(&i, Event::Verdict(Verdict::Accept));
         assert_eq!(i.spec_approved, Some(1));
         assert_eq!(i.stage_kind(), Some(StageKind::Build));
         let i = go(&i, Event::Dispatched);
         let i = go(&i, report(&i, ReportStatus::Done));
         assert_eq!(i.stage_kind(), Some(StageKind::Ship), "{:?}", i.state);
+    }
+
+    /// A `never` gate passes even with a doubt; the doubt goes on the trail.
+    #[test]
+    fn a_never_gate_passes_a_doubt_and_notes_it() {
+        let mut line = Pipeline::change();
+        line.stages[4].gate = GatePolicy::Never;
+        let i = go(&at_spec_gate(line), Event::Verdict(Verdict::Accept));
+        let mut i = go(&i, Event::Dispatched);
+        i.doubts.push("the tests are thin".into());
+        let i = go(&i, report(&i, ReportStatus::Done));
+        assert_eq!(i.stage_kind(), Some(StageKind::Ship));
+        assert!(i
+            .trail
+            .iter()
+            .any(|t| t.note.contains("the tests are thin")));
+    }
+
+    /// An item stored when gates could be `Policy` reads that as `Always`.
+    #[test]
+    fn a_stored_policy_gate_reads_as_always() {
+        let g: GatePolicy = serde_json::from_str("\"Policy\"").unwrap();
+        assert_eq!(g, GatePolicy::Always);
+    }
+
+    /// WO-126: which reviews an item gets is fixed by its line. After the
+    /// proposal is approved, the work still stops at Ship QC.
+    #[test]
+    fn every_line_stops_at_ship_qc_after_its_proposal_is_approved() {
+        for line in Pipeline::built_ins()
+            .into_iter()
+            .filter(|l| !l.needs_pull_request())
+        {
+            let name = line.name.clone();
+            let i = at_spec_gate(line);
+            let mut i = go(&i, Event::Verdict(Verdict::Accept));
+            for _ in 0..10 {
+                match i.stage_kind() {
+                    Some(StageKind::Qc) | Some(StageKind::Ship) | None => break,
+                    Some(StageKind::Reproduce) => i = reproduced(&i),
+                    _ => {
+                        let d = go(&i, Event::Dispatched);
+                        i = go(&d, report(&d, ReportStatus::Done));
+                    }
+                }
+            }
+            assert_eq!(
+                i.stage_kind(),
+                Some(StageKind::Qc),
+                "{name}: skipped Ship QC, trail: {:?}",
+                i.trail.iter().map(|t| t.note.clone()).collect::<Vec<_>>()
+            );
+            assert!(matches!(i.state, ItemState::Waiting(_)), "{name}");
+        }
     }
 
     #[test]
@@ -1318,7 +1333,9 @@ mod tests {
     #[test]
     fn a_watch_stage_sets_the_window() {
         let mut line = Pipeline::change();
-        line.autonomy = Autonomy(4);
+        for s in &mut line.stages {
+            s.gate = GatePolicy::Never;
+        }
         let mut watch = crate::pipeline::Stage::of(StageKind::Watch);
         watch.window = Some("90m".into());
         line.stages.push(watch);
@@ -1337,43 +1354,6 @@ mod tests {
             .trail
             .iter()
             .any(|t| t.note.contains("not built yet") && t.note.starts_with("Watch")));
-    }
-
-    /// L0: nothing is built until the user says so.
-    #[test]
-    fn an_l0_line_waits_for_a_go_ahead_before_building() {
-        let mut line = Pipeline::bug_fix();
-        line.autonomy = Autonomy(0);
-        let i = reproduced(&item(line, 1));
-        assert_eq!(i.stage_kind(), Some(StageKind::Build));
-        let ItemState::Waiting(gate) = &i.state else {
-            panic!("{:?}", i.state)
-        };
-        assert!(gate.before);
-        let i = go(
-            &i,
-            Event::Verdict(Verdict::Rework {
-                note: "Only touch the picker".into(),
-            }),
-        );
-        assert_eq!(i.state, ItemState::Queued);
-        assert_eq!(i.rework.as_deref(), Some("Only touch the picker"));
-        assert!(i.verdicts.is_empty(), "a go-ahead is not a QC verdict");
-        let i = go(&i, Event::Dispatched);
-        let i = go(&i, report(&i, ReportStatus::Done));
-        let ItemState::Waiting(gate) = &i.state else {
-            panic!()
-        };
-        assert!(!gate.before);
-        assert_eq!(gate.reasons.len(), 1);
-        // QC rework back to Build does not ask again: the note is the say-so.
-        let i = go(
-            &i,
-            Event::Verdict(Verdict::Rework {
-                note: "February too".into(),
-            }),
-        );
-        assert_eq!(i.state, ItemState::Queued);
     }
 
     #[test]
@@ -1441,7 +1421,7 @@ mod tests {
             }),
         );
         assert!(i.state.is_settled());
-        assert!(advance(&i, Event::Dispatched, &Policy::default(), AT).is_err());
+        assert!(advance(&i, Event::Dispatched, AT).is_err());
     }
 
     #[test]
@@ -1457,11 +1437,11 @@ mod tests {
             repro: None,
             fixes: vec![],
         });
-        assert!(advance(&i, stale, &Policy::default(), AT).is_err());
+        assert!(advance(&i, stale, AT).is_err());
         let done = report(&i, ReportStatus::Done);
         let after = go(&i, done.clone());
         // The second report for the same attempt finds the item moved on.
-        assert!(advance(&after, done, &Policy::default(), AT).is_err());
+        assert!(advance(&after, done, AT).is_err());
     }
 
     #[test]
@@ -1506,35 +1486,6 @@ mod tests {
         assert!(matches!(refused.state, ItemState::Stopped { .. }));
     }
 
-    /// Whether QC stops, by autonomy × risk × sample.
-    #[test]
-    fn the_gate_follows_autonomy_and_risk() {
-        let cases = [
-            // (autonomy, risk, item number, stops?)
-            (2, Risk::Low, 1, true),
-            (3, Risk::Low, 1, false),
-            (3, Risk::Low, 5, true), // sampled
-            (3, Risk::Medium, 1, true),
-            (3, Risk::High, 1, true),
-            (4, Risk::Medium, 5, false),
-            (4, Risk::High, 1, true),
-        ];
-        for (level, risk, n, stops) in cases {
-            let mut line = Pipeline::bug_fix();
-            line.autonomy = Autonomy(level);
-            let mut i = item(line, n);
-            i.risk = risk;
-            let mut i = reproduced(&i);
-            i = go(&i, Event::Dispatched);
-            i = go(&i, report(&i, ReportStatus::Done));
-            let stopped = matches!(i.state, ItemState::Waiting(_));
-            assert_eq!(stopped, stops, "L{level} {risk:?} WO-{n}: {:?}", i.trail);
-            if !stops {
-                assert_eq!(i.stage_kind(), Some(StageKind::Ship));
-            }
-        }
-    }
-
     #[test]
     fn a_review_line_ships_on_accept_and_closes_without_shipping() {
         let i = item(Pipeline::pr_review(), 1);
@@ -1569,20 +1520,19 @@ mod tests {
     fn only_finished_work_at_qc_can_be_closed() {
         let close = Event::Verdict(Verdict::Close { note: "x".into() });
         let i = item(Pipeline::pr_review(), 1);
-        assert!(advance(&i, close.clone(), &Policy::default(), AT).is_err());
+        assert!(advance(&i, close.clone(), AT).is_err());
     }
 
     #[test]
     fn events_out_of_place_are_refused() {
         let i = item(Pipeline::bug_fix(), 1);
-        assert!(advance(&i, Event::Verdict(Verdict::Accept), &Policy::default(), AT).is_err());
+        assert!(advance(&i, Event::Verdict(Verdict::Accept), AT).is_err());
         assert!(advance(
             &i,
             Event::Shipped {
                 commit: "abc".into(),
                 into: "main".into(),
             },
-            &Policy::default(),
             AT
         )
         .is_err());
@@ -1657,13 +1607,7 @@ mod tests {
         let i = go(&i, report(&i, ReportStatus::Blocked));
         assert_eq!(stop_kind(&i), StopKind::Question);
         assert!(
-            advance(
-                &i,
-                Event::Remedy(Remedy::new(RemedyKind::Answer, " ")),
-                &Policy::default(),
-                AT
-            )
-            .is_err(),
+            advance(&i, Event::Remedy(Remedy::new(RemedyKind::Answer, " ")), AT).is_err(),
             "an answer needs words"
         );
         let i = remedy(&i, RemedyKind::Answer, "The month is zero-based.");
@@ -1681,7 +1625,6 @@ mod tests {
         assert!(advance(
             &i,
             Event::Remedy(Remedy::new(RemedyKind::SendBack, "x")),
-            &Policy::default(),
             AT
         )
         .is_err());
@@ -1690,7 +1633,6 @@ mod tests {
         assert!(advance(
             &running,
             Event::Remedy(Remedy::new(RemedyKind::Retry, "")),
-            &Policy::default(),
             AT
         )
         .is_err());
@@ -1705,8 +1647,7 @@ mod tests {
             .iter()
             .position(|s| s.kind == StageKind::Review)
             .unwrap();
-        let policy = Policy::for_item(&i);
-        enter(&mut i, r, &policy, AT);
+        enter(&mut i, r, AT);
         go(&i, Event::Dispatched)
     }
 
@@ -1770,12 +1711,7 @@ mod tests {
         old.line.stages.retain(|s| s.kind != StageKind::Ship);
         let i = reviewed(&old, &["src/a.rs:3 bug"]);
         assert_eq!(i.stage_kind(), Some(StageKind::Qc));
-        if let Ok(after) = advance(
-            &i,
-            Event::Verdict(Verdict::Accept),
-            &Policy::for_item(&i),
-            AT,
-        ) {
+        if let Ok(after) = advance(&i, Event::Verdict(Verdict::Accept), AT) {
             assert!(
                 !matches!(after.state, ItemState::Done { .. }),
                 "Accept ended the review as Done without merging: {:?}",

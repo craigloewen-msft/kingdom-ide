@@ -563,13 +563,13 @@ pub struct WorkItem {
     #[serde(default)]
     pub spec: Option<String>,
     /// The Spec stage whose proposal the user approved. Once he has, the
-    /// line's autonomy level is no longer a reason to stop him again.
+    /// rework knows the plan was already agreed.
     #[serde(default)]
     pub spec_approved: Option<usize>,
     /// The latest checks, from Ship.
     #[serde(default)]
     pub checks: Vec<CheckResult>,
-    /// Reasons a human should look even if policy would let it through.
+    /// Reasons a human should look when a gate stops: shown, never deciding.
     #[serde(default)]
     pub doubts: Vec<String>,
     /// Where Ship landed the work, once it has.

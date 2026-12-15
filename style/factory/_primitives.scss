@@ -207,11 +207,6 @@ table.t tr.sel td { background: var(--amber-soft); }
 .pnode .k { color: var(--faint); font-size: 11px; margin-top: 6px; font-family: var(--mono); }
 .parrow { display: grid; place-items: center; width: 28px; color: var(--faint); flex: none; }
 
-/* ---------- autonomy slider ---------- */
-.autonomy { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; }
-.autonomy span { text-align: center; padding: 6px 4px; border: 1px solid var(--line); border-radius: 5px; font-size: 11px; color: var(--faint); }
-.autonomy span.on { border-color: var(--amber); color: var(--amber); background: var(--amber-soft); }
-
 /* ---------- control chart ---------- */
 .chart { position: relative; height: 170px; border-left: 1px solid var(--line); border-bottom: 1px solid var(--line); margin: 8px 0 4px 30px; }
 .chart .ucl, .chart .lcl, .chart .mean { position: absolute; left: 0; right: 0; border-top: 1px dashed var(--red); }

@@ -1,17 +1,15 @@
 //! The lines screen: each line laid along the seven stations every line
-//! walks, the model each agent station runs on, the autonomy the line has
-//! earned, and its settings.
+//! walks, the model each agent station runs on, which QC gates stop, and
+//! its settings.
 //!
-//! Autonomy is earned, not set. The form and the file editor can lower a
-//! line; "Raise" lifts it one level once its record clears the bar, and the
-//! server refuses anything else. Every edit is written to the project's own
+//! Which reviews an item goes through is the line's stages and nothing
+//! else: a QC gate stops every item or none. Every edit is written to the project's own
 //! `.factory/lines/<id>.toml`, copied from the built-in line first if need be.
 
-use super::metrics::pct;
 use crate::app::KingdomState;
 use crate::factory_api::LineCard;
 use kingdom_core::flow::Station;
-use kingdom_core::{Autonomy, Executor, GatePolicy, Isolation, ModelOption, Risk, StageKind};
+use kingdom_core::{Executor, GatePolicy, Isolation, ModelOption, Risk, StageKind};
 use leptos::prelude::*;
 
 /// The project a per-project screen shows: the filter's, or -- when the
@@ -176,9 +174,8 @@ fn station_blurb(station: Station) -> &'static str {
 
 fn policy_label(gate: GatePolicy) -> &'static str {
     match gate {
-        GatePolicy::Always => "always stops",
-        GatePolicy::Never => "stops only on high risk",
-        GatePolicy::Policy => "stops when autonomy or risk says",
+        GatePolicy::Always => "stops every item",
+        GatePolicy::Never => "never stops",
     }
 }
 
@@ -244,10 +241,7 @@ fn LineView(card: LineCard, project: String, reload: Callback<String>) -> impl I
                 <span class="right small muted">{format!("{} on the line now", card.in_flight)}</span>
             </div>
             <div class="pipeline stations7">{track}</div>
-            <div class="grid g2">
-                <AutonomyPanel card=card.clone() project=project.clone() reload=reload/>
-                <Settings card=card.clone() project=project.clone() reload=reload/>
-            </div>
+            <Settings card=card.clone() project=project.clone() reload=reload/>
             <RawEditor card=card project=project reload=reload/>
         </div>
     }
@@ -322,101 +316,6 @@ fn StageModel(
     }
 }
 
-#[component]
-fn AutonomyPanel(card: LineCard, project: String, reload: Callback<String>) -> impl IntoView {
-    let state = expect_context::<KingdomState>();
-    let line_id = card.line.id.clone();
-    let raise = Action::new(move |_: &()| {
-        let (project, line) = (project.clone(), line_id.clone());
-        async move {
-            match crate::factory_api::promote_line(project, line).await {
-                Ok(l) => {
-                    state.error.set(None);
-                    reload.run(format!("{} raised to {}.", l.name, l.autonomy));
-                }
-                Err(e) => state.error.set(Some(e.to_string())),
-            }
-        }
-    });
-    let r = &card.record;
-    let level = r.level;
-    let toward = (r.finished as f64 / card.bar_items.max(1) as f64).min(1.0);
-    let acceptance = r.acceptance();
-    let next = (level.0 < Autonomy::MAX).then(|| Autonomy(level.0 + 1));
-    let due = card.due.map(|to| {
-        view! {
-            <div class="callout green small">
-                <b>{format!("Earned {to}. ")}</b>
-                <button class="btn sm primary" disabled=move || raise.pending().get() on:click=move |_| {
-                    raise.dispatch(());
-                }>
-                    {format!("Raise to {to}")}
-                </button>
-            </div>
-        }
-    });
-
-    view! {
-        <div class="autonomy-panel">
-            <div class="autonomy">
-                {(0..=Autonomy::MAX)
-                    .map(|n| {
-                        view! {
-                            <span class:on={n == level.0} class:below={n < level.0}>
-                                {format!("L{n}")}
-                            </span>
-                        }
-                    })
-                    .collect_view()}
-            </div>
-            <div class="level-name">{level.to_string()}</div>
-            <p class="small">{card.meaning.clone()}</p>
-            {match next {
-                None => view! { <p class="small muted">"The top of the ladder."</p> }.into_any(),
-                Some(next) => {
-                    view! {
-                        <div class="bar-to-next">
-                            <div class="tiny muted">{format!("Toward {next}")}</div>
-                            <div class="stream-row">
-                                <span class="small">"Finished at this level"</span>
-                                <span class="tiny faint right">{format!("{} of {}", r.finished, card.bar_items)}</span>
-                                <div class="bar green"><i style=format!("width:{:.0}%", toward * 100.0)></i></div>
-                            </div>
-                            <div class="stream-row">
-                                <span class="small">"Accepted first time"</span>
-                                <span class="tiny faint right">
-                                    {format!("{} (needs {})", pct(acceptance), pct(Some(card.bar_accepted)))}
-                                </span>
-                                <div class={if acceptance.unwrap_or(0.0) >= card.bar_accepted { "bar green" } else { "bar" }}>
-                                    <i style=format!("width:{:.0}%", acceptance.unwrap_or(0.0) * 100.0)></i>
-                                </div>
-                            </div>
-                            <div class="small" class:no={r.recent_escapes > 0}>
-                                {if r.recent_escapes == 0 {
-                                    format!("No escapes in the last {} days.", card.bar_clean_days)
-                                } else {
-                                    format!("{} escape(s) in the last {} days.", r.recent_escapes, card.bar_clean_days)
-                                }}
-                            </div>
-                            {(!card.missing.is_empty())
-                                .then(|| {
-                                    view! {
-                                        <ul class="small missing">
-                                            {card.missing.iter().map(|m| view! { <li>{m.clone()}</li> }).collect_view()}
-                                        </ul>
-                                    }
-                                })}
-                            {card.next_meaning.clone().map(|m| view! { <p class="tiny faint">{format!("At {next}: {m}")}</p> })}
-                        </div>
-                    }
-                    .into_any()
-                }
-            }}
-            {due}
-        </div>
-    }
-}
-
 fn isolation_key(i: Isolation) -> &'static str {
     match i {
         Isolation::Shared => "shared",
@@ -440,9 +339,7 @@ fn Settings(card: LineCard, project: String, reload: Callback<String>) -> impl I
     let line = card.line.clone();
     let opt = |x: Option<String>| x.unwrap_or_default();
     let start: Vec<(&'static str, String)> = vec![
-        ("autonomy", line.autonomy.0.to_string()),
         ("wip", opt(line.wip.map(|w| w.to_string()))),
-        ("sample_every", line.sample_every.to_string()),
         ("repair_loops", line.repair_loops.to_string()),
         ("isolation", isolation_key(line.isolation).to_string()),
         ("auto_dispatch", risk_key(line.auto_dispatch).to_string()),
@@ -497,10 +394,8 @@ fn Settings(card: LineCard, project: String, reload: Callback<String>) -> impl I
         }
     });
 
-    let autonomy = field("autonomy");
     let isolation = field("isolation");
     let dispatch = field("auto_dispatch");
-    let level = line.autonomy.0;
     let number = move |key: &'static str, label: &'static str, hint: &'static str| {
         let s = field(key);
         view! {
@@ -522,22 +417,7 @@ fn Settings(card: LineCard, project: String, reload: Callback<String>) -> impl I
             ev.prevent_default();
             save.dispatch(key.clone());
         }>
-            <label>
-                <span>"Autonomy"</span>
-                <select on:change=move |ev| autonomy.set(event_target_value(&ev))>
-                    {(0..=level)
-                        .map(|n| {
-                            view! {
-                                <option value=n.to_string() selected=n == level>
-                                    {Autonomy(n).to_string()}
-                                </option>
-                            }
-                        })
-                        .collect_view()}
-                </select>
-            </label>
             {number("wip", "Most at once", "no limit")}
-            {number("sample_every", "At L3, check one in", "10")}
             {number("repair_loops", "Repair attempts", "3")}
             <label>
                 <span>"Walled off"</span>
@@ -565,7 +445,6 @@ fn Settings(card: LineCard, project: String, reload: Callback<String>) -> impl I
                 </button>
                 <span class="tiny faint">{move || saved.get()}</span>
             </div>
-            <p class="tiny faint">"Autonomy only goes down here. To raise it, a line has to earn it."</p>
         </form>
     }
 }

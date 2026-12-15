@@ -10,7 +10,7 @@
 //! days before it. A day outside its limits is flagged, with the likely cause
 //! when the data shows one (the build model changed).
 
-use crate::pipeline::{Autonomy, StageKind};
+use crate::pipeline::StageKind;
 use crate::work::{ItemState, TrailKind, Verdict, WatchOutcome, WorkItem};
 use crate::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -114,8 +114,6 @@ pub struct StreamStep {
 pub struct LineRow {
     pub id: String,
     pub name: String,
-    /// The level its most recent item ran at.
-    pub level: Autonomy,
     pub finished: usize,
     pub first_pass_yield: Option<f64>,
     pub escapes: usize,
@@ -432,7 +430,6 @@ fn lines(finished: &[&WorkItem], all: &[WorkItem], from: i64) -> Vec<LineRow> {
             LineRow {
                 id: id.to_string(),
                 name: latest.line.name.clone(),
-                level: latest.line.autonomy,
                 finished: mine.len(),
                 first_pass_yield: ratio(first, reviewed),
                 escapes: all

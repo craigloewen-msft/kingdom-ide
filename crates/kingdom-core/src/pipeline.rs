@@ -1,7 +1,7 @@
 //! Lines: the route a kind of work takes through the factory.
 //!
 //! A [`Pipeline`] is an ordered list of [`Stage`]s with the policy that runs
-//! them: how much it may do unseen ([`Autonomy`]), how far its agents are
+//! them: which QC gates stop for the user ([`GatePolicy`]), how far its agents are
 //! walled off ([`Isolation`]), and how many times review or a merge conflict may send work back to
 //! Build before the item stops.
 //!
@@ -33,7 +33,7 @@ pub enum StageKind {
 pub enum Executor {
     /// An agent works it, and finishes with `report_stage`.
     Agent,
-    /// The user decides, if policy says a person is needed.
+    /// The user decides, unless the line sets this gate to `never`.
     Gate,
     /// Rebase, sort out the merge, land.
     Ship,
@@ -159,15 +159,16 @@ impl fmt::Display for StageKind {
     }
 }
 
-/// When a gate stops for the user.
+/// Whether a QC gate stops for the user. The line decides, and only the
+/// line: the same stages give the same reviews for every item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum GatePolicy {
-    /// Every item stops here.
-    Always,
-    /// The line's autonomy and the item's risk decide (SPEC §5).
+    /// Every item stops here. `Policy` is what this was called when autonomy
+    /// levels could let an item through; stored items still say it.
     #[default]
-    Policy,
-    /// Never stops, except that HIGH risk always does.
+    #[serde(alias = "Policy")]
+    Always,
+    /// No item stops here.
     Never,
 }
 
@@ -175,39 +176,8 @@ impl GatePolicy {
     pub fn key(&self) -> &'static str {
         match self {
             GatePolicy::Always => "always",
-            GatePolicy::Policy => "policy",
             GatePolicy::Never => "never",
         }
-    }
-}
-
-/// How much a line may do without a person (SPEC §5.1): L0 to L4.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Autonomy(pub u8);
-
-impl Autonomy {
-    pub const MAX: u8 = 4;
-
-    pub fn name(&self) -> &'static str {
-        match self.0 {
-            0 => "Suggest",
-            1 => "Propose",
-            2 => "Build to review",
-            3 => "Ship with sampling",
-            _ => "Lights-out",
-        }
-    }
-}
-
-impl Default for Autonomy {
-    fn default() -> Self {
-        Autonomy(2)
-    }
-}
-
-impl fmt::Display for Autonomy {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "L{} {}", self.0, self.name())
     }
 }
 
@@ -283,8 +253,6 @@ pub struct Pipeline {
     /// Request kinds this line takes: `bug`, `feature`, `pr`.
     #[serde(default)]
     pub accepts: Vec<String>,
-    #[serde(default)]
-    pub autonomy: Autonomy,
     /// Its own network by default, so two items never collide on a port.
     #[serde(default = "default_isolation")]
     pub isolation: Isolation,
@@ -297,9 +265,6 @@ pub struct Pipeline {
     /// How many times review or Ship may send work back to Build before it stops.
     #[serde(default = "default_repair_loops")]
     pub repair_loops: u32,
-    /// At L3, one item in this many goes to QC anyway.
-    #[serde(default = "default_sample_every")]
-    pub sample_every: u32,
     /// Most items of this line running at once.
     #[serde(default)]
     pub wip: Option<u32>,
@@ -313,10 +278,6 @@ pub struct Pipeline {
 
 fn default_repair_loops() -> u32 {
     2
-}
-
-fn default_sample_every() -> u32 {
-    5
 }
 
 fn default_isolation() -> Isolation {
@@ -333,12 +294,10 @@ impl Pipeline {
             id: id.into(),
             name: name.into(),
             accepts: accepts.iter().map(|s| s.to_string()).collect(),
-            autonomy: Autonomy::default(),
             isolation: Isolation::Isolated,
             ports: Vec::new(),
             budget: Budget::default(),
             repair_loops: default_repair_loops(),
-            sample_every: default_sample_every(),
             wip: None,
             auto_dispatch: default_auto_dispatch(),
             stages,
@@ -408,7 +367,7 @@ impl Pipeline {
     /// order on an ordinary line, tied to the pull request), or accepts --
     /// and Ship approves and merges it on GitHub with his `gh`.
     pub fn pr_review() -> Self {
-        let mut line = Self::built_in(
+        Self::built_in(
             "pr-review",
             "PR review",
             &["pr"],
@@ -418,9 +377,7 @@ impl Pipeline {
                 Stage::of(StageKind::Qc).gated(GatePolicy::Always),
                 Stage::of(StageKind::Ship),
             ],
-        );
-        line.autonomy = Autonomy(1);
-        line
+        )
     }
 
     /// The brief for `kind` on this line. A pull request's review differs
@@ -488,7 +445,6 @@ impl Pipeline {
         let mut put = |key: &str, value: String| out.push_str(&format!("{key} = {value}\n"));
         put("name", quote(&self.name));
         put("accepts", list(self.accepts.iter().map(|a| quote(a))));
-        put("autonomy", self.autonomy.0.to_string());
         put(
             "isolation",
             quote(match self.isolation {
@@ -511,7 +467,6 @@ impl Pipeline {
             put("budget", format!("{{ {} }}", budget.join(", ")));
         }
         put("repair_loops", self.repair_loops.to_string());
-        put("sample_every", self.sample_every.to_string());
         if let Some(wip) = self.wip {
             put("wip", wip.to_string());
         }
@@ -648,8 +603,10 @@ struct RawLine {
     name: String,
     #[serde(default)]
     accepts: Vec<String>,
+    /// Autonomy levels are gone; a line file written before still loads.
     #[serde(default)]
-    autonomy: Option<u8>,
+    #[allow(dead_code)]
+    autonomy: Option<toml::Value>,
     #[serde(default)]
     isolation: Option<String>,
     #[serde(default)]
@@ -658,8 +615,10 @@ struct RawLine {
     budget: Option<Budget>,
     #[serde(default)]
     repair_loops: Option<u32>,
+    /// Audit sampling is gone with autonomy; accepted and ignored.
     #[serde(default)]
-    sample_every: Option<u32>,
+    #[allow(dead_code)]
+    sample_every: Option<toml::Value>,
     #[serde(default)]
     wip: Option<u32>,
     #[serde(default)]
@@ -709,16 +668,6 @@ impl RawLine {
         if self.name.trim().is_empty() {
             return Err(bad("name".into(), "a line needs a name".into()));
         }
-        let autonomy = match self.autonomy {
-            None => Autonomy::default(),
-            Some(n) if n <= Autonomy::MAX => Autonomy(n),
-            Some(n) => {
-                return Err(bad(
-                    "autonomy".into(),
-                    format!("{n} is not a level; use 0 to {}", Autonomy::MAX),
-                ))
-            }
-        };
         let isolation = match self.isolation.as_deref().map(str::to_ascii_lowercase) {
             None => Isolation::Isolated,
             Some(s) if s == "shared" => Isolation::Shared,
@@ -731,12 +680,6 @@ impl RawLine {
                 ))
             }
         };
-        if self.sample_every == Some(0) {
-            return Err(bad(
-                "sample_every".into(),
-                "must be at least 1 (1 samples every item)".into(),
-            ));
-        }
         let auto_dispatch = match self.auto_dispatch.as_deref().map(str::to_ascii_lowercase) {
             None => default_auto_dispatch(),
             Some(r) => match r.as_str() {
@@ -810,12 +753,13 @@ impl RawLine {
                     }
                     match g.as_str() {
                         "always" => GatePolicy::Always,
-                        "policy" => GatePolicy::Policy,
+                        // What `always` was before autonomy levels went.
+                        "policy" => GatePolicy::Always,
                         "never" => GatePolicy::Never,
                         _ => {
                             return Err(bad(
                                 at("gate"),
-                                format!("\"{g}\" is not one of always, policy, never"),
+                                format!("\"{g}\" is not one of always, never"),
                             ))
                         }
                     }
@@ -860,12 +804,10 @@ impl RawLine {
             id: id.into(),
             name: self.name,
             accepts: self.accepts,
-            autonomy,
             isolation,
             ports: self.ports,
             budget: self.budget.unwrap_or_default(),
             repair_loops: self.repair_loops.unwrap_or_else(default_repair_loops),
-            sample_every: self.sample_every.unwrap_or_else(default_sample_every),
             wip: self.wip,
             auto_dispatch,
             stages,
@@ -921,7 +863,7 @@ mod tests {
 
     /// Every built-in line proposes first: Triage, Spec, then a QC gate that
     /// always stops, so the user approves the plan before any work. A line that
-    /// ships then needs QC again only when policy says so.
+    /// ships stops again at Ship QC for every item.
     #[test]
     fn every_built_in_line_is_specified_and_approved_before_work() {
         // A pull request's job is fixed -- review it -- so it has no spec.
@@ -940,7 +882,7 @@ mod tests {
             assert_eq!(line.spec_before_gate(2), Some(1));
             if line.stages.iter().any(|s| s.kind == StageKind::Ship) {
                 let last_qc = line.stages.iter().rposition(|s| s.kind == StageKind::Qc);
-                assert_eq!(line.stages[last_qc.unwrap()].gate, GatePolicy::Policy);
+                assert_eq!(line.stages[last_qc.unwrap()].gate, GatePolicy::Always);
             }
         }
     }
@@ -980,7 +922,8 @@ signals = ["issue_reopened"]
         let line =
             Pipeline::from_toml("bug", "bug.toml", SPEC_EXAMPLE, LineOrigin::BuiltIn).unwrap();
         assert_eq!(line.name, "Bug fix");
-        assert_eq!(line.autonomy, Autonomy(3));
+        // Written before autonomy levels went: `policy` reads as `always`.
+        assert_eq!(line.stages[3].gate, GatePolicy::Always);
         assert_eq!(line.isolation, Isolation::Isolated);
         assert_eq!(line.ports, vec![3000]);
         assert_eq!(line.budget.wall_minutes, Some(90));
@@ -1017,8 +960,8 @@ signals = ["issue_reopened"]
                 "stage[0].checks",
             ),
             (
-                "name = \"x\"\nautonomy = 9\n[[stage]]\nkind = \"qc\"\n",
-                "autonomy",
+                "name = \"x\"\n[[stage]]\nkind = \"qc\"\ngate = \"policy-ish\"\n",
+                "stage[0].gate",
             ),
             ("name = \"x\"\n", "stage"),
         ] {

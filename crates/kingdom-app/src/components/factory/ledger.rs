@@ -53,8 +53,7 @@ pub fn LedgerPage() -> impl IntoView {
                     <h1>"Shipped ledger"</h1>
                     <p>
                         "Everything finished, newest first. Shipped work is watched after it lands \
-                         \u{2014} a revert, a reopened issue or a red build counts as an escape, \
-                         and an escape lowers its line's autonomy."
+                         \u{2014} a revert, a reopened issue or a red build counts as an escape."
                     </p>
                 </div>
                 <div class="actions seg">

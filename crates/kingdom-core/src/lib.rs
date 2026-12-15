@@ -19,10 +19,10 @@
 //!
 //! See `AGENTS.md` at the repository root for the philosophy behind this.
 
-pub mod autonomy;
 pub mod charter;
 pub mod discussion;
 pub mod flow;
+pub mod gate;
 pub mod guards;
 pub mod ids;
 pub mod intake;
@@ -44,10 +44,10 @@ pub mod services;
 pub mod stop;
 pub mod work;
 
-pub use autonomy::{Bar, Promotion, ReviewReason, TrackRecord};
 pub use discussion::{
     discussion_brief, Discussion, DiscussionDelta, ReviewThread, SubmittedReview, ThreadComment,
 };
+pub use gate::ReviewReason;
 pub use ids::*;
 pub use intake::{
     Decision, External, IntakeOverview, Request, RequestId, RequestState, ReviewedMark, SourceCard,
@@ -58,7 +58,7 @@ pub use metrics::Metrics;
 pub use model::*;
 pub use permissions::*;
 pub use pipeline::{
-    Autonomy, Budget, Executor, GatePolicy, LineError, LineOrigin, Pipeline, Stage, StageKind,
+    Budget, Executor, GatePolicy, LineError, LineOrigin, Pipeline, Stage, StageKind,
 };
 pub use plant::{LineIsolation, Machine, PlantStatus};
 pub use pull_request::{

@@ -14,9 +14,9 @@
 //! the work verified. `gh` failing -- not installed, not logged in, no CI --
 //! is no signal at all, never an escape.
 
-use super::{engine, lines};
+use super::engine;
 use crate::api::lock;
-use kingdom_core::{flow, CityId, ItemState, Timestamp, WatchOutcome, WorkItem, WorkItemId};
+use kingdom_core::{flow, ItemState, Timestamp, WatchOutcome, WorkItem, WorkItemId};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -233,64 +233,15 @@ fn parse_time(text: &str) -> Option<i64> {
     Some(((days * 24 + h) * 60 + min) * 60_000 + s * 1000)
 }
 
-/// Records that `id` escaped and lowers its line. Also what the ledger's "Report escape" calls.
+/// Records that `id` escaped. Also what the ledger's "Report escape" calls.
 pub fn escape(id: &WorkItemId, signal: &str) -> Result<WorkItem, String> {
     let signal = signal.trim();
     if signal.is_empty() {
         return Err("Say what went wrong.".into());
     }
     let now = Timestamp::now().ok_or("The clock is unreadable.")?;
-    let item = engine::amend(id, |i| flow::escape(i, signal, Some(now)))?
-        .ok_or_else(|| format!("{id} has not shipped, or its escape is already recorded."))?;
-    if let Err(e) = demote(&item) {
-        leptos::logging::warn!("could not lower {}'s line: {e}", item.id);
-    }
-    Ok(item)
-}
-
-/// Lowers the escaped item's line a level in its project: the line file, and
-/// the snapshot every unfinished item on that line carries.
-fn demote(item: &WorkItem) -> Result<(), String> {
-    let project_root =
-        engine::project_root(&item.project).ok_or("Its project is no longer in this factory.")?;
-    let line = lines::find(&project_root, &item.line.id)?;
-    let from = line.autonomy;
-    if from.0 == 0 {
-        return Ok(());
-    }
-    let to = kingdom_core::autonomy::demote(from);
-    lines::set_autonomy(&project_root, &line.id, to)?;
-    lower_in_flight(&item.project, &line.id, to);
-    Ok(())
-}
-
-fn lower_in_flight(project: &CityId, line: &str, to: kingdom_core::Autonomy) {
-    let ids: Vec<WorkItemId> = match lock() {
-        Ok(k) => k
-            .items
-            .iter()
-            .filter(|i| {
-                &i.project == project
-                    && i.line.id == line
-                    && !i.state.is_settled()
-                    && i.line.autonomy > to
-            })
-            .map(|i| i.id.clone())
-            .collect(),
-        Err(_) => return,
-    };
-    for id in ids {
-        let _ = engine::amend(&id, |i| {
-            let mut next = i.clone();
-            next.line.autonomy = to;
-            next.log(
-                Timestamp::now(),
-                kingdom_core::TrailKind::Note,
-                format!("Its line was lowered to {to} after an escape."),
-            );
-            Some(next)
-        });
-    }
+    engine::amend(id, |i| flow::escape(i, signal, Some(now)))?
+        .ok_or_else(|| format!("{id} has not shipped, or its escape is already recorded."))
 }
 
 #[cfg(test)]

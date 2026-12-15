@@ -18,7 +18,7 @@
 
 use super::store;
 use crate::api::lock;
-use kingdom_core::flow::{self, Event, Policy};
+use kingdom_core::flow::{self, Event};
 use kingdom_core::work::SlotKind;
 use kingdom_core::{
     stop, CheckResult, CityId, Effect, Entry, ItemState, PlanId, PlanStatus, Speaker, StageKind,
@@ -658,9 +658,7 @@ pub fn apply(id: &WorkItemId, event: Event) -> Result<WorkItem, String> {
             .position(|i| &i.id == id)
             .ok_or_else(|| format!("There is no {id} in this factory."))?;
         let before = k.items[index].clone();
-        let policy = Policy::for_item(&before);
-        let next =
-            flow::advance(&before, event.clone(), &policy, Timestamp::now()).map_err(|r| r.0)?;
+        let next = flow::advance(&before, event.clone(), Timestamp::now()).map_err(|r| r.0)?;
         k.items[index] = next.clone();
         if let Err(e) = store::save(&root, &next) {
             leptos::logging::warn!("could not save {id}: {e}");
@@ -797,8 +795,7 @@ pub fn create_with(
             at,
         );
         shape(&mut item);
-        let policy = Policy::for_item(&item);
-        flow::enter(&mut item, 0, &policy, at);
+        flow::enter(&mut item, 0, at);
         store::save(&root, &item).map_err(|e| format!("Could not record the order: {e}"))?;
         k.items.push(item.clone());
         item

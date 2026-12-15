@@ -845,46 +845,10 @@ async fn a_run_going_in_circles_is_stopped() {
 
 // ------------------------------------------------------------------- M4 --
 
-/// At L0 nothing is built until the user says so: the item waits before its
-/// build stage, and a go-ahead lets it build on to QC as usual.
+/// Shipped work that is then reverted is an escape: the item says so, and
+/// a proposal is filed explaining why. Its line is left as it is.
 #[tokio::test]
-async fn a_line_at_l0_waits_for_a_go_ahead_before_it_builds() {
-    let _gate = GLOBAL_KINGDOM.lock().await;
-    let _floor = floor();
-    let mut l0 = line();
-    l0.autonomy = kingdom_core::Autonomy(0);
-
-    let id = engine::create(&CityId::new("c1"), "Add a greeting", l0)
-        .unwrap()
-        .id;
-    let asked = until(&id, "the go-ahead", |i| {
-        matches!(i.state, ItemState::Waiting(_))
-    })
-    .await;
-    let ItemState::Waiting(gate) = &asked.state else {
-        unreachable!()
-    };
-    assert!(gate.before, "it asks before building: {gate:?}");
-    assert_eq!(asked.stage_kind(), Some(StageKind::Build));
-    assert!(asked.run.is_none(), "no agent has started");
-
-    engine::apply(&id, Event::Verdict(kingdom_core::Verdict::Accept)).unwrap();
-    let qc = until(
-        &id,
-        "QC",
-        |i| matches!(&i.state, ItemState::Waiting(g) if !g.before),
-    )
-    .await;
-    assert_eq!(qc.stage_kind(), Some(StageKind::Qc));
-    assert!(qc.verdicts.is_empty(), "a go-ahead is not a QC verdict");
-    finish(&id).await;
-}
-
-/// Shipped work that is then reverted is an escape: the item says so, its
-/// line drops a level in the project (and so does the line's unfinished
-/// work), and a proposal is filed explaining why.
-#[tokio::test]
-async fn a_reverted_ship_escapes_and_lowers_its_line() {
+async fn a_reverted_ship_escapes() {
     let _gate = GLOBAL_KINGDOM.lock().await;
     let floor = floor();
     let gh_dir = tempfile::tempdir().unwrap();
@@ -904,19 +868,6 @@ async fn a_reverted_ship_escapes_and_lowers_its_line() {
         Some(kingdom_core::WatchOutcome::Watching { .. })
     ));
 
-    // Another item on the line, stopped before it starts.
-    let other = engine::create(&CityId::new("c1"), "Something else", line())
-        .unwrap()
-        .id;
-    engine::apply(
-        &other,
-        Event::Stop {
-            why: "held".into(),
-            kind: StopKind::Pulled,
-        },
-    )
-    .unwrap();
-
     // Nothing wrong yet: the watch finds nothing.
     assert_eq!(super::watch::check().await, 0);
 
@@ -931,13 +882,9 @@ async fn a_reverted_ship_escapes_and_lowers_its_line() {
         "{:?}",
         escaped.outcome
     );
-    let lowered = super::lines::find(&floor.project, "bug-fix").unwrap();
-    assert_eq!(lowered.autonomy, kingdom_core::Autonomy(1));
-    assert!(super::lines::project_file(&floor.project, "bug-fix").exists());
-    assert_eq!(
-        engine::item(&other).unwrap().line.autonomy,
-        kingdom_core::Autonomy(1),
-        "unfinished work on the line is lowered too"
+    assert!(
+        !super::lines::project_file(&floor.project, "bug-fix").exists(),
+        "an escape does not rewrite the line"
     );
 
     // Once is enough.
