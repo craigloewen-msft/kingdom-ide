@@ -2,7 +2,7 @@
 //!
 //! A [`Pipeline`] is an ordered list of [`Stage`]s with the policy that runs
 //! them: how much it may do unseen ([`Autonomy`]), how far its agents are
-//! walled off ([`Isolation`]), and how many times Verify may send work back to
+//! walled off ([`Isolation`]), and how many times review or a merge conflict may send work back to
 //! Build before the item stops.
 //!
 //! Lines are TOML files (SPEC §4.3). A project's `.factory/lines/` wins over the
@@ -10,7 +10,7 @@
 //! here. Reading the directories is the server's job; parsing and validating a
 //! file is here, so the rules are the same wherever a line comes from.
 
-use crate::{CityKind, Isolation, Permissions};
+use crate::{Isolation, Permissions};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -22,7 +22,6 @@ pub enum StageKind {
     Spec,
     Build,
     Integrate,
-    Verify,
     Review,
     Qc,
     Ship,
@@ -34,24 +33,21 @@ pub enum StageKind {
 pub enum Executor {
     /// An agent works it, and finishes with `report_stage`.
     Agent,
-    /// Commands run in the item's worktree.
-    Checks,
     /// The user decides, if policy says a person is needed.
     Gate,
-    /// Rebase, re-check, fast-forward.
+    /// Rebase, sort out the merge, land.
     Ship,
     /// Not built yet: the item walks straight through, and the trail says so.
     Pass,
 }
 
 impl StageKind {
-    pub const ALL: [StageKind; 10] = [
+    pub const ALL: [StageKind; 9] = [
         StageKind::Triage,
         StageKind::Reproduce,
         StageKind::Spec,
         StageKind::Build,
         StageKind::Integrate,
-        StageKind::Verify,
         StageKind::Review,
         StageKind::Qc,
         StageKind::Ship,
@@ -65,7 +61,6 @@ impl StageKind {
             StageKind::Spec => "spec",
             StageKind::Build => "build",
             StageKind::Integrate => "integrate",
-            StageKind::Verify => "verify",
             StageKind::Review => "review",
             StageKind::Qc => "qc",
             StageKind::Ship => "ship",
@@ -80,7 +75,6 @@ impl StageKind {
             StageKind::Spec => "Spec",
             StageKind::Build => "Build",
             StageKind::Integrate => "Integrate",
-            StageKind::Verify => "Verify",
             StageKind::Review => "Review",
             StageKind::Qc => "QC",
             StageKind::Ship => "Ship",
@@ -99,7 +93,6 @@ impl StageKind {
             | StageKind::Build
             | StageKind::Integrate
             | StageKind::Review => Executor::Agent,
-            StageKind::Verify => Executor::Checks,
             StageKind::Qc => Executor::Gate,
             StageKind::Ship => Executor::Ship,
             StageKind::Triage | StageKind::Watch => Executor::Pass,
@@ -116,7 +109,7 @@ impl StageKind {
         }
     }
 
-    /// Whether an agent at this station changes the work, so Verify's failures
+    /// Whether an agent at this station changes the work, so review findings
     /// and QC's rework notes come back to it.
     pub fn builds(&self) -> bool {
         matches!(self, StageKind::Build | StageKind::Integrate)
@@ -216,54 +209,6 @@ impl fmt::Display for Autonomy {
     }
 }
 
-/// One check Verify runs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Check {
-    pub name: String,
-    /// `None` for a named check, resolved by the server (see
-    /// [`Check::resolve`]); a check that resolves to nothing is skipped and
-    /// makes the item uncertain.
-    #[serde(default)]
-    pub cmd: Option<String>,
-}
-
-impl Check {
-    pub fn named(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            cmd: None,
-        }
-    }
-
-    pub fn command(name: impl Into<String>, cmd: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            cmd: Some(cmd.into()),
-        }
-    }
-
-    /// The command to run in a project of `kind`, if there is one.
-    ///
-    /// `tests` is the one named check today: the project's ordinary test
-    /// command, guessed from its stack. Anything else named and not given a
-    /// `cmd` has nothing to run yet.
-    pub fn resolve(&self, kind: CityKind) -> Option<String> {
-        if let Some(cmd) = &self.cmd {
-            return Some(cmd.clone());
-        }
-        match self.name.as_str() {
-            "tests" => match kind {
-                CityKind::Rust => Some("cargo test --quiet".into()),
-                CityKind::Node => Some("npm test --silent".into()),
-                CityKind::Python => Some("python -m pytest -q".into()),
-                CityKind::Go => Some("go test ./...".into()),
-                CityKind::Mixed | CityKind::Unknown => None,
-            },
-            _ => None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Stage {
     pub kind: StageKind,
@@ -273,8 +218,6 @@ pub struct Stage {
     pub permissions: Permissions,
     #[serde(default)]
     pub gate: GatePolicy,
-    #[serde(default)]
-    pub checks: Vec<Check>,
     /// Extra words for this station's agent, after its standard brief.
     #[serde(default)]
     pub instructions: Option<String>,
@@ -291,7 +234,6 @@ impl Stage {
             model: None,
             permissions: kind.default_permissions(),
             gate: GatePolicy::default(),
-            checks: Vec::new(),
             instructions: None,
             window: None,
         }
@@ -299,11 +241,6 @@ impl Stage {
 
     fn gated(mut self, gate: GatePolicy) -> Self {
         self.gate = gate;
-        self
-    }
-
-    fn checking(mut self, checks: Vec<Check>) -> Self {
-        self.checks = checks;
         self
     }
 }
@@ -355,7 +292,7 @@ pub struct Pipeline {
     pub ports: Vec<u16>,
     #[serde(default)]
     pub budget: Budget,
-    /// How many times Verify may send work back to Build before it stops.
+    /// How many times review or Ship may send work back to Build before it stops.
     #[serde(default = "default_repair_loops")]
     pub repair_loops: u32,
     /// At L3, one item in this many goes to QC anyway.
@@ -407,7 +344,7 @@ impl Pipeline {
         }
     }
 
-    /// Reproduce, fix, verify, review, ship.
+    /// Reproduce, fix, review, ship.
     pub fn bug_fix() -> Self {
         Self::built_in(
             "bug-fix",
@@ -419,14 +356,13 @@ impl Pipeline {
                 Stage::of(StageKind::Qc).gated(GatePolicy::Always),
                 Stage::of(StageKind::Reproduce),
                 Stage::of(StageKind::Build),
-                Stage::of(StageKind::Verify).checking(vec![Check::named("tests")]),
                 Stage::of(StageKind::Qc),
                 Stage::of(StageKind::Ship),
             ],
         )
     }
 
-    /// A small feature or chore: spec, build, verify, review, ship. The spec
+    /// A small feature or chore: spec, build, review, ship. The spec
     /// is not stopped for on its own; QC shows it beside the result.
     pub fn change() -> Self {
         Self::built_in(
@@ -438,7 +374,6 @@ impl Pipeline {
                 Stage::of(StageKind::Spec),
                 Stage::of(StageKind::Qc).gated(GatePolicy::Always),
                 Stage::of(StageKind::Build),
-                Stage::of(StageKind::Verify).checking(vec![Check::named("tests")]),
                 Stage::of(StageKind::Qc),
                 Stage::of(StageKind::Ship),
             ],
@@ -458,7 +393,6 @@ impl Pipeline {
                 Stage::of(StageKind::Spec),
                 Stage::of(StageKind::Qc).gated(GatePolicy::Always),
                 Stage::of(StageKind::Build),
-                Stage::of(StageKind::Verify).checking(vec![Check::named("tests")]),
                 Stage::of(StageKind::Review),
                 Stage::of(StageKind::Qc),
                 Stage::of(StageKind::Ship),
@@ -473,7 +407,7 @@ impl Pipeline {
     /// branch (`begin_fix`) that pushes one commit to it, never merges it.
     ///
     /// There is deliberately no separate "fix" line: a pull request is never
-    /// landed by the factory, so a Build ► Verify ► Ship line over it would
+    /// landed by the factory, so a Build ► Ship line over it would
     /// ship to the wrong place, and nothing could feed it.
     pub fn pr_review() -> Self {
         let mut line = Self::built_in(
@@ -604,13 +538,6 @@ impl Pipeline {
             }
             if stage.kind == StageKind::Qc && stage.gate != GatePolicy::default() {
                 out.push_str(&format!("gate = {}\n", quote(stage.gate.key())));
-            }
-            if !stage.checks.is_empty() {
-                let checks = stage.checks.iter().map(|c| match &c.cmd {
-                    None => quote(&c.name),
-                    Some(cmd) => format!("{{ name = {}, cmd = {} }}", quote(&c.name), quote(cmd)),
-                });
-                out.push_str(&format!("checks = {}\n", list(checks)));
             }
             if let Some(text) = &stage.instructions {
                 out.push_str(&format!("instructions = {}\n", quote(text)));
@@ -752,8 +679,9 @@ struct RawStage {
     permissions: Option<String>,
     #[serde(default)]
     gate: Option<String>,
+    /// Refused with a reason: no station runs checks any more.
     #[serde(default)]
-    checks: Vec<RawCheck>,
+    checks: Option<toml::Value>,
     #[serde(default)]
     instructions: Option<String>,
     // Read by stations that are not built yet. Accepted so a line written to
@@ -769,17 +697,6 @@ struct RawStage {
     #[serde(default)]
     #[allow(dead_code)]
     signals: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RawCheck {
-    Named(String),
-    Command {
-        #[serde(default)]
-        name: Option<String>,
-        cmd: String,
-    },
 }
 
 impl RawLine {
@@ -845,7 +762,16 @@ impl RawLine {
         let mut stages = Vec::with_capacity(self.stages.len());
         for (i, raw) in self.stages.into_iter().enumerate() {
             let at = |f: &str| format!("stage[{i}].{f}");
-            let Some(kind) = StageKind::from_key(&raw.kind.to_ascii_lowercase()) else {
+            let key = raw.kind.to_ascii_lowercase();
+            if key == "verify" {
+                return Err(bad(
+                    at("kind"),
+                    "the verify station was removed: Build's agent runs the tests. Delete \
+                     this stage"
+                        .to_string(),
+                ));
+            }
+            let Some(kind) = StageKind::from_key(&key) else {
                 let known: Vec<&str> = StageKind::ALL.iter().map(StageKind::key).collect();
                 return Err(bad(
                     at("kind"),
@@ -896,27 +822,14 @@ impl RawLine {
                     }
                 }
             };
-            if !raw.checks.is_empty() && kind != StageKind::Verify {
+            if raw.checks.is_some() {
                 return Err(bad(
                     at("checks"),
-                    format!(
-                        "only a verify stage runs checks, and this is {}",
-                        kind.key()
-                    ),
+                    "no station runs checks: Build's agent runs the tests, and Ship only \
+                     merges. Remove this setting"
+                        .to_string(),
                 ));
             }
-            let checks = raw
-                .checks
-                .into_iter()
-                .enumerate()
-                .map(|(n, c)| match c {
-                    RawCheck::Named(name) => Check::named(name),
-                    RawCheck::Command { name, cmd } => Check {
-                        name: name.unwrap_or_else(|| format!("check {}", n + 1)),
-                        cmd: Some(cmd),
-                    },
-                })
-                .collect();
             if let Some(window) = &raw.window {
                 if kind != StageKind::Watch {
                     return Err(bad(
@@ -939,7 +852,6 @@ impl RawLine {
                 model: raw.model,
                 permissions,
                 gate,
-                checks,
                 instructions: raw.instructions,
                 window: raw.window,
             });
@@ -1052,12 +964,9 @@ permissions = "full"
 [[stage]]
 kind = "build"
 [[stage]]
-kind = "verify"
-checks = ["ci", { name = "unit", cmd = "cargo test" }]
-judge_model = "gpt-6.2-sol"
-[[stage]]
 kind = "qc"
 gate = "policy"
+judge_model = "gpt-6.2-sol"
 [[stage]]
 kind = "ship"
 via = "pr+merge_queue"
@@ -1076,13 +985,8 @@ signals = ["issue_reopened"]
         assert_eq!(line.isolation, Isolation::Isolated);
         assert_eq!(line.ports, vec![3000]);
         assert_eq!(line.budget.wall_minutes, Some(90));
-        assert_eq!(line.stages.len(), 7);
+        assert_eq!(line.stages.len(), 6);
         assert_eq!(line.stages[1].model.as_deref(), Some("sonnet-5.5"));
-        assert_eq!(line.stages[3].checks[0], Check::named("ci"));
-        assert_eq!(
-            line.stages[3].checks[1],
-            Check::command("unit", "cargo test")
-        );
     }
 
     #[test]
@@ -1110,7 +1014,7 @@ signals = ["issue_reopened"]
                 "stage[0].gate",
             ),
             (
-                "name = \"x\"\n[[stage]]\nkind = \"qc\"\nchecks = [\"ci\"]\n",
+                "name = \"x\"\n[[stage]]\nkind = \"ship\"\nchecks = [\"tests\"]\n",
                 "stage[0].checks",
             ),
             (
@@ -1134,21 +1038,30 @@ signals = ["issue_reopened"]
     }
 
     #[test]
-    fn build_stage_is_found_behind_verify() {
+    fn no_built_in_line_has_a_verify_station() {
+        for line in Pipeline::built_ins() {
+            let keys: Vec<&str> = line.stages.iter().map(|s| s.kind.key()).collect();
+            assert!(!keys.contains(&"verify"), "{}: {keys:?}", line.id);
+        }
+        // Build hands straight to QC on the bug-fix line.
         let line = Pipeline::bug_fix();
-        assert_eq!(line.build_stage_before(5), Some(4));
-        assert_eq!(line.build_stage_before(3), None);
+        assert_eq!(line.stages[4].kind, StageKind::Build);
+        assert_eq!(line.stages[5].kind, StageKind::Qc);
     }
 
     #[test]
-    fn the_tests_check_resolves_by_stack() {
-        let check = Check::named("tests");
-        assert_eq!(
-            check.resolve(CityKind::Rust).as_deref(),
-            Some("cargo test --quiet")
-        );
-        assert_eq!(check.resolve(CityKind::Unknown), None);
-        assert_eq!(Check::named("ci").resolve(CityKind::Rust), None);
+    fn a_verify_stage_in_a_line_file_is_refused_with_why() {
+        let text = "name = \"x\"\n[[stage]]\nkind = \"build\"\n[[stage]]\nkind = \"verify\"\n";
+        let err = Pipeline::from_toml("x", "x.toml", text, LineOrigin::BuiltIn).unwrap_err();
+        assert_eq!(err.field, "stage[1].kind");
+        assert!(err.message.contains("Delete this stage"), "{err}");
+    }
+
+    #[test]
+    fn build_stage_is_found_behind_review() {
+        let line = Pipeline::feature();
+        assert_eq!(line.build_stage_before(4), Some(3));
+        assert_eq!(line.build_stage_before(2), None);
     }
 
     #[test]

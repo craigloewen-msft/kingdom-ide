@@ -2518,7 +2518,7 @@ pub async fn finish_plan(plan: String, how: Disposition) -> Result<Plan, ServerF
 /// held once it is over -- the half of [`finish_plan`] after git has spoken.
 ///
 /// Shared with the factory, whose ship station lands work by the same steps
-/// with a re-check in between (see `factory::ship`), so a plan the factory
+/// (see `factory::ship`), so a plan the factory
 /// lands is settled exactly as one the user merged.
 #[cfg(feature = "ssr")]
 pub(crate) async fn conclude(

@@ -68,7 +68,7 @@ in the code.** The metaphor itself changes from kingdom to factory.
 | source | `Source` | GitHub issues, PR review requests, Sentry, CI, Slack, schedules, email, manual |
 | work order, unit | `WorkItem` | The thing that flows. Id `WO-212` |
 | line | `Pipeline` | Recipe: ordered stages, policy, budgets, autonomy |
-| station | `Stage` | One step on a pipeline: triage, spec, build, verify, QC, ship, watch |
+| station | `Stage` | One step on a pipeline: triage, spec, build, review, QC, ship, watch |
 | gate | `Gate` | A stage that waits for a human verdict |
 | run | `Run` | One agent executing one stage for one item (today's `Plan` turn loop) |
 | traveler | `Trail` | Append-only history of a work item: stages, runs, verdicts, cost |
@@ -90,13 +90,13 @@ Builder, Tester, Reviewer, Integrator, Watcher, Retro}`.
 ## 4. The flow
 
 ```
- Sources ─► Intake ─► Triage ─┬─► Line: Bug fix ───────► Reproduce ► Build ► Verify ► [QC] ► Ship ► Watch
-                              ├─► Line: Feature ─► Spec ► [Spec gate] ► Build×N ► Integrate ► Verify ► [QC] ► Ship ► Watch
+ Sources ─► Intake ─► Triage ─┬─► Line: Bug fix ───────► Reproduce ► Build ► [QC] ► Ship ► Watch
+                              ├─► Line: Feature ─► Spec ► [Spec gate] ► Build×N ► Integrate ► [QC] ► Ship ► Watch
                               ├─► Line: PR review ─► Check out ► Review ► [QC] ─┬─► Post comments
                               │                                                 └─► Fix ► Build ► Push to the PR
-                              ├─► Line: Dependency bump ─► Bump ► Verify ► [QC?] ► Ship
-                              ├─► Line: Incident ─► Mitigate? ► Build ► Verify ► [QC] ► Ship ► Watch
-                              ├─► Line: Migration/chore ─► Sample ► Sweep ► Verify ► [QC] ► Ship
+                              ├─► Line: Dependency bump ─► Bump ► [QC?] ► Ship
+                              ├─► Line: Incident ─► Mitigate? ► Build ► [QC] ► Ship ► Watch
+                              ├─► Line: Migration/chore ─► Sample ► Sweep ► [QC] ► Ship
                               └─► needs you / duplicate / declined
             [ ] = gate.  Whether a gate stops a given item depends on the line's autonomy and the item's risk.
 ```
@@ -162,10 +162,6 @@ kind = "build"
 model = "sonnet-5.5"
 permissions = "full"
 [[stage]]
-kind = "verify"
-checks = ["ci", "browser_tour", "holdouts", "judge"]
-judge_model = "gpt-6.2-sol"   # must differ in family from the builder
-[[stage]]
 kind = "qc"
 gate = "policy"               # always | policy | never
 [[stage]]
@@ -189,14 +185,13 @@ them are today's flows: **PR review** is `begin_review` → findings →
 | Reproduce | Tester | Full | A failing test or recorded browser repro exists | Can't reproduce (asks the user or the reporter) |
 | Spec | Planner | Propose | Spec with acceptance criteria, non-goals, task split, file ownership | Ambiguity (asks) |
 | Spec gate | the user | none | Approved; margin notes send it back | n/a |
-| Build | Builder (×N in parallel for split tasks) | Full | Its tasks' checks pass locally | Budget, loop detected, lease timeout |
+| Build | Builder (×N in parallel for split tasks) | Full | It has run the tests and they pass; the guards find no weakened test | Budget, loop detected, lease timeout, test weakened |
 | Integrate | Integrator | Full | Task branches merged, conflicts resolved, re-run green | Conflict it can't resolve |
-| Verify | Tester + Judge | Browse / ReadOnly | All configured checks pass | Repair loops exhausted, test weakened |
 | QC | the user | none | Accept / rework (with note) / split / scrap | n/a |
-| Ship | Integrator | git push / PR only | Merged via merge queue | Main red, conflict |
+| Ship | Integrator | git push / PR only | Rebased and merged via the merge queue; runs no tests | Conflict (back to Build), refused merge |
 | Watch | Watcher | ReadOnly | Window closes with no regression signal | Signal fires, then **escape** |
 
-A stage that fails verification goes back to Build with the failure attached,
+Review findings or a merge conflict at Ship go back to Build with the failure attached,
 at most `repair_loops` times. After that the item **stops** (§7). It never
 retries silently.
 
@@ -351,7 +346,7 @@ This is where the existing code is strongest, and it mostly needs re-framing.
 - **Shared services** (today's wells) are unchanged: `services.toml` in the
   project or the profile, started on first need and stopped after the last.
   **Digital twins** (a stub of Stripe, GitHub and so on, per StrongDM) are just
-  services with a `twin = true` flag that lines can require during Verify.
+  services with a `twin = true` flag that lines can require during Build.
 
 ## 11. Metrics
 
@@ -434,7 +429,7 @@ that owns a worktree is persisted.
 | `propose_plan` + margin notes (`proposal/`, `review_notes.rs`) | The spec gate | **Keep** and re-skin |
 | `begin_review`, `submit_review`, `post_review`, `github.rs` | The PR review line | **Keep**, now fed by intake |
 | `begin_fix`, `push_fix` | The fix branch out of PR review's QC | **Keep** |
-| `spawn_agents` | Build ×N and Verify fan-out | **Keep** |
+| `spawn_agents` | Build ×N fan-out | **Keep** |
 | `browser_*`, `browser_test`, `kingdom-browser`, screencast | Reproduce, browser tour, QC media | **Keep** |
 | `Isolation`, `namespaces/` | Per-line isolation policy | **Keep** |
 | Wells, `services/`, `ServiceSpec` | Plant → shared services, digital twins | **Keep** and re-skin |

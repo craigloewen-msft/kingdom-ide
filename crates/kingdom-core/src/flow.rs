@@ -33,12 +33,6 @@ pub enum Event {
     NoReport {
         why: String,
     },
-    ChecksPassed {
-        results: Vec<CheckResult>,
-    },
-    ChecksFailed {
-        results: Vec<CheckResult>,
-    },
     /// The user judged it at QC.
     Verdict(Verdict),
     Shipped {
@@ -69,7 +63,7 @@ pub enum Event {
     ReproChecked {
         result: CheckResult,
     },
-    /// The guards read the change before its checks ran.
+    /// The guards read the change a builder reported, before it moves on.
     Guarded {
         /// Everything they noticed, in the user's words.
         trips: Vec<String>,
@@ -87,7 +81,6 @@ impl Event {
             Event::Dispatched => "dispatch it",
             Event::Reported(_) => "take a report",
             Event::NoReport { .. } => "note a missing report",
-            Event::ChecksPassed { .. } | Event::ChecksFailed { .. } => "take check results",
             Event::Verdict(_) => "take a verdict",
             Event::Shipped { .. } | Event::ShipNeedsRework { .. } | Event::ShipRefused { .. } => {
                 "take a shipping result"
@@ -192,7 +185,6 @@ pub fn advance(
             let attempt = item.attempts + 1;
             let effect = match executor {
                 Some(Executor::Agent) => Effect::StartRun { stage, attempt },
-                Some(Executor::Checks) => Effect::RunChecks { stage, attempt },
                 Some(Executor::Ship) => Effect::Ship { stage, attempt },
                 _ => return Err(refuse()),
             };
@@ -378,7 +370,9 @@ pub fn advance(
                 risk,
                 reasons,
             },
-        ) if matches!(item.pending_effect, Some(Effect::RunChecks { .. })) => {
+        ) if matches!(item.pending_effect, Some(Effect::StartRun { .. }))
+            && item.stage_kind().is_some_and(|k| k.builds()) =>
+        {
             if *risk > next.risk {
                 next.risk = *risk;
             }
@@ -398,31 +392,6 @@ pub fn advance(
                     at,
                 );
             }
-        }
-
-        (ItemState::Running, Event::ChecksPassed { results })
-            if executor == Some(Executor::Checks) =>
-        {
-            next.pending_effect = None;
-            next.checks = results.clone();
-            for skipped in results
-                .iter()
-                .filter(|r| r.outcome == CheckOutcome::Skipped)
-            {
-                let doubt = format!("the {} check could not be run", skipped.name);
-                if !next.doubts.contains(&doubt) {
-                    next.doubts.push(doubt);
-                }
-            }
-            next.log(at, TrailKind::ChecksPassed, summarise(results));
-            enter(&mut next, item.stage + 1, policy, at);
-        }
-
-        (ItemState::Running, Event::ChecksFailed { results })
-            if executor == Some(Executor::Checks) =>
-        {
-            next.checks = results.clone();
-            send_back(&mut next, failures(results), at);
         }
 
         (ItemState::Waiting(gate), Event::Verdict(verdict)) if gate.before => match verdict {
@@ -616,7 +585,7 @@ pub fn enter(item: &mut WorkItem, s: usize, policy: &Policy, at: Option<Timestam
                 });
                 return;
             }
-            Executor::Agent | Executor::Checks | Executor::Ship => {
+            Executor::Agent | Executor::Ship => {
                 item.state = ItemState::Queued;
                 item.log(at, TrailKind::Entered, format!("At {}.", stage.kind));
                 return;
@@ -860,34 +829,6 @@ fn send_back(item: &mut WorkItem, why: String, at: Option<Timestamp>) {
     }
 }
 
-fn summarise(results: &[CheckResult]) -> String {
-    if results.is_empty() {
-        return "No checks are configured.".into();
-    }
-    let passed = results
-        .iter()
-        .filter(|r| r.outcome == CheckOutcome::Passed)
-        .count();
-    let skipped = results.len() - passed;
-    if skipped == 0 {
-        format!("{passed} of {} checks passed.", results.len())
-    } else {
-        format!(
-            "{passed} of {} checks passed; {skipped} could not be run.",
-            results.len()
-        )
-    }
-}
-
-fn failures(results: &[CheckResult]) -> String {
-    let failed: Vec<&str> = results
-        .iter()
-        .filter(|r| r.outcome == CheckOutcome::Failed)
-        .map(|r| r.name.as_str())
-        .collect();
-    format!("Failed: {}.", failed.join(", "))
-}
-
 fn stage_name(item: &WorkItem, stage: usize) -> &str {
     item.line
         .stages
@@ -952,11 +893,9 @@ impl Station {
     pub fn of_stage(kind: StageKind) -> Station {
         match kind {
             StageKind::Triage | StageKind::Spec => Station::Triage,
-            StageKind::Reproduce
-            | StageKind::Build
-            | StageKind::Integrate
-            | StageKind::Verify
-            | StageKind::Review => Station::Building,
+            StageKind::Reproduce | StageKind::Build | StageKind::Integrate | StageKind::Review => {
+                Station::Building
+            }
             StageKind::Qc => Station::QualityControl,
             StageKind::Ship | StageKind::Watch => Station::Ship,
         }
@@ -1012,7 +951,7 @@ mod tests {
     #[test]
     fn every_stage_falls_into_one_of_four_stations() {
         assert_eq!(Station::of_stage(StageKind::Spec), Station::Triage);
-        for k in [StageKind::Reproduce, StageKind::Build, StageKind::Verify] {
+        for k in [StageKind::Reproduce, StageKind::Build, StageKind::Integrate] {
             assert_eq!(Station::of_stage(k), Station::Building);
         }
         assert_eq!(Station::of_stage(StageKind::Qc), Station::QualityControl);
@@ -1131,7 +1070,7 @@ mod tests {
     }
 
     /// Bug fix from the start to the QC gate: triage passes, reproduce and
-    /// build report, verify passes.
+    /// build report.
     fn to_qc(n: u64) -> WorkItem {
         let i = item(Pipeline::bug_fix(), n);
         assert_eq!(i.stage_kind(), Some(StageKind::Reproduce));
@@ -1140,15 +1079,7 @@ mod tests {
         assert_eq!(i.stage_kind(), Some(StageKind::Build));
         assert_eq!(i.repro.as_deref(), Some(REPRO));
         let i = go(&i, Event::Dispatched);
-        let i = go(&i, report(&i, ReportStatus::Done));
-        assert_eq!(i.stage_kind(), Some(StageKind::Verify));
-        let i = go(&i, Event::Dispatched);
-        go(
-            &i,
-            Event::ChecksPassed {
-                results: check(CheckOutcome::Passed),
-            },
-        )
+        go(&i, report(&i, ReportStatus::Done))
     }
 
     /// A fresh order at its proposal gate: Spec has reported.
@@ -1192,13 +1123,6 @@ mod tests {
         assert_eq!(i.stage_kind(), Some(StageKind::Build));
         let i = go(&i, Event::Dispatched);
         let i = go(&i, report(&i, ReportStatus::Done));
-        let i = go(&i, Event::Dispatched);
-        let i = go(
-            &i,
-            Event::ChecksPassed {
-                results: check(CheckOutcome::Passed),
-            },
-        );
         assert_eq!(i.stage_kind(), Some(StageKind::Ship), "{:?}", i.state);
     }
 
@@ -1206,16 +1130,9 @@ mod tests {
     fn an_approved_proposal_still_stops_at_qc_on_a_doubt() {
         let i = at_spec_gate(Pipeline::change());
         let i = go(&i, Event::Verdict(Verdict::Accept));
-        let i = go(&i, Event::Dispatched);
-        let mut i = go(&i, report(&i, ReportStatus::Done));
+        let mut i = go(&i, Event::Dispatched);
         i.doubts.push("the tests are thin".into());
-        let i = go(&i, Event::Dispatched);
-        let i = go(
-            &i,
-            Event::ChecksPassed {
-                results: check(CheckOutcome::Passed),
-            },
-        );
+        let i = go(&i, report(&i, ReportStatus::Done));
         assert_eq!(i.stage_kind(), Some(StageKind::Qc));
         assert!(matches!(i.state, ItemState::Waiting(_)));
     }
@@ -1268,13 +1185,6 @@ mod tests {
         );
         let i = go(&i, Event::Dispatched);
         let i = go(&i, report(&i, ReportStatus::Done));
-        let i = go(&i, Event::Dispatched);
-        let i = go(
-            &i,
-            Event::ChecksPassed {
-                results: check(CheckOutcome::Passed),
-            },
-        );
         let i = go(&i, Event::Verdict(Verdict::Accept));
         assert_eq!(i.verdicts.len(), 2);
         assert!(matches!(i.verdicts[0].verdict, Verdict::Rework { .. }));
@@ -1313,13 +1223,6 @@ mod tests {
         let i = item(line, 1);
         let i = go(&i, Event::Dispatched);
         let i = go(&i, report(&i, ReportStatus::Done));
-        let i = go(&i, Event::Dispatched);
-        let i = go(
-            &i,
-            Event::ChecksPassed {
-                results: check(CheckOutcome::Passed),
-            },
-        );
         let i = shipped(&i);
         assert!(matches!(i.state, ItemState::Shipped { .. }));
         assert_eq!(
@@ -1356,13 +1259,6 @@ mod tests {
         assert!(i.verdicts.is_empty(), "a go-ahead is not a QC verdict");
         let i = go(&i, Event::Dispatched);
         let i = go(&i, report(&i, ReportStatus::Done));
-        let i = go(&i, Event::Dispatched);
-        let i = go(
-            &i,
-            Event::ChecksPassed {
-                results: check(CheckOutcome::Passed),
-            },
-        );
         let ItemState::Waiting(gate) = &i.state else {
             panic!()
         };
@@ -1398,42 +1294,39 @@ mod tests {
 
     #[test]
     fn the_repair_loop_is_bounded() {
-        let mut i = item(Pipeline::bug_fix(), 1);
-        i = reproduced(&i);
+        let mut i = to_qc(1);
         for repair in 1..=2 {
-            i = go(&i, Event::Dispatched);
-            i = go(&i, report(&i, ReportStatus::Done));
+            i = go(&i, Event::Verdict(Verdict::Accept));
+            assert_eq!(i.stage_kind(), Some(StageKind::Ship));
             i = go(&i, Event::Dispatched);
             i = go(
                 &i,
-                Event::ChecksFailed {
-                    results: check(CheckOutcome::Failed),
+                Event::ShipNeedsRework {
+                    why: "It conflicts with main.".into(),
+                    results: vec![],
                 },
             );
             assert_eq!(i.stage_kind(), Some(StageKind::Build));
             assert_eq!(i.repairs, repair);
-            assert!(i.rework.as_deref().unwrap().contains("tests"));
+            assert!(i.rework.as_deref().unwrap().contains("conflicts"));
             // Build starts again at attempt 1, so the last Build's report
             // must not be mistaken for this one's.
             let again = go(&i, Event::Dispatched);
             assert_eq!(again.attempts, 1);
             assert_eq!(again.report, None);
+            i = go(&again, report(&again, ReportStatus::Done));
         }
-        i = go(&i, Event::Dispatched);
-        i = go(&i, report(&i, ReportStatus::Done));
+        i = go(&i, Event::Verdict(Verdict::Accept));
         i = go(&i, Event::Dispatched);
         i = go(
             &i,
-            Event::ChecksFailed {
-                results: check(CheckOutcome::Failed),
+            Event::ShipNeedsRework {
+                why: "It conflicts with main.".into(),
+                results: vec![],
             },
         );
-        assert!(
-            matches!(i.state, ItemState::Stopped { .. }),
-            "{:?}",
-            i.state
-        );
-        assert_eq!(i.stage_kind(), Some(StageKind::Verify));
+        assert_eq!(stop_kind(&i), StopKind::RepairLoopExhausted);
+        assert_eq!(i.stage_kind(), Some(StageKind::Ship));
     }
 
     #[test]
@@ -1532,37 +1425,12 @@ mod tests {
             let mut i = reproduced(&i);
             i = go(&i, Event::Dispatched);
             i = go(&i, report(&i, ReportStatus::Done));
-            i = go(&i, Event::Dispatched);
-            i = go(
-                &i,
-                Event::ChecksPassed {
-                    results: check(CheckOutcome::Passed),
-                },
-            );
             let stopped = matches!(i.state, ItemState::Waiting(_));
             assert_eq!(stopped, stops, "L{level} {risk:?} WO-{n}: {:?}", i.trail);
             if !stops {
                 assert_eq!(i.stage_kind(), Some(StageKind::Ship));
             }
         }
-    }
-
-    #[test]
-    fn a_check_that_could_not_run_sends_it_to_qc() {
-        let mut line = Pipeline::bug_fix();
-        line.autonomy = Autonomy(4);
-        let mut i = item(line, 1);
-        i = reproduced(&i);
-        i = go(&i, Event::Dispatched);
-        i = go(&i, report(&i, ReportStatus::Done));
-        i = go(&i, Event::Dispatched);
-        i = go(
-            &i,
-            Event::ChecksPassed {
-                results: check(CheckOutcome::Skipped),
-            },
-        );
-        assert!(i.waiting_because().unwrap().contains("could not be run"));
     }
 
     #[test]
@@ -1580,7 +1448,10 @@ mod tests {
         assert!(advance(&i, Event::Verdict(Verdict::Accept), &Policy::default(), AT).is_err());
         assert!(advance(
             &i,
-            Event::ChecksPassed { results: vec![] },
+            Event::Shipped {
+                commit: "abc".into(),
+                into: "main".into(),
+            },
             &Policy::default(),
             AT
         )
@@ -1730,9 +1601,6 @@ mod tests {
         // Fixed, checked again, then reviewed clean: now it reaches QC.
         let i = go(&i, Event::Dispatched);
         let i = go(&i, report(&i, ReportStatus::Done));
-        assert_eq!(i.stage_kind(), Some(StageKind::Verify));
-        let i = go(&i, Event::Dispatched);
-        let i = go(&i, Event::ChecksPassed { results: vec![] });
         assert_eq!(i.stage_kind(), Some(StageKind::Review));
         let i = go(&i, Event::Dispatched);
         let i = reviewed(&i, &[]);
@@ -1763,11 +1631,10 @@ mod tests {
         assert_eq!(i.repairs, 0);
     }
 
-    fn at_verify(n: u64) -> WorkItem {
+    /// Build's agent is at work; the guards read its change when it reports.
+    fn building(n: u64) -> WorkItem {
         let i = reproduced(&item(Pipeline::bug_fix(), n));
-        let i = go(&i, Event::Dispatched);
-        let i = go(&i, report(&i, ReportStatus::Done));
-        assert_eq!(i.stage_kind(), Some(StageKind::Verify));
+        assert_eq!(i.stage_kind(), Some(StageKind::Build));
         go(&i, Event::Dispatched)
     }
 
@@ -1782,7 +1649,7 @@ mod tests {
 
     #[test]
     fn weakened_tests_stop_until_waived() {
-        let i = at_verify(1);
+        let i = building(1);
         let i = go(
             &i,
             guarded(&["deletes the test file tests/a.rs"], Risk::High),
@@ -1795,23 +1662,14 @@ mod tests {
             RemedyKind::AllowOnce,
             "The flaky test is being replaced.",
         );
-        assert_eq!(i.stage_kind(), Some(StageKind::Verify));
+        assert_eq!(i.stage_kind(), Some(StageKind::Build));
         let i = go(&i, Event::Dispatched);
         let i = go(
             &i,
             guarded(&["deletes the test file tests/a.rs"], Risk::High),
         );
-        assert_eq!(
-            i.state,
-            ItemState::Running,
-            "waived: it carries on to the checks"
-        );
-        let i = go(
-            &i,
-            Event::ChecksPassed {
-                results: check(CheckOutcome::Passed),
-            },
-        );
+        assert_eq!(i.state, ItemState::Running, "waived: its report is taken");
+        let i = go(&i, report(&i, ReportStatus::Done));
         assert!(
             matches!(i.state, ItemState::Waiting(_)),
             "High risk still goes to QC"
@@ -1820,7 +1678,7 @@ mod tests {
 
     #[test]
     fn guards_raise_risk_but_never_lower_it() {
-        let mut i = at_verify(1);
+        let mut i = building(1);
         i.risk = Risk::Medium;
         let i = go(&i, guarded(&[], Risk::Low));
         assert_eq!(i.risk, Risk::Medium);
@@ -1830,7 +1688,7 @@ mod tests {
 
     #[test]
     fn send_back_returns_to_build_with_fresh_repairs() {
-        let mut i = at_verify(1);
+        let mut i = building(1);
         i.repairs = 2;
         let i = go(&i, guarded(&["skips a test"], Risk::High));
         let i = remedy(&i, RemedyKind::SendBack, "Put the test back.");
@@ -1841,7 +1699,7 @@ mod tests {
 
     #[test]
     fn own_network_walls_the_item_off() {
-        let mut i = at_verify(1);
+        let mut i = building(1);
         i.line.isolation = Isolation::Shared;
         i = go(
             &i,
@@ -1854,6 +1712,6 @@ mod tests {
         let i = remedy(&i, RemedyKind::OwnNetwork, "");
         assert_eq!(i.effective_isolation(), Isolation::Isolated);
         assert_eq!(i.state, ItemState::Queued);
-        assert_eq!(i.stage_kind(), Some(StageKind::Verify));
+        assert_eq!(i.stage_kind(), Some(StageKind::Build));
     }
 }

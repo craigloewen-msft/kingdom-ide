@@ -267,7 +267,7 @@ pub struct StageReport {
     pub fixes: Vec<String>,
 }
 
-/// One check run at Verify (or again before shipping).
+/// One check run before shipping.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckResult {
     pub name: String,
@@ -412,9 +412,7 @@ mod cost_tests {
 pub enum Effect {
     /// Run the agent for `stage`, attempt `attempt`.
     StartRun { stage: usize, attempt: u32 },
-    /// Run the stage's checks.
-    RunChecks { stage: usize, attempt: u32 },
-    /// Rebase, re-check and fast-forward.
+    /// Rebase, sort out the merge, land.
     Ship { stage: usize, attempt: u32 },
     /// Run the repro Reproduce reported, which must fail before any fix.
     ConfirmRed { stage: usize, attempt: u32 },
@@ -450,16 +448,13 @@ impl Effect {
     pub fn slot_kind(&self) -> SlotKind {
         match self {
             Effect::StartRun { .. } => SlotKind::Agent,
-            Effect::RunChecks { .. } | Effect::Ship { .. } | Effect::ConfirmRed { .. } => {
-                SlotKind::General
-            }
+            Effect::Ship { .. } | Effect::ConfirmRed { .. } => SlotKind::General,
         }
     }
 
     pub fn stage(&self) -> usize {
         match self {
             Effect::StartRun { stage, .. }
-            | Effect::RunChecks { stage, .. }
             | Effect::Ship { stage, .. }
             | Effect::ConfirmRed { stage, .. } => *stage,
         }
@@ -468,7 +463,6 @@ impl Effect {
     pub fn attempt(&self) -> u32 {
         match self {
             Effect::StartRun { attempt, .. }
-            | Effect::RunChecks { attempt, .. }
             | Effect::Ship { attempt, .. }
             | Effect::ConfirmRed { attempt, .. } => *attempt,
         }
@@ -539,7 +533,7 @@ pub struct WorkItem {
     /// Attempts made at the current stage.
     #[serde(default)]
     pub attempts: u32,
-    /// Times Verify (or Ship's re-check) has sent the item back to Build.
+    /// Times review or a merge conflict at Ship has sent the item back to Build.
     #[serde(default)]
     pub repairs: u32,
     /// The agent conversation this item's work happens in.
@@ -562,7 +556,7 @@ pub struct WorkItem {
     /// line's autonomy level is no longer a reason to stop him again.
     #[serde(default)]
     pub spec_approved: Option<usize>,
-    /// The latest checks, from Verify or Ship.
+    /// The latest checks, from Ship.
     #[serde(default)]
     pub checks: Vec<CheckResult>,
     /// Reasons a human should look even if policy would let it through.
@@ -810,14 +804,13 @@ impl WorkItem {
     }
 
     /// Whether it is waiting at QC with nothing to make a person look twice:
-    /// LOW risk, every check run and passed, no doubts. Such items can be
+    /// LOW risk, no check that failed, no doubts. Such items can be
     /// accepted together.
     pub fn batch_acceptable(&self) -> bool {
         matches!(self.state, ItemState::Waiting(_))
             && self.stage_kind() == Some(StageKind::Qc)
             && self.risk == Risk::Low
             && self.doubts.is_empty()
-            && !self.checks.is_empty()
             && self
                 .checks
                 .iter()
@@ -884,8 +877,6 @@ mod tests {
         item.state = ItemState::Queued;
         at(&mut item, StageKind::Build);
         assert_eq!(item.waiting_for(), Some(SlotKind::Agent));
-        at(&mut item, StageKind::Verify);
-        assert_eq!(item.waiting_for(), Some(SlotKind::General));
         at(&mut item, StageKind::Ship);
         assert_eq!(item.waiting_for(), Some(SlotKind::General));
         at(&mut item, StageKind::Qc);
@@ -910,10 +901,6 @@ mod tests {
             SlotKind::Agent
         );
         for e in [
-            Effect::RunChecks {
-                stage: 0,
-                attempt: 1,
-            },
             Effect::Ship {
                 stage: 0,
                 attempt: 1,
@@ -926,7 +913,6 @@ mod tests {
             assert_eq!(e.slot_kind(), SlotKind::General);
         }
         assert_eq!(SlotKind::of_stage(StageKind::Build), SlotKind::Agent);
-        assert_eq!(SlotKind::of_stage(StageKind::Verify), SlotKind::General);
         assert_eq!(SlotKind::of_stage(StageKind::Ship), SlotKind::General);
     }
 
@@ -978,9 +964,10 @@ mod tests {
         doubted.doubts.push("tests were skipped".into());
         assert!(!doubted.batch_acceptable());
 
+        // No station runs checks now, so an item with none recorded batches.
         let mut unchecked = at_qc(1, Risk::Low, 1);
         unchecked.checks.clear();
-        assert!(!unchecked.batch_acceptable());
+        assert!(unchecked.batch_acceptable());
 
         let mut skipped = at_qc(1, Risk::Low, 1);
         skipped.checks[0].outcome = CheckOutcome::Skipped;
@@ -1041,7 +1028,7 @@ pub const COMMAND_HISTORY: usize = 30;
 /// One command a station ran for an item: a check, a repro, a git step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandRun {
-    /// What it was for: "verify: tests", "ship: landing".
+    /// What it was for: "repro", "ship: landing".
     pub label: String,
     pub cmd: String,
     /// Milliseconds since the epoch.

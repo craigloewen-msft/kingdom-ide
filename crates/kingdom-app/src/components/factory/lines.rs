@@ -141,7 +141,6 @@ pub fn LinesPage() -> impl IntoView {
 fn executor_label(e: Executor) -> &'static str {
     match e {
         Executor::Agent => "agent",
-        Executor::Checks => "checks",
         Executor::Gate => "you, if needed",
         Executor::Ship => "merge",
         Executor::Pass => "not built yet",
@@ -170,9 +169,6 @@ fn LineView(card: LineCard, project: String, reload: Callback<String>) -> impl I
             }
             if let Some(m) = &s.model {
                 notes.push(m.clone());
-            }
-            if !s.checks.is_empty() {
-                notes.push(format!("{} checks", s.checks.len()));
             }
             if let Some(w) = &s.window {
                 notes.push(format!("watched {w}"));

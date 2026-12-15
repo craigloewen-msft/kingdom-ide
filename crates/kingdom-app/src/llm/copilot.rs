@@ -757,7 +757,7 @@ impl Shedding {
 
 /// How much of one result is replayed once the request it served is settled.
 ///
-/// A factory run puts every stage of a work order -- spec, build, verify,
+/// A factory run puts every stage of a work order -- spec, build, review,
 /// review, rework -- into one conversation, so each stage re-sent every earlier
 /// stage's file reads and build logs on every one of its own rounds. WO-51 made
 /// 86 requests averaging 63k tokens for a small change, most of it output the

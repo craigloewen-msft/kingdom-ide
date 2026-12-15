@@ -319,7 +319,7 @@ pub fn meaning(level: Autonomy) -> &'static str {
     match level.0 {
         0 => "Agents investigate; nothing is built until you say so, stage by stage.",
         1 => "Agents plan and build; every item stops at QC. (The spec gate arrives with M5.)",
-        2 => "Agents build and verify unattended; every item stops at QC.",
+        2 => "Agents build unattended; every item stops at QC.",
         3 => "Ships unseen when risk is LOW and every check is green, except a 1-in-N sample; MED and HIGH stop.",
         _ => "Ships unless a check or a risk rule stops it; you audit through the ledger.",
     }
@@ -406,7 +406,7 @@ mod tests {
             note: note.into(),
             stop: None,
         };
-        // Build is stage 4 on the bug-fix line, Verify stage 5.
+        // Build is stage 4 on the bug-fix line, QC stage 5.
         item.trail.push(guarded(4, TrailKind::Reported, "built"));
         item.trail
             .push(guarded(5, TrailKind::Guarded, "adds serde_yaml"));

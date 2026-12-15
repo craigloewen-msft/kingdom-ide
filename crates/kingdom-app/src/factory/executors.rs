@@ -1,11 +1,10 @@
-//! The deterministic stations: the checks an item must pass.
+//! Commands the engine runs itself: the repro, run to see it fail.
 //!
 //! A check is a command run in the item's workspace; its exit code is the
 //! verdict and its output is kept as evidence. Nothing here asks a model.
 
 use kingdom_core::{
-    Check, CheckOutcome, CheckResult, CityKind, Isolation, PlanId, Stage, WorkItem, WorkItemId,
-    Workspace,
+    CheckOutcome, CheckResult, CityKind, Isolation, PlanId, WorkItem, WorkItemId, Workspace,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -53,42 +52,6 @@ impl Bench {
             city_root,
         })
     }
-}
-
-/// Runs every check `stage` names, in order, and reports each. Waits for a
-/// check seat first (see `leases`).
-pub async fn run_checks(bench: &Bench, stage: &Stage, label: &str) -> Vec<CheckResult> {
-    let Some(_seat) = super::leases::check_seat(&bench.item).await else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for check in &stage.checks {
-        let Some(cmd) = check.resolve(bench.kind) else {
-            out.push(CheckResult {
-                name: check.name.clone(),
-                cmd: String::new(),
-                outcome: CheckOutcome::Skipped,
-                log: None,
-                millis: 0,
-            });
-            continue;
-        };
-        let log_name = format!("{label}-{}.log", sanitise(&check.name));
-        out.push(run_one(bench, &check.name, &cmd, &log_name, false).await);
-    }
-    out
-}
-
-/// The name the repro is checked under, next to the line's own checks.
-pub const REPRO_CHECK: &str = "repro (red → green)";
-
-/// The item's repro as a check, when it has one: it failed before the fix,
-/// and now it must pass.
-pub fn repro_check(item: &WorkItem) -> Option<Check> {
-    item.repro.as_ref().map(|cmd| Check {
-        name: REPRO_CHECK.into(),
-        cmd: Some(cmd.clone()),
-    })
 }
 
 /// Runs the repro Reproduce reported, to see it fail before anything is
@@ -218,42 +181,6 @@ fn keep(dir: &Path, name: &str, body: &str) -> Option<String> {
     std::fs::create_dir_all(dir).ok()?;
     std::fs::write(dir.join(name), body).ok()?;
     Some(name.to_string())
-}
-
-fn sanitise(name: &str) -> String {
-    name.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-/// The one re-check at the ship station: every distinct check the item's
-/// line runs, once each, on the commit that will land. A check two stages
-/// both name (`tests` at build and at verify) runs once, not twice.
-pub fn checks_before_ship(item: &WorkItem) -> Option<Stage> {
-    let mut checks: Vec<Check> = Vec::new();
-    for check in item
-        .line
-        .stages
-        .iter()
-        .flat_map(|s| s.checks.iter().cloned())
-        .chain(repro_check(item))
-    {
-        let same = |c: &Check| c.name == check.name || (c.cmd.is_some() && c.cmd == check.cmd);
-        if !checks.iter().any(same) {
-            checks.push(check);
-        }
-    }
-    (!checks.is_empty()).then(|| {
-        let mut stage = Stage::of(kingdom_core::StageKind::Verify);
-        stage.checks = checks;
-        stage
-    })
 }
 
 /// Reads a kept log back, for the item page.

@@ -60,8 +60,7 @@ pub use metrics::Metrics;
 pub use model::*;
 pub use permissions::*;
 pub use pipeline::{
-    Autonomy, Budget, Check, Executor, GatePolicy, LineError, LineOrigin, Pipeline, Stage,
-    StageKind,
+    Autonomy, Budget, Executor, GatePolicy, LineError, LineOrigin, Pipeline, Stage, StageKind,
 };
 pub use plant::{LineIsolation, Machine, PlantStatus};
 pub use pull_request::{

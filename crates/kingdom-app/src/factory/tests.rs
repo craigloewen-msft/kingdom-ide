@@ -10,7 +10,7 @@ use crate::api::lock;
 use crate::api::tests::GLOBAL_KINGDOM;
 use crate::profile::testing::Profile;
 use kingdom_core::flow::Event;
-use kingdom_core::pipeline::{Check, GatePolicy, Stage, StageKind};
+use kingdom_core::pipeline::{GatePolicy, Stage, StageKind};
 use kingdom_core::{
     City, CityId, CityKind, ItemState, Kingdom, Pipeline, ReportStatus, StageReport, StopKind,
     WorkItem, WorkItemId,
@@ -76,16 +76,14 @@ fn floor() -> Floor {
     }
 }
 
-/// Build, a check that the build left its file, QC for every item, ship.
+/// Build, QC for every item, ship.
 fn line() -> Pipeline {
     let mut line = Pipeline::bug_fix();
     let mut build = Stage::of(StageKind::Build);
     build.model = Some(crate::llm::mock::MODEL_ID.into());
-    let mut verify = Stage::of(StageKind::Verify);
-    verify.checks = vec![Check::command("built", "ls .factory-demo/*.md")];
     let mut qc = Stage::of(StageKind::Qc);
     qc.gate = GatePolicy::Always;
-    line.stages = vec![build, verify, qc, Stage::of(StageKind::Ship)];
+    line.stages = vec![build, qc, Stage::of(StageKind::Ship)];
     line
 }
 
@@ -132,7 +130,7 @@ async fn a_spec_is_kept_for_qc() {
 /// The whole of M1 in one: an order goes in, the agent builds it, the check
 /// passes, it waits for the user, and accepting it lands one commit on main.
 #[tokio::test]
-async fn an_order_is_built_checked_reviewed_and_shipped() {
+async fn an_order_is_built_reviewed_and_shipped() {
     let _gate = GLOBAL_KINGDOM.lock().await;
     let floor = floor();
 
@@ -151,12 +149,8 @@ async fn an_order_is_built_checked_reviewed_and_shipped() {
         waiting.report
     );
     assert!(
-        !waiting.checks.is_empty()
-            && waiting
-                .checks
-                .iter()
-                .all(|c| c.outcome == kingdom_core::CheckOutcome::Passed),
-        "{:?}",
+        waiting.checks.is_empty(),
+        "no station runs checks: {:?}",
         waiting.checks
     );
     let run = waiting.run.clone().expect("a run did the work");
@@ -608,10 +602,10 @@ fn remedy(id: &WorkItemId, kind: kingdom_core::RemedyKind, text: &str) -> WorkIt
     engine::apply(id, Event::Remedy(kingdom_core::Remedy::new(kind, text))).unwrap()
 }
 
-/// A bug is shown failing before it is fixed and passing after: the repro is
-/// red when Reproduce reports, and green among the checks QC sees.
+/// A bug is shown failing before it is fixed: the repro is red when
+/// Reproduce reports, and Build goes straight on to QC.
 #[tokio::test]
-async fn a_bug_is_shown_red_then_green() {
+async fn a_bug_is_shown_red_before_it_is_fixed() {
     let _gate = GLOBAL_KINGDOM.lock().await;
     let _floor = floor();
 
@@ -635,12 +629,7 @@ async fn a_bug_is_shown_red_then_green() {
         Some(kingdom_core::CheckOutcome::Failed),
         "the repro failed before the fix"
     );
-    let green = waiting
-        .checks
-        .iter()
-        .find(|c| c.name == super::executors::REPRO_CHECK)
-        .expect("the repro is run again among the checks");
-    assert_eq!(green.outcome, kingdom_core::CheckOutcome::Passed);
+    assert_eq!(waiting.stage_kind(), Some(StageKind::Qc));
     finish(&item.id).await;
 }
 
@@ -1093,31 +1082,6 @@ async fn open_pull_requests_arrive_without_any_sources_configured() {
         Ok(1),
         "the open pull request is taken in"
     );
-}
-
-#[test]
-fn the_ship_recheck_runs_each_check_once() {
-    let mut line = Pipeline::bug_fix();
-    let mut build = Stage::of(StageKind::Build);
-    build.checks = vec![Check::named("tests")];
-    let mut verify = Stage::of(StageKind::Verify);
-    verify.checks = vec![
-        Check::named("tests"),
-        Check::command("lint", "cargo clippy"),
-        Check::command("clippy again", "cargo clippy"),
-    ];
-    line.stages = vec![build, verify, Stage::of(StageKind::Ship)];
-    let mut item = WorkItem::new(
-        WorkItemId::new("WO-1"),
-        CityId::new("c1"),
-        "one check",
-        line,
-        None,
-    );
-    item.repro = Some("cargo test repro".into());
-    let stage = super::executors::checks_before_ship(&item).expect("there are checks");
-    let names: Vec<_> = stage.checks.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(names, ["tests", "lint", super::executors::REPRO_CHECK]);
 }
 
 #[test]

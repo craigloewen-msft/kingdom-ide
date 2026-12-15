@@ -1254,9 +1254,8 @@ mod tests {
             .unwrap();
     }
 
-    /// Ship re-runs every check only when the base moved under the work; if it
-    /// did not, the tree that lands is the one verify passed. `rebased` is
-    /// what that decision reads, so it must be true exactly when it moved.
+    /// `rebased` says whether the base moved under the work, so it must be
+    /// true exactly when it moved.
     #[tokio::test]
     async fn ready_to_land_says_whether_the_base_moved() {
         let dir = repo().await;

@@ -44,7 +44,7 @@ fn station_of_request(request: &Request) -> Option<Station> {
 fn station_blurb(station: Station) -> &'static str {
     match station {
         Station::Triage => "Issues, pull requests and requests being sorted and planned",
-        Station::Building => "An agent is reproducing, building and verifying",
+        Station::Building => "An agent is reproducing and building",
         Station::QualityControl => "Needs your judgement before it goes on",
         Station::Ship => "The last check, and the merge queue",
     }

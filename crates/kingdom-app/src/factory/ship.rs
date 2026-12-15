@@ -12,11 +12,11 @@
 //! base moves. The floor shows who is waiting behind whom.
 
 use kingdom_core::flow::Event;
-use kingdom_core::{CheckOutcome, ItemState, LeaseMode, WorkItem};
+use kingdom_core::{ItemState, LeaseMode, WorkItem};
 
 /// Lands `item`'s work, or says why not. Always returns an event: shipping
 /// cannot leave an item without an answer.
-pub async fn ship(item: &WorkItem, attempt: u32) -> Event {
+pub async fn ship(item: &WorkItem) -> Event {
     let who = item.id.clone();
     let _held = match super::leases::acquire(
         &super::leases::merge_queue(item.project.as_str()),
@@ -68,16 +68,15 @@ pub async fn ship(item: &WorkItem, attempt: u32) -> Event {
     let doing = |what: &str| super::engine::note_doing(&item.id, Some(what.to_string()));
     doing("bringing the work onto the latest base");
     let message = commit_message(item);
-    // Whether the base moved since the work was cut. If it did not, the commit
-    // that lands is exactly the tree verify already passed, and running every
-    // check again would only repeat a full build and test for no new answer.
+    // Shipping runs no tests: Build's agent ran them. It brings the work onto
+    // the latest base, sends a conflict back to Build, and lands.
     let id = &item.id;
     super::engine::note_command_started(id, "ship: rebase onto base", "git rebase + squash");
     let ready = crate::worktree::ready_to_land(&city_root, &workspace, &message).await;
     super::engine::note_command_finished(id, Some(if ready.is_ok() { 0 } else { 1 }));
-    let rebased = match ready {
-        Ok(crate::worktree::Ready::Land { rebased }) => rebased,
-        Ok(crate::worktree::Ready::InPlace(_)) => false,
+    match ready {
+        Ok(crate::worktree::Ready::Land { .. }) => {}
+        Ok(crate::worktree::Ready::InPlace(_)) => {}
         Ok(crate::worktree::Ready::Refused(why)) => return Event::ShipRefused { why },
         Ok(crate::worktree::Ready::Diverged(why)) => {
             return Event::ShipNeedsRework {
@@ -94,35 +93,6 @@ pub async fn ship(item: &WorkItem, attempt: u32) -> Event {
             }
         }
     };
-
-    if let Some(stage) = super::executors::checks_before_ship(item).filter(|_| rebased) {
-        let bench = match super::executors::Bench::for_item(item) {
-            Ok(b) => b,
-            Err(why) => return Event::ShipRefused { why },
-        };
-        let names: Vec<_> = stage.checks.iter().map(|c| c.name.as_str()).collect();
-        doing(&format!(
-            "ready-to-ship check: running {} on the latest base",
-            names.join(", ")
-        ));
-        let results =
-            super::executors::run_checks(&bench, &stage, &format!("ship-{attempt}")).await;
-        if results.iter().any(|r| r.outcome == CheckOutcome::Failed) {
-            let failed: Vec<_> = results
-                .iter()
-                .filter(|r| r.outcome == CheckOutcome::Failed)
-                .map(|r| r.name.as_str())
-                .collect();
-            return Event::ShipNeedsRework {
-                why: format!(
-                    "Re-checked on the latest base before landing, and {} failed. Something \
-                     that landed since this was verified conflicts with it.",
-                    failed.join(", ")
-                ),
-                results,
-            };
-        }
-    }
 
     doing("landing the commit");
     crate::terminal::shutdown(&run);

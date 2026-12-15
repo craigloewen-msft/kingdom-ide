@@ -50,7 +50,10 @@ pub fn load(root: &Path) -> Vec<WorkItem> {
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
         .filter_map(|p| {
             let text = std::fs::read_to_string(&p).ok()?;
-            match serde_json::from_str::<WorkItem>(&text) {
+            let parsed = serde_json::from_str::<serde_json::Value>(&text)
+                .map(without_verify)
+                .and_then(serde_json::from_value::<WorkItem>);
+            match parsed {
                 Ok(item) => Some(item),
                 Err(e) => {
                     leptos::logging::warn!("skipping unreadable work item {}: {e}", p.display());
@@ -61,6 +64,39 @@ pub fn load(root: &Path) -> Vec<WorkItem> {
         .collect();
     items.sort_by_key(|i| i.number());
     items
+}
+
+/// An item saved while lines still had a Verify station, brought up to date:
+/// the station is dropped from its line, its stage index shifts down past it,
+/// and an item that was at Verify is queued at what came next.
+fn without_verify(mut item: serde_json::Value) -> serde_json::Value {
+    let Some(stages) = item
+        .pointer_mut("/line/stages")
+        .and_then(|s| s.as_array_mut())
+    else {
+        return item;
+    };
+    let verify: Vec<usize> = stages
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.get("kind").and_then(|k| k.as_str()) == Some("Verify"))
+        .map(|(i, _)| i)
+        .collect();
+    if verify.is_empty() {
+        return item;
+    }
+    for &i in verify.iter().rev() {
+        stages.remove(i);
+    }
+    let at = item.get("stage").and_then(|s| s.as_u64()).unwrap_or(0) as usize;
+    let before = verify.iter().filter(|&&i| i < at).count();
+    item["stage"] = serde_json::json!(at - before);
+    if verify.contains(&at) {
+        item["state"] = serde_json::json!("Queued");
+        item["attempts"] = serde_json::json!(0);
+        item["pending_effect"] = serde_json::Value::Null;
+    }
+    item
 }
 
 /// The number the next item takes: one above the highest recorded.
@@ -101,4 +137,52 @@ pub fn events(root: &Path) -> Vec<EventRecord> {
         .lines()
         .filter_map(|l| serde_json::from_str(l).ok())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kingdom_core::{CityId, ItemState, Pipeline, StageKind, WorkItemId};
+
+    /// A saved item as it was written while lines had a Verify station.
+    fn saved_with_verify(stage: usize, state: serde_json::Value) -> serde_json::Value {
+        let item = WorkItem::new(
+            WorkItemId::numbered(1),
+            CityId::new("web"),
+            "t",
+            Pipeline::bug_fix(),
+            None,
+        );
+        let mut json = serde_json::to_value(&item).unwrap();
+        let stages = json["line"]["stages"].as_array_mut().unwrap();
+        let build = stages.iter().position(|s| s["kind"] == "Build").unwrap();
+        let mut verify = stages[build].clone();
+        verify["kind"] = "Verify".into();
+        stages.insert(build + 1, verify);
+        json["stage"] = stage.into();
+        json["state"] = state;
+        json
+    }
+
+    #[test]
+    fn an_item_saved_with_a_verify_station_loads_without_it() {
+        // At Build (4): untouched index, station gone from its line.
+        let item: WorkItem =
+            serde_json::from_value(without_verify(saved_with_verify(4, "Queued".into()))).unwrap();
+        assert_eq!(item.line.stages.len(), Pipeline::bug_fix().stages.len());
+        assert_eq!(item.stage_kind(), Some(StageKind::Build));
+
+        // At QC (6, past Verify): shifts down and stays at QC.
+        let item: WorkItem =
+            serde_json::from_value(without_verify(saved_with_verify(6, "Queued".into()))).unwrap();
+        assert_eq!(item.stage_kind(), Some(StageKind::Qc));
+
+        // At Verify itself, running: queued at what came next.
+        let mut json = saved_with_verify(5, "Running".into());
+        json["pending_effect"] = serde_json::json!({"RunChecks": {"stage": 5, "attempt": 1}});
+        let item: WorkItem = serde_json::from_value(without_verify(json)).unwrap();
+        assert_eq!(item.stage_kind(), Some(StageKind::Qc));
+        assert_eq!(item.state, ItemState::Queued);
+        assert!(item.pending_effect.is_none());
+    }
 }

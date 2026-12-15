@@ -21,8 +21,8 @@ use crate::api::lock;
 use kingdom_core::flow::{self, Event, Policy};
 use kingdom_core::work::SlotKind;
 use kingdom_core::{
-    stop, CheckOutcome, CheckResult, CityId, Effect, Entry, ItemState, PlanId, PlanStatus, Speaker,
-    StageKind, StageReport, StopKind, Timestamp, WorkItem, WorkItemId,
+    stop, CheckResult, CityId, Effect, Entry, ItemState, PlanId, PlanStatus, Speaker, StageKind,
+    StageReport, StopKind, Timestamp, WorkItem, WorkItemId,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -515,42 +515,26 @@ async fn perform(id: &WorkItemId, effect: Effect, resumed: bool) -> Option<Event
                 });
             }
             let after = self::item(id)?;
-            Some(
-                reported(&after, stage, attempt).unwrap_or_else(|| Event::NoReport {
+            let Some(event) = reported(&after, stage, attempt) else {
+                return Some(Event::NoReport {
                     why: why_silent(&after),
-                }),
-            )
-        }
-        Effect::RunChecks { stage, attempt } => {
-            let mut spec = item.line.stages.get(stage)?.clone();
-            let bench = match super::executors::Bench::for_item(&item) {
-                Ok(b) => b,
-                Err(why) => return Some(fault(why)),
+                });
             };
-            if !guard(&item, &bench).await {
-                return None;
+            // A builder's change is read by the guards before it moves on: a
+            // change that weakens the tests stops here, and its risk is
+            // scored for QC.
+            if after.stage_kind().is_some_and(|k| k.builds()) {
+                let bench = match super::executors::Bench::for_item(&after) {
+                    Ok(b) => b,
+                    Err(why) => return Some(fault(why)),
+                };
+                if !guard(&after, &bench).await {
+                    return None;
+                }
             }
-            if let Err(why) = super::leases::hold_ports(&item).await {
-                return Some(collision(why));
-            }
-            if spec.kind == StageKind::Verify {
-                spec.checks.extend(super::executors::repro_check(&item));
-            }
-            let results = super::executors::run_checks(
-                &bench,
-                &spec,
-                &format!("{}-{attempt}", spec.kind.key()),
-            )
-            .await;
-            Some(
-                if results.iter().any(|r| r.outcome == CheckOutcome::Failed) {
-                    Event::ChecksFailed { results }
-                } else {
-                    Event::ChecksPassed { results }
-                },
-            )
+            Some(event)
         }
-        Effect::Ship { attempt, .. } => {
+        Effect::Ship { .. } => {
             if resumed {
                 if let Some(event) = landed_already(&item) {
                     return Some(event);
@@ -559,7 +543,7 @@ async fn perform(id: &WorkItemId, effect: Effect, resumed: bool) -> Option<Event
             if let Err(why) = super::leases::hold_ports(&item).await {
                 return Some(collision(why));
             }
-            Some(super::ship::ship(&item, attempt).await)
+            Some(super::ship::ship(&item).await)
         }
         Effect::ConfirmRed { attempt, .. } => {
             let Some(cmd) = item.repro.clone() else {
@@ -597,7 +581,7 @@ fn collision(why: String) -> Event {
 }
 
 /// Runs the guards over the item's change and tells the machine what they
-/// found. `false` when that stopped the item, so its checks should not run.
+/// found. `false` when that stopped the item, so its report should not be taken.
 async fn guard(item: &WorkItem, bench: &super::executors::Bench) -> bool {
     let Some(workspace) = &bench.workspace else {
         return true;

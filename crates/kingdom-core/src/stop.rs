@@ -18,8 +18,8 @@ pub enum StopKind {
     Question,
     /// An agent stage ended again and again without reporting.
     NoReport,
-    /// Verify (or Ship's re-check) sent the work back as often as the line
-    /// allows, and it still fails.
+    /// Review or Ship's merge sent the work back as often as the line
+    /// allows, and it still is not right.
     RepairLoopExhausted,
     /// Shipping found something an agent cannot clear.
     ShipRefused,
@@ -417,7 +417,7 @@ mod tests {
     #[test]
     fn every_stop_can_be_scrapped_and_has_one_primary() {
         for kind in StopKind::ALL {
-            let item = stopped(kind, StageKind::Verify);
+            let item = stopped(kind, StageKind::Build);
             let options = remedies(&item);
             assert_eq!(options.last().unwrap().kind, RemedyKind::Scrap, "{kind:?}");
             assert_eq!(options.iter().filter(|o| o.primary).count(), 1, "{kind:?}");
@@ -429,9 +429,9 @@ mod tests {
         use RemedyKind::*;
         let q = stopped(StopKind::Question, StageKind::Reproduce);
         assert_eq!(kinds(&q), vec![Answer, Retry, Scrap]);
-        let tw = stopped(StopKind::TestWeakened, StageKind::Verify);
+        let tw = stopped(StopKind::TestWeakened, StageKind::Build);
         assert_eq!(kinds(&tw), vec![SendBack, AllowOnce, Scrap]);
-        let mut rc = stopped(StopKind::ResourceCollision, StageKind::Verify);
+        let mut rc = stopped(StopKind::ResourceCollision, StageKind::Build);
         rc.line.isolation = crate::Isolation::Shared;
         assert_eq!(kinds(&rc), vec![OwnNetwork, Retry, Scrap]);
         let mut isolated = rc.clone();
