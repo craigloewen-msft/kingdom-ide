@@ -494,6 +494,15 @@ async fn an_untrusted_issue_waits_for_the_user_and_then_runs_high() {
         matches!(&second.state, RequestState::Duplicate { of } if of == first.id.as_str()),
         "the same title again is held as a repeat of the first: {second:#?}"
     );
+    // The user says it is not a repeat: triage never names that one again.
+    let back = intake::overrule_duplicate(&second.id).unwrap();
+    assert_eq!(back.state, RequestState::Triaging);
+    assert_eq!(back.not_duplicate_of, vec![first.id.as_str().to_string()]);
+    let second = settled(&second.id).await;
+    assert!(
+        !matches!(second.state, RequestState::Duplicate { .. }),
+        "an overruled repeat is not held as one again: {second:#?}"
+    );
 
     let item = intake::confirm(&first.id, None).unwrap();
     assert_eq!(item.risk, Risk::High);
@@ -933,4 +942,36 @@ fn a_sent_back_stage_prompt_leads_with_the_new_comments_not_the_description() {
         !prompt.contains("ORIGINAL DESCRIPTION"),
         "a sent-back message must show the user's comments, not the main description again:\n{prompt}"
     );
+}
+
+#[test]
+fn overruling_a_repeat_covers_every_request_triage_named() {
+    use kingdom_core::{Request, RequestState, Risk, Size, TriageReport};
+    let triage = TriageReport {
+        kind: "bug".into(),
+        size: Size::S,
+        risk: Risk::Low,
+        confidence: 0.4,
+        duplicates: vec!["RQ-1".into(), "RQ-2".into()],
+        line: "bug-fix".into(),
+        priority: 2,
+        rationale: "Looks like both.".into(),
+        reply: None,
+        model: String::new(),
+    };
+    let mut r: Request = serde_json::from_value(serde_json::json!({
+        "id": "RQ-3", "project": "p", "source": "typed", "kind": "manual",
+        "title": "t", "body": "b", "labels": [], "trust": "trusted",
+        "state": "Triaging",
+    }))
+    .expect("a minimal request");
+    r.triage = Some(triage);
+    r.state = RequestState::NeedsYou {
+        why: "May repeat RQ-1.".into(),
+    };
+    assert_eq!(super::intake::claimed_repeats(&r), vec!["RQ-1", "RQ-2"]);
+    r.state = RequestState::Duplicate { of: "RQ-2".into() };
+    assert_eq!(super::intake::claimed_repeats(&r), vec!["RQ-2", "RQ-1"]);
+    r.state = RequestState::Ready;
+    assert!(super::intake::claimed_repeats(&r).is_empty());
 }

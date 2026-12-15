@@ -414,6 +414,12 @@ pub async fn decline_request(id: String, reason: String) -> Result<Request, Serv
     crate::factory::intake::decline(&request_id(id), &reason).map_err(fail)
 }
 
+/// The user says a request triage held as a repeat is not one.
+#[server(OverruleDuplicate, "/api")]
+pub async fn overrule_duplicate(id: String) -> Result<Request, ServerFnError> {
+    crate::factory::intake::overrule_duplicate(&request_id(id)).map_err(fail)
+}
+
 /// Sends a request through triage again.
 #[server(RetriageRequest, "/api")]
 pub async fn retriage_request(id: String) -> Result<Request, ServerFnError> {

@@ -443,6 +443,10 @@ pub struct Request {
     /// The user has said it may be worked, untrusted or not.
     #[serde(default)]
     pub confirmed: bool,
+    /// Requests and items the user has said this one does not repeat.
+    /// Triage never names them as its duplicate again.
+    #[serde(default)]
+    pub not_duplicate_of: Vec<String>,
     /// Why triage itself failed last, if it did.
     #[serde(default)]
     pub trouble: Option<String>,
@@ -795,6 +799,7 @@ mod tests {
             state: RequestState::Triaging,
             triage: None,
             confirmed: false,
+            not_duplicate_of: Vec::new(),
             trouble: None,
             received_at: None,
             updated_at: None,

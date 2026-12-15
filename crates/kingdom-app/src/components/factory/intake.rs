@@ -449,6 +449,7 @@ fn RequestDetail(request: Request) -> impl IntoView {
                 "decline" => crate::factory_api::decline_request(id, arg)
                     .await
                     .map(|_| ()),
+                "not-duplicate" => crate::factory_api::overrule_duplicate(id).await.map(|_| ()),
                 _ => crate::factory_api::retriage_request(id).await.map(|_| ()),
             };
             match done {
@@ -463,7 +464,16 @@ fn RequestDetail(request: Request) -> impl IntoView {
         }
     });
 
-    let open = request.state.is_open() && request.state != RequestState::Triaging;
+    let held_as_repeat = matches!(request.state, RequestState::Duplicate { .. });
+    // Triage thinks it repeats something: the user may say it does not.
+    let may_repeat = held_as_repeat
+        || (matches!(request.state, RequestState::NeedsYou { .. })
+            && request
+                .triage
+                .as_ref()
+                .is_some_and(|t| !t.duplicates.is_empty()));
+    let open =
+        (request.state.is_open() && request.state != RequestState::Triaging) || held_as_repeat;
     let why = match &request.state {
         RequestState::NeedsYou { why } => Some(why.clone()),
         RequestState::Declined { reason } => Some(format!("Declined: {reason}")),
@@ -597,8 +607,20 @@ fn RequestDetail(request: Request) -> impl IntoView {
                             act.dispatch(("dispatch", id.get_value(), line.get_untracked()));
                         }
                     >
-                        "Dispatch"
+                        {if held_as_repeat { "Dispatch anyway" } else { "Dispatch" }}
                     </button>
+                    <Show when=move || may_repeat>
+                        <button
+                            class="btn"
+                            disabled=move || act.pending().get()
+                            title="It is not a repeat: triage it again on its own, and never name that one as its repeat again."
+                            on:click=move |_| {
+                                act.dispatch(("not-duplicate", id.get_value(), String::new()));
+                            }
+                        >
+                            "Not a duplicate"
+                        </button>
+                    </Show>
                     <button
                         class="btn"
                         disabled=move || act.pending().get()

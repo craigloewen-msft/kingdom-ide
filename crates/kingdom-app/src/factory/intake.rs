@@ -274,6 +274,7 @@ pub fn receive(arrival: Arrival) -> Result<Option<Request>, String> {
             state: RequestState::Triaging,
             triage: None,
             confirmed: false,
+            not_duplicate_of: Vec::new(),
             trouble: None,
             received_at: at,
             updated_at: at,
@@ -680,6 +681,8 @@ async fn assess_request(id: &RequestId) -> Result<(TriageReport, Decision), Stri
                     .filter(|i| i.project == request.project && !i.state.is_settled())
                     .map(|i| (i.id.to_string(), i.title.clone())),
             )
+            // The user has said it is not these.
+            .filter(|(id, _)| !request.not_duplicate_of.contains(id))
             .collect();
         (
             request,
@@ -852,7 +855,11 @@ pub fn dispatch(id: &RequestId, line: Option<&str>) -> Result<WorkItem, String> 
             .ok_or("Its project is no longer in this factory.")?;
         (request, Path::new(&k.root).join(&city.path))
     };
-    if !request.state.is_open() {
+    let overruled = match &request.state {
+        RequestState::Duplicate { of } => Some(of.clone()),
+        _ => None,
+    };
+    if !request.state.is_open() && overruled.is_none() {
         return Err(format!(
             "{} is already {}.",
             id.as_str(),
@@ -910,7 +917,15 @@ pub fn dispatch(id: &RequestId, line: Option<&str>) -> Result<WorkItem, String> 
         }
     })?;
     let item_id = item.id.clone();
-    change(id, |r| r.state = RequestState::Dispatched { item: item_id })?;
+    change(id, |r| {
+        // Dispatching a duplicate is the user overruling triage.
+        if let Some(of) = overruled {
+            if !r.not_duplicate_of.contains(&of) {
+                r.not_duplicate_of.push(of);
+            }
+        }
+        r.state = RequestState::Dispatched { item: item_id }
+    })?;
     Ok(item)
 }
 
@@ -952,6 +967,46 @@ pub fn restart(id: &RequestId) -> Result<Request, String> {
         r.triage = None;
         r.trouble = None;
         r.confirmed = false;
+    })?;
+    engine::nudge();
+    Ok(r)
+}
+
+/// Every request or item triage says `r` repeats: the one it was held as a
+/// repeat of, and all those triage listed. Empty if it is not held as one.
+pub(crate) fn claimed_repeats(r: &Request) -> Vec<String> {
+    let listed = r.triage.iter().flat_map(|t| t.duplicates.iter().cloned());
+    let mut all: Vec<String> = match &r.state {
+        RequestState::Duplicate { of } => std::iter::once(of.clone()).chain(listed).collect(),
+        RequestState::NeedsYou { .. } => listed.collect(),
+        _ => Vec::new(),
+    };
+    let mut seen = Vec::new();
+    all.retain(|id| {
+        let new = !seen.contains(id);
+        seen.push(id.clone());
+        new
+    });
+    all
+}
+
+/// The user says a request triage held as a repeat is not one: it is
+/// triaged again on its own, and never named a repeat of that one again.
+pub fn overrule_duplicate(id: &RequestId) -> Result<Request, String> {
+    let r = request(id).ok_or_else(|| format!("{} is not in this factory.", id.as_str()))?;
+    let repeats = claimed_repeats(&r);
+    if repeats.is_empty() {
+        return Err(format!("{} is not held as a repeat.", id.as_str()));
+    }
+    let r = change(id, |r| {
+        for of in &repeats {
+            if !r.not_duplicate_of.contains(of) {
+                r.not_duplicate_of.push(of.clone());
+            }
+        }
+        r.state = RequestState::Triaging;
+        r.triage = None;
+        r.trouble = None;
     })?;
     engine::nudge();
     Ok(r)
