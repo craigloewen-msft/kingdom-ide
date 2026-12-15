@@ -114,6 +114,8 @@ type Slot = (String, WorkItemId);
 struct Engine {
     wake: Notify,
     in_flight: Mutex<HashMap<Slot, SlotKind>>,
+    /// Signalled whenever a slot is released or changes pool.
+    freed: Notify,
     started: AtomicBool,
 }
 
@@ -122,6 +124,7 @@ fn engine() -> &'static Engine {
     ENGINE.get_or_init(|| Engine {
         wake: Notify::new(),
         in_flight: Mutex::new(HashMap::new()),
+        freed: Notify::new(),
         started: AtomicBool::new(false),
     })
 }
@@ -136,6 +139,57 @@ pub fn busy(root: &str, kind: SlotKind) -> usize {
         .iter()
         .filter(|((r, _), k)| r == root && **k == kind)
         .count()
+}
+
+/// The slot each of the factory at `root`'s running items holds now.
+pub fn holding(root: &str) -> Vec<(WorkItemId, SlotKind)> {
+    in_flight()
+        .iter()
+        .filter(|((r, _), _)| r == root)
+        .map(|((_, id), k)| (id.clone(), *k))
+        .collect()
+}
+
+/// Moves the item `id`'s slot to the pool `kind`, because what its run is
+/// waiting on changed: the model needs an agent slot, a tool call a general
+/// one. Waits while that pool is full; frees the old slot as soon as it moves
+/// so waiting work can start. Does nothing for an item holding no slot.
+pub async fn shift(root: &str, id: &WorkItemId, kind: SlotKind) {
+    let key = (root.to_string(), id.clone());
+    loop {
+        // Registered before looking, so a release between the look and the
+        // wait is not missed.
+        let freed = engine().freed.notified();
+        if try_shift(&mut in_flight(), &key, kind, most(kind)) {
+            engine().freed.notify_waiters();
+            nudge();
+            return;
+        }
+        tokio::select! {
+            _ = freed => {}
+            _ = tokio::time::sleep(TICK) => {}
+        }
+    }
+}
+
+/// The pure step of `shift`: `true` once `key` holds `kind` (or holds
+/// nothing), `false` when `kind`'s pool is full and it must wait.
+fn try_shift(held: &mut HashMap<Slot, SlotKind>, key: &Slot, kind: SlotKind, most: usize) -> bool {
+    match held.get(key) {
+        None => true,
+        Some(k) if *k == kind => true,
+        Some(_) => {
+            let used = held
+                .iter()
+                .filter(|((r, _), k)| *r == key.0 && **k == kind)
+                .count();
+            if used >= most {
+                return false;
+            }
+            held.insert(key.clone(), kind);
+            true
+        }
+    }
 }
 
 /// Starts the engine, once. Safe to call from anywhere on the server; outside
@@ -396,6 +450,7 @@ fn claim(root: &str, id: &WorkItemId, kind: SlotKind) -> bool {
 
 fn release(root: &str, id: &WorkItemId) {
     in_flight().remove(&(root.to_string(), id.clone()));
+    engine().freed.notify_waiters();
 }
 
 /// Whether the factory at `root` is still the one open.
@@ -894,5 +949,24 @@ mod tests {
         assert_eq!(initial(SlotKind::General, None), 10);
         assert_eq!(initial(SlotKind::Agent, Some(7)), 7);
         assert_eq!(initial(SlotKind::Agent, Some(0)), 1);
+    }
+
+    #[test]
+    fn a_run_moves_between_pools_with_what_it_waits_on() {
+        let key = |n| ("/r".to_string(), WorkItemId::numbered(n));
+        let mut held = HashMap::new();
+        held.insert(key(1), SlotKind::Agent);
+        held.insert(key(2), SlotKind::Agent);
+        // Into a tool call: a general slot, freeing the agent one.
+        assert!(try_shift(&mut held, &key(1), SlotKind::General, 10));
+        assert_eq!(held[&key(1)], SlotKind::General);
+        // Back to the model with the agent pool full (cap 1, WO-2 holds it).
+        assert!(!try_shift(&mut held, &key(1), SlotKind::Agent, 1));
+        assert_eq!(held[&key(1)], SlotKind::General);
+        held.remove(&key(2));
+        assert!(try_shift(&mut held, &key(1), SlotKind::Agent, 1));
+        // An item holding no slot is left alone.
+        assert!(try_shift(&mut held, &key(3), SlotKind::General, 0));
+        assert!(!held.contains_key(&key(3)));
     }
 }

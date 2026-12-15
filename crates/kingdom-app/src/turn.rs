@@ -147,6 +147,7 @@ pub(crate) async fn converse(
 ) -> Result<Plan, ServerFnError> {
     use crate::llm::{Brief, Reply, SystemPrompt, ToolSpec};
     use crate::tools::Sandbox;
+    use kingdom_core::work::SlotKind;
     use kingdom_core::{NoteKind, ToolCall, ToolOutcome};
 
     // Registers this turn as genuinely running, and yields the signal a Stop
@@ -314,7 +315,7 @@ pub(crate) async fn converse(
                 plan.permissions,
                 plan.approved_proposal().is_some(),
                 follows_silence(plan),
-                plan.managed_by.is_some(),
+                plan.managed_by.clone().map(|id| (kingdom.root.clone(), id)),
             )
         };
 
@@ -337,7 +338,7 @@ pub(crate) async fn converse(
         // The exception is a review stage: its findings are what QC posts, so
         // it hands them back with `submit_review` and then reports.
         tools.retain(|t| {
-            if managed {
+            if managed.is_some() {
                 match t.name.as_str() {
                     "propose_plan" | "ask_user_question" => false,
                     "submit_review" => permissions == kingdom_core::Permissions::Review,
@@ -426,7 +427,13 @@ pub(crate) async fn converse(
             let outcome = tokio::select! {
                 biased;
                 _ = halt.halted() => return stopped(plan_id, None),
-                answer = model.take_turn(&brief) => answer,
+                answer = async {
+                    // Asking the model: the item's slot is an agent's.
+                    if let Some((root, id)) = &managed {
+                        crate::factory::engine::shift(root, id, SlotKind::Agent).await;
+                    }
+                    model.take_turn(&brief).await
+                } => answer,
             };
 
             match outcome {
@@ -655,7 +662,13 @@ pub(crate) async fn converse(
                     let outcome = tokio::select! {
                         biased;
                         _ = halt.halted() => return stopped(plan_id, Some(&act.id)),
-                        outcome = crate::tools::invoke(&act.tool, act.input, &bench) => outcome,
+                        outcome = async {
+                            // Waiting on a tool, not the model: a general slot.
+                            if let Some((root, id)) = &managed {
+                                crate::factory::engine::shift(root, id, SlotKind::General).await;
+                            }
+                            crate::tools::invoke(&act.tool, act.input, &bench).await
+                        } => outcome,
                     };
 
                     let mut kingdom = lock()?;

@@ -210,6 +210,7 @@ pub async fn plant_status(
         namespaces_problem: crate::namespaces::availability()
             .err()
             .map(|e| e.to_string()),
+        holding: crate::factory::engine::holding(&root),
     })
 }
 

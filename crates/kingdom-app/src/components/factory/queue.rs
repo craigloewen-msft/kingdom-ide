@@ -16,10 +16,19 @@ const POLL_MS: u64 = 3_000;
 #[component]
 pub fn QueuePage() -> impl IntoView {
     let state = expect_context::<KingdomState>();
-    let split = Memo::new(move |_| lanes(&filtered(state)));
     let status = LocalResource::new(move || {
         state.items.track();
         async move { crate::factory_api::plant_status(None).await.ok() }
+    });
+    // A running order sits in the lane of the slot it holds now, which
+    // follows what its agent is waiting on: the model, or a tool call.
+    let split = Memo::new(move |_| {
+        let holding = status
+            .get()
+            .flatten()
+            .map(|p| p.holding)
+            .unwrap_or_default();
+        lanes(&filtered(state), &holding)
     });
     #[cfg(feature = "hydrate")]
     if let Ok(handle) = leptos::leptos_dom::helpers::set_interval_with_handle(

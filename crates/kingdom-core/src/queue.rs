@@ -56,10 +56,19 @@ pub struct Lanes {
 
 /// Splits the unfinished `items` into the agent queue, the general queue and
 /// the rest, keeping queue order within each.
-pub fn lanes(items: &[WorkItem]) -> Lanes {
+///
+/// `holding` is the slot each running item holds right now, which follows
+/// what its run is waiting on -- the model or a tool call -- rather than its
+/// stage. An item not in it goes by `WorkItem::waiting_for`.
+pub fn lanes(items: &[WorkItem], holding: &[(WorkItemId, SlotKind)]) -> Lanes {
     let mut out = Lanes::default();
     for item in ordered(items) {
-        match item.waiting_for() {
+        let now = holding
+            .iter()
+            .find(|(id, _)| *id == item.id)
+            .map(|(_, k)| *k)
+            .filter(|_| matches!(item.state, crate::ItemState::Running));
+        match now.or_else(|| item.waiting_for()) {
             Some(SlotKind::Agent) => out.agent.push(item),
             Some(SlotKind::General) => out.general.push(item),
             None => out.other.push(item),
@@ -167,7 +176,7 @@ mod tests {
             why: "x".into(),
             kind: crate::StopKind::Pulled,
         };
-        let l = lanes(&it);
+        let l = lanes(&it, &[]);
         let ids = |v: &[WorkItem]| v.iter().map(|i| i.id.to_string()).collect::<Vec<_>>();
         assert!(ids(&l.other).contains(&"WO-3".to_string()));
         let all = [ids(&l.agent), ids(&l.general), ids(&l.other)].concat();
@@ -178,5 +187,28 @@ mod tests {
             sort(&mut sorted);
             assert_eq!(ids(lane), ids(&sorted));
         }
+    }
+
+    /// WO-113: the queue follows what the agent is waiting on right now. A
+    /// run sitting in a `bash` call is waiting on a tool, so it belongs in
+    /// the general queue even though its stage is an agent stage.
+    #[test]
+    fn a_running_agent_stage_waiting_on_a_tool_is_in_the_general_lane() {
+        let mut it = items(5);
+        for item in &mut it {
+            item.state = ItemState::Running;
+            item.pending_effect = Some(crate::Effect::StartRun {
+                stage: 0,
+                attempt: 1,
+            });
+        }
+        // All five are inside a tool call (bash), none is asking the model.
+        let holding: Vec<(WorkItemId, SlotKind)> = it
+            .iter()
+            .map(|i| (i.id.clone(), SlotKind::General))
+            .collect();
+        let l = lanes(&it, &holding);
+        assert_eq!(l.agent.len(), 0, "no item is waiting on the model");
+        assert_eq!(l.general.len(), 5, "all five wait on a tool");
     }
 }

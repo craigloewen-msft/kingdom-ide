@@ -54,4 +54,8 @@ pub struct PlantStatus {
     pub lines: Vec<LineIsolation>,
     /// Why a network or machine of its own cannot be had here, if it cannot.
     pub namespaces_problem: Option<String>,
+    /// The slot each running item holds now: an agent's while its run waits
+    /// on the model, a general one while it waits on a tool call.
+    #[serde(default)]
+    pub holding: Vec<(crate::work::WorkItemId, crate::work::SlotKind)>,
 }
