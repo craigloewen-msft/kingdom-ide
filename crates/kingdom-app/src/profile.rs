@@ -545,9 +545,13 @@ pub(crate) mod testing {
     }
 }
 
+/// A test that never pointed the profile anywhere still must not write into
+/// the user's real one, so it gets a scratch profile of the test process's own.
 #[cfg(test)]
 fn test_home() -> Option<PathBuf> {
-    testing::current()
+    Some(testing::current().unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("factory-test-profile-{}", std::process::id()))
+    }))
 }
 
 #[cfg(test)]

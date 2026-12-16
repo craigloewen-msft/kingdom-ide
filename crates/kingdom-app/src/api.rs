@@ -368,11 +368,11 @@ pub async fn list_fixtures() -> Result<Vec<(String, String)>, ServerFnError> {
         .collect())
 }
 
-/// Scans a folder and seats a model over it, then stores it as the kingdom.
+/// Scans a folder and seats its recorded plans, then stores it as the kingdom.
 ///
 /// Shared by the real-folder and proving-ground paths so the two cannot drift:
-/// a proving ground goes through exactly the same scanner, and the only
-/// difference is which model is seated and the `sandbox` flag.
+/// a proving ground goes through exactly the same scanner. Only a proving
+/// ground passes `starter_plans`; a real folder is never given fabricated ones.
 #[cfg(feature = "ssr")]
 pub(crate) fn assemble(
     root: &std::path::Path,
@@ -402,29 +402,38 @@ fn assemble_with_items(
     // Cities are rescanned every time -- disk is their source of truth. Plans
     // are not: they are the one thing here that disk cannot tell us again.
     let recorded = crate::store::load(root);
-    let seeding_starter_plans = recorded.is_empty();
-    let starter_plans = starter_plans.unwrap_or(kingdom_core::sample::starter_plans);
-    let mut plans = seed_starter_plans(recorded, &cities, starter_plans);
-    // A fixture may gain a new scenario after it has already been opened.
-    // Bring only the missing plans in; a saved scenario (possibly edited by
-    // the user) remains authoritative and is never rewritten.
-    let fixture_plans = starter_plans(&cities);
-    let mut added_plans = false;
-    for plan in fixture_plans {
-        if !plans.iter().any(|existing| existing.id == plan.id) {
-            plans.push(plan);
-            added_plans = true;
-        }
-    }
 
-    // A fabricated model is fabricated exactly once per kingdom. Written
-    // immediately so the next open reads it back as ordinary history rather
-    // than seating a second one over the top of the first.
-    if (seeding_starter_plans || added_plans) && !plans.is_empty() {
-        if let Err(e) = crate::store::save_all(root, &plans) {
-            leptos::logging::warn!("could not record the starter work orders: {e}");
+    // Fabricated plans are for proving grounds only. A real folder opens with
+    // exactly what was recorded for it: placeholder work orders about real
+    // projects read as real work, and re-adding any the user deleted made them
+    // impossible to get rid of.
+    let plans = match starter_plans {
+        None => recorded,
+        Some(starter_plans) => {
+            let seeding_starter_plans = recorded.is_empty();
+            let mut plans = seed_starter_plans(recorded, &cities, starter_plans);
+            // A fixture may gain a new scenario after it has already been
+            // opened. Bring only the missing plans in; a saved scenario
+            // (possibly edited by the user) remains authoritative and is never
+            // rewritten.
+            let mut added_plans = false;
+            for plan in starter_plans(&cities) {
+                if !plans.iter().any(|existing| existing.id == plan.id) {
+                    plans.push(plan);
+                    added_plans = true;
+                }
+            }
+
+            // Written immediately so the next open reads it back as ordinary
+            // history rather than seating a second one over the first.
+            if (seeding_starter_plans || added_plans) && !plans.is_empty() {
+                if let Err(e) = crate::store::save_all(root, &plans) {
+                    leptos::logging::warn!("could not record the starter work orders: {e}");
+                }
+            }
+            plans
         }
-    }
+    };
 
     // Ids resume above whatever is already recorded, so a restart cannot reissue
     // an id that a plan on disk is already using.
@@ -3421,6 +3430,26 @@ pub(crate) mod tests {
             seed_starter_plans(recorded.clone(), &[], starter_plans),
             recorded,
             "a kingdom with records keeps them, and gets no second court"
+        );
+    }
+
+    /// A real folder never gets placeholder work orders: they named real
+    /// projects ("The Great Refactoring of agent-dev-container") and came back
+    /// on every open after being deleted.
+    #[tokio::test]
+    async fn a_real_folder_opens_with_no_fabricated_plans() {
+        let _gate = GLOBAL_KINGDOM.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _profile = crate::profile::testing::Profile::at(&dir.path().join("profile"));
+        let root = dir.path().join("dev");
+        std::fs::create_dir_all(root.join("shopfront")).unwrap();
+
+        let kingdom = assemble(&root, None).unwrap();
+        assert_eq!(kingdom.cities.len(), 1, "the project is still found");
+        assert!(kingdom.plans.is_empty(), "no plans were fabricated");
+        assert!(
+            crate::store::load(&root).is_empty(),
+            "and none were recorded to come back on the next open"
         );
     }
 

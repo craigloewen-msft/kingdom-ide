@@ -3,7 +3,8 @@
 //! Cities are **real** and come from scanning the chosen folder. Plans opened
 //! from the prompt bar are **real** too, and drafted by an actual model. What
 //! this module fabricates is a *starting* set of plans, so a freshly opened
-//! kingdom has something to show before the user has issued a single prompt.
+//! proving ground has something to show before the user has issued a single
+//! prompt. A real folder never gets them (see `api::assemble`).
 //!
 //! It deliberately seeds a **failed plan** alongside ones awaiting review, and
 //! a plan with a **proposal standing in front of the user**. A starting set

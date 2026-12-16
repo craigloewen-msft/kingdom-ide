@@ -54,7 +54,7 @@ crates/
     metrics.rs      Throughput, lead time, first-pass yield and its p-chart,
                     escapes, cost, the value stream -- from items. Pure
     charter.rs      .factory/charter.md, and its sensitive-path globs. Pure
-    sample.rs       Placeholder starter plans
+    sample.rs       Placeholder starter plans (proving grounds only)
     mockdata/       The Proving Grounds: synthetic fixtures, in Rust.
                     fixtures.rs is THE FAKE DATA
 

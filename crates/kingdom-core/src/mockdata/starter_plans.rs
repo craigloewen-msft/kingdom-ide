@@ -20,8 +20,7 @@ use crate::{External, Gate, ItemState, Pipeline, PullRequestRef, WorkItem, WorkI
 
 /// The standard opening model: whatever [`crate::sample::starter_plans`] makes.
 ///
-/// Most fixtures want this. It is the same model the real-folder path gets, so
-/// a proving ground rehearses what the user actually sees.
+/// Most fixtures want this.
 pub fn default_plans(cities: &[City]) -> Vec<Plan> {
     crate::sample::starter_plans(cities)
 }
