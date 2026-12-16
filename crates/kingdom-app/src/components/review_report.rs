@@ -52,6 +52,13 @@ pub fn ReviewReport(
     /// True while that is being asked.
     #[prop(optional, into)]
     merging: Signal<bool>,
+    /// Closes the pull request without acting on it ("Seen, no action"); a
+    /// new commit or comment brings it back. Shown only on a work order.
+    #[prop(optional)]
+    on_set_aside: Option<Callback<()>>,
+    /// True while that is being asked.
+    #[prop(optional, into)]
+    setting_aside: Signal<bool>,
     /// True while comments are being filed or the review closed.
     #[prop(into)]
     posting: Signal<bool>,
@@ -185,6 +192,16 @@ pub fn ReviewReport(
                         >
                             {format!("Open #{number} on GitHub \u{2197}")}
                         </a>
+                        {on_set_aside.map(|seen| view! {
+                            <button
+                                class="report-seen"
+                                title="Close it without acting; a new commit or comment brings it back"
+                                disabled=move || setting_aside.get()
+                                on:click=move |_| seen.run(())
+                            >
+                                "Seen \u{2014} no action"
+                            </button>
+                        })}
                         {on_merge.map(|merge| view! {
                             <button
                                 class="report-merge"

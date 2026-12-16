@@ -165,9 +165,9 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
             let before = matches!(&i.state, ItemState::Waiting(g) if g.before);
             let spec = i.line.spec_before_gate(i.stage).is_some();
             // Seen, no action: closes a pull request or issue at a gate after
-            // the work, the only place a close is allowed -- the findings
-            // packet included, so it stands outside the verdict bar.
-            let seeable =
+            // the work, the only place a close is allowed. A review with a
+            // findings packet carries it in the packet's action row instead.
+            let seeable_at_gate =
                 i.external.is_some() && matches!(&i.state, ItemState::Waiting(g) if !g.before);
             let (class, head) = match &i.state {
                 ItemState::Waiting(g) if g.before => ("callout blue", "Waiting for your go-ahead"),
@@ -186,8 +186,9 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
                     .kingdom
                     .with(|k| k.plan(r).is_some_and(|p| p.pr_review.is_some()))
             });
-            let waiting = matches!(i.state, ItemState::Waiting(_))
-                && !(is_pull_request_review(&i) && has_findings);
+            let in_packet = is_pull_request_review(&i) && has_findings;
+            let seeable = seeable_at_gate && !in_packet;
+            let waiting = matches!(i.state, ItemState::Waiting(_)) && !in_packet;
             let id_now = i.id.to_string();
             let for_remedy = StoredValue::new(i.clone());
             view! {
@@ -917,6 +918,9 @@ fn ReviewPacket(item: Signal<String>, run: PlanId) -> impl IntoView {
     let merge = Action::new(move |(): &()| async move {
         done(crate::factory_api::qc_verdict(item.get_untracked(), Verdict::Accept).await)
     });
+    let set_aside = Action::new(move |(): &()| async move {
+        done(crate::factory_api::set_aside_item(item.get_untracked()).await)
+    });
     let discussion = Memo::new(move |_| {
         state.kingdom.with(|k| {
             k.plan(&run.get_value())
@@ -944,6 +948,10 @@ fn ReviewPacket(item: Signal<String>, run: PlanId) -> impl IntoView {
                             merge.dispatch(());
                         })
                         merging=merge.pending()
+                        on_set_aside=Callback::new(move |()| {
+                            set_aside.dispatch(());
+                        })
+                        setting_aside=set_aside.pending()
                         discussion=Signal::derive(move || discussion.get().and_then(|d| d.0))
                         new_ids=Signal::derive(move || discussion.get().map(|d| d.1).unwrap_or_default())
                     />
@@ -1046,6 +1054,29 @@ mod packet_tests {
         assert!(
             body.contains("let found = Memo::new"),
             "ReviewPacket rebuilds the review card (closing File comments) on any change to the folder"
+        );
+    }
+
+    /// WO-172: "Seen, no action" sits in the findings card's action row
+    /// beside File comments and Approve, not in the top bar above it.
+    #[test]
+    fn seen_no_action_lives_in_the_findings_row() {
+        let src = include_str!("order.rs");
+        let start = src.find("fn ReviewPacket(").unwrap();
+        let body = &src[start..start + src[start..].find("fn is_pull_request_review").unwrap()];
+        assert!(
+            body.contains("on_set_aside="),
+            "ReviewPacket must offer Seen, no action"
+        );
+        assert!(
+            src.contains("let seeable = seeable_at_gate && !in_packet;"),
+            "the top bar must not repeat Seen, no action beside a findings packet"
+        );
+        let report = include_str!("../review_report.rs");
+        let row = &report[report.find("class=\"proposal-actions\"").unwrap()..];
+        let seen = row.find("report-seen").unwrap();
+        assert!(
+            seen > row.find("report-open").unwrap() && seen < row.find("report-merge").unwrap()
         );
     }
 
