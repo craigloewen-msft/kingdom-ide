@@ -148,6 +148,10 @@ pub struct Remote {
     /// Changes were requested of its head and nothing has happened since:
     /// [`awaiting_author`].
     pub awaiting_author: bool,
+    /// The user has said something about it on GitHub -- a review or a
+    /// comment, of any commit. A settled item he never did is not done:
+    /// GitHub is the source of truth, and it still needs him.
+    pub heard_from_viewer: bool,
 }
 
 /// What the factory has for it, read from the newest item about it.
@@ -277,6 +281,16 @@ pub fn reconcile(remote: &Remote, local: Option<&Local>) -> Option<Sync> {
                     since: m.head.clone(),
                 },
             }),
+            // Accepted here, but GitHub never heard from him: it still
+            // needs his review there.
+            Some(_)
+                if remote.reviewed.is_none()
+                    && !remote.heard_from_viewer
+                    && !remote.draft
+                    && !remote.awaiting_author =>
+            {
+                Some(Sync::Reopen)
+            }
             // Reviewed and unchanged; or ended some other way -- scrapped,
             // shipped -- which is the user's call to stand by.
             _ => None,
@@ -314,6 +328,7 @@ mod tests {
             activity: 3,
             reviewed,
             awaiting_author: false,
+            heard_from_viewer: false,
         }
     }
 
@@ -388,6 +403,29 @@ mod tests {
             review(ME, "COMMENTED", "h2", T2),
         ];
         assert!(reviewed_at_head(ME, "h2", &then_talk, &[]).is_some());
+    }
+
+    /// WO-158 (PR 62): a review accepted at QC but never posted left a mark
+    /// at the head, and GitHub has no review from the user. GitHub is the
+    /// source of truth: it still needs him, so it must come back.
+    #[test]
+    fn an_accepted_review_never_posted_to_github_comes_back() {
+        let mut remote = open(None);
+        remote.activity = 0;
+        let settled = local(false, Some(("h2", 0)));
+        assert_eq!(reconcile(&remote, Some(&settled)), Some(Sync::Reopen));
+    }
+
+    #[test]
+    fn an_open_item_whose_pull_request_now_awaits_its_author_closes() {
+        // WO-151 (PR 58): changes requested on GitHub; it leaves QC.
+        let mut remote = open(None);
+        remote.awaiting_author = true;
+        let l = local(true, Some(("h1", 1)));
+        assert!(matches!(
+            reconcile(&remote, Some(&l)),
+            Some(Sync::Close { .. })
+        ));
     }
 
     #[test]
@@ -494,8 +532,13 @@ mod tests {
 
     #[test]
     fn a_reviewed_pull_request_comes_back_when_it_moves() {
+        // He posted his review, so GitHub has heard from him.
+        let posted = Remote {
+            heard_from_viewer: true,
+            ..open(None)
+        };
         let unchanged = local(false, Some(("h2", 3)));
-        assert_eq!(reconcile(&open(None), Some(&unchanged)), None);
+        assert_eq!(reconcile(&posted, Some(&unchanged)), None);
         let pushed = local(false, Some(("h1", 3)));
         assert_eq!(
             reconcile(&open(None), Some(&pushed)),

@@ -627,6 +627,14 @@ async fn poll_source(source: &SourceSpec, project: &CityId, path: &Path) -> Resu
                     &l.reviews,
                     &l.said,
                 ),
+            heard_from_viewer: !viewer.is_empty()
+                && (l
+                    .reviews
+                    .iter()
+                    .any(|r| r.author.eq_ignore_ascii_case(&viewer))
+                    || l.said
+                        .iter()
+                        .any(|c| c.author.eq_ignore_ascii_case(&viewer))),
         };
         // A request still in intake follows GitHub too: one for something
         // closed, merged, already reviewed, a draft or waiting on its author
@@ -1371,6 +1379,7 @@ mod pr_tests {
             activity: 0,
             reviewed: None,
             awaiting_author: false,
+            heard_from_viewer: false,
         };
         let mut items = vec![accepted];
         super::backfill_mark(&mut items[0], "h1");
@@ -1380,12 +1389,19 @@ mod pr_tests {
             Some(Sync::Rereview { since: "h1".into() }),
             "PR moved past the accepted review; it must come back"
         );
-        // Unmoved: nothing to raise.
+        // Unmoved, but GitHub never heard from him (WO-158, PR 62): it
+        // still needs his review there, so it comes back.
         let still = Remote {
             head: "h1".into(),
             ..moved.clone()
         };
-        assert_eq!(reconcile(&still, Some(&local)), None);
+        assert_eq!(reconcile(&still, Some(&local)), Some(Sync::Reopen));
+        // Unmoved and he did post: nothing to raise.
+        let posted = Remote {
+            heard_from_viewer: true,
+            ..still.clone()
+        };
+        assert_eq!(reconcile(&posted, Some(&local)), None);
 
         // A scrapped review stays the user's call: no mark, nothing raised.
         let mut scrapped = review(2, base, None);
