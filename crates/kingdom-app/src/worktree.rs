@@ -546,6 +546,57 @@ async fn squash_onto(
     Ok(Squash::Ready { rebased: true })
 }
 
+/// Brings a fix up to date with its pull request before it is pushed.
+///
+/// A fix that merged the base in -- what Ship asks for when the pull request
+/// conflicts -- keeps that merge: squashing or rebasing it flat leaves the base
+/// out of the branch's history, and GitHub sees the same conflict again
+/// (WO-160). Such a fix is pushed as it is, with the pull request's tip merged
+/// in if somebody pushed meanwhile. Any other fix is squashed as before.
+async fn onto_pull_request(
+    worktree: &Path,
+    upstream: &str,
+    message: &str,
+) -> Result<Squash, WorktreeError> {
+    commit_pending(worktree, message).await?;
+    let merges = git(
+        worktree,
+        &[
+            "rev-list",
+            "--merges",
+            "--count",
+            &format!("{upstream}..HEAD"),
+        ],
+    )
+    .await?;
+    if merges.trim().parse::<u64>().unwrap_or(0) == 0 {
+        return squash_onto(worktree, upstream, message).await;
+    }
+    if is_ancestor(worktree, upstream, "HEAD").await {
+        return Ok(Squash::Ready { rebased: false });
+    }
+    if let Err(e) = git(worktree, &["merge", "--no-edit", "--quiet", upstream]).await {
+        let conflicts = git(worktree, &["diff", "--name-only", "--diff-filter=U"])
+            .await
+            .unwrap_or_default();
+        let _ = git(worktree, &["merge", "--abort"]).await;
+        let mut refusal = e.to_string();
+        let paths: Vec<&str> = conflicts
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if !paths.is_empty() {
+            refusal.push_str("\n\nConflicting files:\n");
+            for path in paths {
+                refusal.push_str(&format!("  {path}\n"));
+            }
+        }
+        return Ok(Squash::Diverged(refusal));
+    }
+    Ok(Squash::Ready { rebased: true })
+}
+
 /// Whether `ancestor` is already in `of`'s history.
 async fn is_ancestor(repo: &Path, ancestor: &str, of: &str) -> bool {
     git(repo, &["merge-base", "--is-ancestor", ancestor, of])
@@ -614,7 +665,7 @@ pub async fn push_fix(
             pr.number, pr.remote
         )));
     }
-    let squashed = squash_onto(&worktree, &scratch, message).await;
+    let squashed = onto_pull_request(&worktree, &scratch, message).await;
     let tip = git(city_root, &["rev-parse", &scratch])
         .await
         .map(|t| t.trim().to_string());
@@ -2239,6 +2290,58 @@ mod tests {
                 .trim(),
             "",
             "no scratch ref is left behind"
+        );
+    }
+
+    /// WO-160: Ship sends a conflicting pull request back to be brought up to
+    /// date, the fix merges the base in and resolves the conflict, and that
+    /// merge must reach the pull request's branch. Squashing it flat leaves the
+    /// base out of the branch's history, so GitHub still sees the conflict.
+    #[tokio::test]
+    async fn a_fix_that_merges_the_base_keeps_the_merge_when_pushed() {
+        let (dir, sha, remote) = repo_with_a_pushable_pull_request().await;
+        let root = dir.path();
+        // The base moves on and touches the same file as the author.
+        commit(root, "login.rs", "fn login(base: bool) {}").await;
+        git(root, &["push", "-q", "origin", "main"]).await.unwrap();
+        let base_tip = head_of(root).await.unwrap();
+
+        let workspace = prepare(root, &fixing_seven(&sha), "").await.unwrap();
+        let worktree = PathBuf::from(&workspace.path);
+        git(&worktree, &["fetch", "-q", "origin", "main"])
+            .await
+            .unwrap();
+        // Conflicts; resolve it the way Build would.
+        let _ = git(&worktree, &["merge", "FETCH_HEAD"]).await;
+        std::fs::write(
+            worktree.join("login.rs"),
+            "fn login(base: bool) { /* both */ }",
+        )
+        .unwrap();
+        git(&worktree, &["add", "login.rs"]).await.unwrap();
+        git(&worktree, &["commit", "-q", "--no-edit"])
+            .await
+            .unwrap();
+
+        let finish = merge(root, &workspace, "Fix #7: Add login").await.unwrap();
+        assert!(
+            matches!(finish, Finish::Settled(Outcome::Pushed { .. })),
+            "the fix must push"
+        );
+        let contains_base = git_bare(
+            &remote,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                &base_tip,
+                "refs/heads/author",
+            ],
+        )
+        .await;
+        assert!(
+            contains_base.is_ok(),
+            "the pushed branch must hold the base it was brought up to date with, \
+             or GitHub still sees the conflict"
         );
     }
 
