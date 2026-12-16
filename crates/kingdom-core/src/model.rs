@@ -269,6 +269,20 @@ impl Kingdom {
         self.plans.iter().find(|p| &p.id == id)
     }
 
+    /// The work item `id` is spending for: its own, or -- for a subagent such
+    /// as a browser test -- the nearest parent's. Bounded so a bad chain of
+    /// parents cannot loop.
+    pub fn managing_item(&self, id: &PlanId) -> Option<crate::work::WorkItemId> {
+        let mut plan = self.plan(id)?;
+        for _ in 0..16 {
+            if let Some(item) = &plan.managed_by {
+                return Some(item.clone());
+            }
+            plan = self.plan(&plan.spawned_by.as_ref()?.parent)?;
+        }
+        None
+    }
+
     /// Plans still awaiting the user's judgement.
     ///
     /// Never a subagent: a subagent reports to the model that sent it, and
@@ -5825,6 +5839,34 @@ mod isolation_tests {
         let back: Plan = serde_json::from_str(&text).expect("and come back");
 
         assert_eq!(back.isolation, Isolation::Sealed);
+    }
+
+    /// A browser test's own helper still charges the work item at the root.
+    #[test]
+    fn a_subagent_of_a_subagent_spends_for_the_roots_item() {
+        let mut root = Plan::opened(
+            PlanId::new("plan-root"),
+            CityId::new("c1"),
+            "Root",
+            &ModelChoice::new("mock", None),
+            Workspace::in_place("/dev/testburg"),
+            Isolation::Shared,
+        );
+        root.managed_by = Some(crate::work::WorkItemId::numbered(7));
+        let child = Plan::spawned(PlanId::new("plan-c"), &root, "call-1", "Look");
+        let grandchild = Plan::spawned(PlanId::new("plan-g"), &child, "call-2", "Click");
+        let mut k = Kingdom::unopened();
+        k.plans = vec![root, child.clone(), grandchild.clone()];
+        assert_eq!(
+            k.managing_item(&grandchild.id),
+            Some(crate::work::WorkItemId::numbered(7))
+        );
+
+        // An unmanaged loop of parents ends rather than spinning.
+        let mut a = child.clone();
+        a.spawned_by.as_mut().unwrap().parent = grandchild.id.clone();
+        k.plans = vec![a, grandchild.clone()];
+        assert_eq!(k.managing_item(&grandchild.id), None);
     }
 
     /// A subagent inherits its parent's isolation, sealed included: it works in

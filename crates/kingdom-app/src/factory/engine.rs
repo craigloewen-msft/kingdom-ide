@@ -944,7 +944,7 @@ pub fn set_run(id: &WorkItemId, run: &PlanId) -> Result<(), String> {
 pub fn note_usage(run: &PlanId, model: &str, tokens_in: u64, tokens_out: u64) {
     let Ok(mut k) = lock() else { return };
     let root = std::path::PathBuf::from(&k.root);
-    let Some(id) = k.plan(run).and_then(|p| p.managed_by.clone()) else {
+    let Some(id) = k.managing_item(run) else {
         return;
     };
     if let Some(item) = k.items.iter_mut().find(|i| i.id == id) {
@@ -957,6 +957,54 @@ pub fn note_usage(run: &PlanId, model: &str, tokens_in: u64, tokens_out: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A browser test or helper agent is a subagent of the item's run; what it
+    /// spends is the item's cost, and its model must show up in the item's spend.
+    #[test]
+    fn a_subagents_usage_is_charged_to_the_item_its_parent_runs() {
+        use kingdom_core::pipeline::Pipeline;
+        use kingdom_core::work::{WorkItem, WorkItemId};
+        use kingdom_core::{CityId, Isolation, ModelChoice, Plan, PlanId, Workspace};
+
+        let dir = tempfile::tempdir().unwrap();
+        let item_id = WorkItemId::numbered(9001);
+        let mut run = Plan::opened(
+            PlanId::new("plan-wo-run"),
+            CityId::new("c1"),
+            "Fix it",
+            &ModelChoice::new("mock", None),
+            Workspace::in_place(dir.path().to_string_lossy()),
+            Isolation::Shared,
+        );
+        run.managed_by = Some(item_id.clone());
+        let tester = Plan::spawned(PlanId::new("plan-wo-tester"), &run, "call-1", "Click save");
+        let item = WorkItem::new(
+            item_id.clone(),
+            CityId::new("c1"),
+            "Fix it",
+            Pipeline::bug_fix(),
+            None,
+        );
+        {
+            let mut k = crate::api::lock().unwrap();
+            k.root = dir.path().to_string_lossy().into_owned();
+            k.plans.push(run.clone());
+            k.plans.push(tester.clone());
+            k.items.push(item);
+        }
+
+        note_usage(&run.id, "build-model", 100, 10);
+        note_usage(&tester.id, "browser-model", 40, 4);
+
+        let k = crate::api::lock().unwrap();
+        let item = k.items.iter().find(|i| i.id == item_id).unwrap();
+        assert_eq!(item.cost.tokens(), 154, "the helper's tokens count too");
+        assert!(
+            item.spend.iter().any(|e| e.model == "browser-model"),
+            "the browser model is in the item's spend: {:?}",
+            item.spend
+        );
+    }
 
     #[test]
     fn a_full_pool_leaves_the_other_open() {
