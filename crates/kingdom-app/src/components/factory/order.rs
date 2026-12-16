@@ -902,11 +902,11 @@ fn Packet(item: WorkItem) -> impl IntoView {
                     .filter(|_| !spec)
                     .map(|s| {
                         view! {
-                            <dt>"Spec"</dt>
-                            <dd class="spec">
+                            <dt class="kv-wide">"Spec"</dt>
+                            <dd class="spec kv-wide">
                                 <details open>
                                     <summary class="small muted">"What the spec promised"</summary>
-                                    <Prose text=s class="small"/>
+                                    <Prose text=s/>
                                 </details>
                             </dd>
                         }

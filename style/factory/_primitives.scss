@@ -107,6 +107,9 @@ table.t tr.sel td { background: var(--amber-soft); }
 .kv { display: grid; grid-template-columns: 130px 1fr; gap: 6px 12px; }
 .kv dt { color: var(--faint); font-size: 11px; text-transform: uppercase; letter-spacing: .5px; padding-top: 2px; }
 .kv dd { margin: 0; }
+/* A long entry (the spec) takes the full width, its label above it. */
+.kv .kv-wide { grid-column: 1 / -1; min-width: 0; }
+dd.kv-wide { padding: 8px 12px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; }
 
 /* ---------- the line (floor) ---------- */
 .line {
