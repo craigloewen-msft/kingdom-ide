@@ -293,12 +293,93 @@ pub enum PullState {
 
 /// Why GitHub cannot merge an open pull request yet, when it is something
 /// Ship can act on rather than wait out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Blocked {
     /// Its branch conflicts with its base.
     Conflicting,
     /// Its branch is behind a base that requires it be up to date.
     Behind,
+    /// One or more of its checks finished and failed.
+    ChecksFailed(Vec<FailedCheck>),
+}
+
+/// A check on a pull request that finished without passing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedCheck {
+    pub name: String,
+    pub url: String,
+    /// The GitHub Actions run behind it, when it is one: what can be re-run.
+    pub run_id: Option<u64>,
+}
+
+/// The failed checks in a `statusCheckRollup`.
+fn failed_checks(v: &Value) -> Vec<FailedCheck> {
+    const FAILED: [&str; 5] = [
+        "FAILURE",
+        "TIMED_OUT",
+        "CANCELLED",
+        "STARTUP_FAILURE",
+        "ERROR",
+    ];
+    let Some(rows) = v.get("statusCheckRollup").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter(|c| {
+            // A CheckRun reports `conclusion`; a commit status reports `state`.
+            let verdict = c
+                .get("conclusion")
+                .and_then(Value::as_str)
+                .or_else(|| c.get("state").and_then(Value::as_str))
+                .unwrap_or_default();
+            FAILED.contains(&verdict)
+        })
+        .map(|c| {
+            let text = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or_default();
+            let name = [text("name"), text("context")]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap_or("a check")
+                .to_string();
+            let url = [text("detailsUrl"), text("targetUrl")]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap_or_default()
+                .to_string();
+            let run_id = run_id_of(&url);
+            FailedCheck { name, url, run_id }
+        })
+        .collect()
+}
+
+/// The run id in an Actions link: `.../actions/runs/<id>/...`.
+fn run_id_of(url: &str) -> Option<u64> {
+    let (_, rest) = url.split_once("/actions/runs/")?;
+    rest.split('/').next()?.parse().ok()
+}
+
+/// Whether a failed check's log reads like the infrastructure under it
+/// failing -- a rate limit, the network, a lost runner -- rather than the
+/// code: a failure that re-running, not changing the code, should cure.
+pub fn is_transient_failure(log: &str) -> bool {
+    const SIGNS: [&str; 14] = [
+        "429 too many requests",
+        "toomanyrequests",
+        "rate limit",
+        "failed to fetch oauth token",
+        "docker pull failed",
+        "econnreset",
+        "etimedout",
+        "could not resolve host",
+        "temporary failure in name resolution",
+        "502 bad gateway",
+        "503 service unavailable",
+        "504 gateway time",
+        "lost communication with the server",
+        "the runner has received a shutdown signal",
+    ];
+    let log = log.to_lowercase();
+    SIGNS.iter().any(|s| log.contains(s))
 }
 
 impl PullState {
@@ -335,7 +416,8 @@ pub(crate) fn parse_pull_state(json: &str) -> Result<PullState, String> {
                 } else if v.get("mergeStateStatus").and_then(Value::as_str) == Some("BEHIND") {
                     Some(Blocked::Behind)
                 } else {
-                    None
+                    let failed = failed_checks(&v);
+                    (!failed.is_empty()).then_some(Blocked::ChecksFailed(failed))
                 },
             },
         },
@@ -377,11 +459,48 @@ pub async fn pull_state(city_root: &Path, number: u64) -> Result<PullState, Stri
             "--repo",
             &repository,
             "--json",
-            "state,mergeCommit,baseRefName,mergeable,mergeStateStatus",
+            "state,mergeCommit,baseRefName,mergeable,mergeStateStatus,statusCheckRollup",
         ],
     )
     .await?;
     parse_pull_state(&json)
+}
+
+/// The tail of the failed steps' log of Actions run `run_id`.
+pub async fn failed_log(city_root: &Path, run_id: u64) -> Result<String, String> {
+    let repository = repository(city_root).await?;
+    let log = gh(
+        city_root,
+        &[
+            "run",
+            "view",
+            &run_id.to_string(),
+            "--repo",
+            &repository,
+            "--log-failed",
+        ],
+    )
+    .await?;
+    let lines: Vec<&str> = log.lines().collect();
+    Ok(lines[lines.len().saturating_sub(80)..].join("\n"))
+}
+
+/// Asks GitHub to re-run the failed jobs of Actions run `run_id`.
+pub async fn rerun_failed(city_root: &Path, run_id: u64) -> Result<(), String> {
+    let repository = repository(city_root).await?;
+    gh(
+        city_root,
+        &[
+            "run",
+            "rerun",
+            &run_id.to_string(),
+            "--repo",
+            &repository,
+            "--failed",
+        ],
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Asks GitHub to bring pull request `number`'s branch up to date with its
@@ -1049,6 +1168,51 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// WO-160: approved, but BLOCKED by a failed `smoke-test` (a Docker Hub
+    /// rate limit). Ship must see the failed check, not wait it out as open.
+    #[test]
+    fn a_failed_check_is_something_in_the_way() {
+        let state = parse_pull_state(
+            r#"{"state":"OPEN","mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED",
+                "reviewDecision":"APPROVED","baseRefName":"main",
+                "statusCheckRollup":[{"__typename":"CheckRun","conclusion":"FAILURE",
+                  "detailsUrl":"https://github.com/o/r/actions/runs/49905402953/job/153803700013",
+                  "name":"smoke-test","status":"COMPLETED","workflowName":"Smoke Test"}]}"#,
+        )
+        .unwrap();
+        let PullState::Open { blocked } = &state else {
+            panic!("still open: {state:?}")
+        };
+        assert!(
+            blocked.is_some(),
+            "a failed check blocks the merge, yet Ship reads {state:?} and just waits"
+        );
+        let shown = format!("{blocked:?}");
+        assert!(shown.contains("smoke-test"), "names the check: {shown}");
+        assert!(shown.contains("49905402953"), "carries the run: {shown}");
+    }
+
+    #[test]
+    fn a_rate_limited_pull_is_transient_and_a_failing_test_is_not() {
+        assert!(is_transient_failure(
+            "smoke-test\tInitialize containers\tError response from daemon: failed to \
+             authorize: failed to fetch oauth token: unexpected status: 429 Too Many Requests"
+        ));
+        assert!(!is_transient_failure(
+            "test emails::three_images ... FAILED\nassertion `left == right` failed"
+        ));
+    }
+
+    #[test]
+    fn passing_or_pending_checks_are_nothing_in_the_way() {
+        let state = parse_pull_state(
+            r#"{"state":"OPEN","mergeStateStatus":"BLOCKED","statusCheckRollup":[
+                {"conclusion":"SUCCESS","name":"a"},{"conclusion":"","status":"IN_PROGRESS","name":"b"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(state, PullState::OPEN);
     }
 
     #[test]

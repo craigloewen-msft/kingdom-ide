@@ -221,6 +221,10 @@ pub(crate) fn pull_request_to_merge(item: &WorkItem) -> Option<u64> {
 const MERGE_POLL: std::time::Duration = std::time::Duration::from_secs(30);
 /// How many times Ship brings a pull request up to date before giving up.
 const MAX_UPDATES: u32 = 3;
+
+/// How many times Ship re-runs checks that failed on something other than
+/// the code -- a rate limit, the network -- before it hands the failure on.
+const MAX_RERUNS: u32 = 2;
 const MERGE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(3 * 60 * 60);
 
 /// Ships a pull request: pushes a fix's work to its branch, approves it and
@@ -327,8 +331,9 @@ async fn ship_pull_request(item: &WorkItem, number: u64) -> Event {
     };
 
     // 3. Watch until it has merged: auto-merge waits on required checks.
-    let started = std::time::Instant::now();
+    let mut started = std::time::Instant::now();
     let mut updates = 0;
+    let mut reruns = 0;
     while let PullState::Open { blocked } = state {
         match blocked {
             Some(Blocked::Behind) if updates >= MAX_UPDATES => {
@@ -366,6 +371,71 @@ async fn ship_pull_request(item: &WorkItem, number: u64) -> Event {
                 if let Some(answer) = resolve_conflicts(item, number, pr.as_ref(), &city_root).await
                 {
                     return answer;
+                }
+            }
+            Some(Blocked::ChecksFailed(failed)) => {
+                let mut evidence = String::new();
+                let mut transient = true;
+                let mut runs = Vec::new();
+                for check in &failed {
+                    let log = match check.run_id {
+                        Some(run_id) => {
+                            runs.push(run_id);
+                            crate::github::failed_log(&city_root, run_id)
+                                .await
+                                .unwrap_or_default()
+                        }
+                        None => String::new(),
+                    };
+                    transient &=
+                        check.run_id.is_some() && crate::github::is_transient_failure(&log);
+                    evidence.push_str(&format!("\n\n{} failed: {}\n{log}", check.name, check.url));
+                }
+                let names = failed
+                    .iter()
+                    .map(|c| c.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if transient && reruns < MAX_RERUNS {
+                    reruns += 1;
+                    runs.sort_unstable();
+                    runs.dedup();
+                    doing(format!("re-running {names} on #{number}"));
+                    super::engine::note_command_started(
+                        id,
+                        "ship: re-run checks",
+                        "gh run rerun --failed",
+                    );
+                    let mut asked = Ok(());
+                    for run_id in runs {
+                        asked = asked.and(crate::github::rerun_failed(&city_root, run_id).await);
+                    }
+                    super::engine::note_command_finished(id, Some(i32::from(asked.is_err())));
+                    if let Err(e) = asked {
+                        return Event::ShipRefused {
+                            why: format!("{names} failed on #{number} for a reason outside the code, and GitHub would not re-run it: {e}{evidence}"),
+                        };
+                    }
+                    note(
+                        id,
+                        format!("{names} failed on #{number} for a reason outside the code (a rate limit or the network); asked GitHub to re-run it."),
+                    );
+                    started = std::time::Instant::now();
+                } else if transient {
+                    return Event::ShipRefused {
+                        why: format!("{names} on #{number} still fails for a reason outside the code after {MAX_RERUNS} re-runs. Look at the CI service, then retry.{evidence}"),
+                    };
+                } else if item.fixes.is_some() {
+                    return Event::ShipNeedsRework {
+                        why: format!("{names} failed on #{number}. Fix what it reports.{evidence}"),
+                        results: Vec::new(),
+                    };
+                } else {
+                    return Event::ShipRefused {
+                        why: format!(
+                            "{names} failed on #{number}, so GitHub will not merge it.{evidence}"
+                        ),
+                    };
                 }
             }
             None if !merge_asked => {
