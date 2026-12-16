@@ -51,7 +51,7 @@ pub fn QcInbox() -> impl IntoView {
             .map(|i| {
                 let href = project_href(&format!("/order/{}", i.id), state.project.get().as_ref());
                 let why = match &i.state {
-                    ItemState::Waiting(g) => g.why.clone(),
+                    ItemState::Waiting(g) => kingdom_core::gate::without_line_rule(&g.why),
                     _ => String::new(),
                 };
                 view! {

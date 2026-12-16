@@ -12,8 +12,6 @@ use serde::{Deserialize, Serialize};
 /// Something worth the user's attention at QC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReviewReason {
-    /// The line's QC gate stops every item.
-    LineAlways,
     /// A check could not run, a repro was waived: the result is uncertain.
     Doubt(String),
     /// A guard noticed something about the change that did not stop it.
@@ -24,7 +22,6 @@ impl ReviewReason {
     /// In the user's words.
     pub fn describe(&self) -> String {
         match self {
-            ReviewReason::LineAlways => "This line stops every item at QC.".into(),
             ReviewReason::Doubt(d) => format!("Not certain: {d}."),
             ReviewReason::GuardWarning(w) => format!("A guard noticed: {w}."),
         }
@@ -33,17 +30,36 @@ impl ReviewReason {
     /// A short key for counting and CSS.
     pub fn key(&self) -> &'static str {
         match self {
-            ReviewReason::LineAlways => "always",
             ReviewReason::Doubt(_) => "doubt",
             ReviewReason::GuardWarning(_) => "guard",
         }
     }
 }
 
-/// What the user should look at when an `always` gate stops the item: the
-/// line's rule first, then every doubt and guard warning.
+/// What the user waits with at a gate that stops every item, before any
+/// reasons are given.
+pub const WAITING: &str = "Waiting for your review.";
+
+/// The sentence older saved items carry as their first reason. Every item at
+/// QC is there because its line stops it, so saying so adds nothing.
+const LINE_RULE: &str = "This line stops every item at QC.";
+
+/// Text saved before the line's rule stopped being a reason, with the rule
+/// taken out; [`WAITING`] if nothing else is left.
+pub fn without_line_rule(text: &str) -> String {
+    let rest = text.replace(LINE_RULE, "");
+    let rest = rest.trim();
+    if rest.is_empty() {
+        WAITING.to_string()
+    } else {
+        rest.to_string()
+    }
+}
+
+/// What the user should look at when an `always` gate stops the item: every
+/// doubt and guard warning. Empty when there is nothing beyond the line's rule.
 pub fn review_reasons(item: &WorkItem) -> Vec<ReviewReason> {
-    let mut reasons = vec![ReviewReason::LineAlways];
+    let mut reasons = Vec::new();
     reasons.extend(item.doubts.iter().cloned().map(ReviewReason::Doubt));
     reasons.extend(
         guard_warnings(item)
@@ -101,7 +117,7 @@ mod tests {
             .iter()
             .map(ReviewReason::key)
             .collect();
-        assert_eq!(keys, ["always", "doubt"]);
+        assert_eq!(keys, ["doubt"]);
     }
 
     #[test]
@@ -122,6 +138,16 @@ mod tests {
             review_reasons(&item).contains(&ReviewReason::GuardWarning("adds serde_yaml".into()))
         );
         item.trail.push(guarded(4, TrailKind::Reported, "rebuilt"));
-        assert_eq!(review_reasons(&item), vec![ReviewReason::LineAlways]);
+        assert!(review_reasons(&item).is_empty());
+    }
+
+    #[test]
+    fn the_line_rule_is_taken_out_of_saved_text() {
+        assert_eq!(without_line_rule(LINE_RULE), WAITING);
+        assert_eq!(
+            without_line_rule("This line stops every item at QC. Not certain: x."),
+            "Not certain: x."
+        );
+        assert_eq!(without_line_rule("Something else."), "Something else.");
     }
 }

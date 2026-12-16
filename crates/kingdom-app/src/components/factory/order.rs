@@ -757,8 +757,14 @@ fn Packet(item: WorkItem) -> impl IntoView {
         }
     });
     let (reasons_needed, before) = match &item.state {
-        ItemState::Waiting(g) if g.reasons.is_empty() => (vec![g.why.clone()], g.before),
-        ItemState::Waiting(g) => (g.reasons.clone(), g.before),
+        ItemState::Waiting(g) => (
+            g.reasons
+                .iter()
+                .map(|r| kingdom_core::gate::without_line_rule(r))
+                .filter(|r| r != kingdom_core::gate::WAITING)
+                .collect(),
+            g.before,
+        ),
         _ => (Vec::new(), false),
     };
     let spec = is_spec(&item);

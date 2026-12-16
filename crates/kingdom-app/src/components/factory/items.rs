@@ -93,7 +93,7 @@ pub(crate) fn whereabouts(item: &WorkItem) -> String {
             format!("{stage}, attempt {}", item.attempts)
         }
         ItemState::Running => format!("{stage} in progress"),
-        ItemState::Waiting(gate) => gate.why.clone(),
+        ItemState::Waiting(gate) => kingdom_core::gate::without_line_rule(&gate.why),
         ItemState::Stopped { why, .. } => why.clone(),
         ItemState::Shipped { commit, into } => {
             format!("Shipped to {into} as {}", &commit[..commit.len().min(8)])

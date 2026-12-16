@@ -666,8 +666,17 @@ pub fn enter(item: &mut WorkItem, s: usize, at: Option<Timestamp>) {
                         .iter()
                         .map(ReviewReason::describe)
                         .collect();
-                    let why = reasons.join(" ");
-                    item.log(at, TrailKind::Gated, format!("Waiting for QC: {why}"));
+                    let why = if reasons.is_empty() {
+                        gate::WAITING.to_string()
+                    } else {
+                        reasons.join(" ")
+                    };
+                    let note = if reasons.is_empty() {
+                        "Waiting for QC.".to_string()
+                    } else {
+                        format!("Waiting for QC: {why}")
+                    };
+                    item.log(at, TrailKind::Gated, note);
                     item.state = ItemState::Waiting(Gate {
                         why,
                         reasons,
@@ -677,7 +686,6 @@ pub fn enter(item: &mut WorkItem, s: usize, at: Option<Timestamp>) {
                 }
                 let noted: Vec<String> = gate::review_reasons(item)
                     .iter()
-                    .skip(1)
                     .map(ReviewReason::describe)
                     .collect();
                 let mut note = "No review: this line's QC gate is set to never.".to_string();
@@ -1312,6 +1320,30 @@ mod tests {
         let i = go(&i, Event::Dispatched);
         let i = go(&i, report(&i, ReportStatus::Done));
         assert_eq!(i.stage_kind(), Some(StageKind::Ship), "{:?}", i.state);
+    }
+
+    /// An `always` gate says nothing about the line's rule; only real
+    /// reasons are listed.
+    #[test]
+    fn an_always_gate_lists_only_real_reasons() {
+        let i = go(
+            &at_spec_gate(Pipeline::change()),
+            Event::Verdict(Verdict::Accept),
+        );
+        let i = go(&i, Event::Dispatched);
+        let mut doubted = i.clone();
+        let i = go(&i, report(&i, ReportStatus::Done));
+        let ItemState::Waiting(g) = &i.state else {
+            panic!("{:?}", i.state)
+        };
+        assert_eq!(g.why, gate::WAITING);
+        assert!(g.reasons.is_empty());
+        doubted.doubts.push("the tests are thin".into());
+        let i = go(&doubted, report(&doubted, ReportStatus::Done));
+        let ItemState::Waiting(g) = &i.state else {
+            panic!("{:?}", i.state)
+        };
+        assert_eq!(g.reasons, ["Not certain: the tests are thin."]);
     }
 
     /// A `never` gate passes even with a doubt; the doubt goes on the trail.
