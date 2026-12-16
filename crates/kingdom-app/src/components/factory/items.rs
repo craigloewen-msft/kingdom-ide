@@ -256,7 +256,13 @@ fn NowDoing(item: WorkItem) -> impl IntoView {
             let plan = item.run.as_ref().and_then(|id| k.plan(id));
             now_doing(&item, plan, now.get())
         })?;
-        let tip = text.clone();
+        let tip = match (&item.state, brought_up_at(&item)) {
+            (ItemState::Waiting(_), Some(at)) => format!(
+                "Brought to you at {}",
+                crate::components::conversation::clock(Some(kingdom_core::Timestamp(at)))
+            ),
+            _ => text.clone(),
+        };
         Some(view! {
             <div class=if live { "activity-badge live" } else { "activity-badge" } title=tip>
                 <span class="dot"></span>
@@ -342,6 +348,18 @@ pub(crate) fn short_duration(ms: i64) -> String {
     }
 }
 
+/// When an item was last brought to the user for QC: the time of its newest
+/// `Gated` history entry, in milliseconds since the epoch. Notes logged while
+/// it waits do not move it.
+pub(crate) fn brought_up_at(item: &WorkItem) -> Option<i64> {
+    item.trail
+        .iter()
+        .rev()
+        .find(|e| e.kind == kingdom_core::TrailKind::Gated)
+        .and_then(|e| e.at)
+        .map(|t| t.0)
+}
+
 /// What an item is doing this moment, in one line for its card, and whether
 /// something is actually moving (so the card can pulse). `plan` is the item's
 /// current run, if it has one; only its `working_on` and open tool call are
@@ -366,7 +384,12 @@ pub(crate) fn now_doing(item: &WorkItem, plan: Option<&Plan>, now: i64) -> Optio
         return Some((format!("Waiting on {w}{since}"), false));
     }
     match &item.state {
-        ItemState::Waiting(_) => return Some(("Waiting on you".into(), false)),
+        ItemState::Waiting(_) => {
+            let since = brought_up_at(item)
+                .map(|t| format!(" \u{b7} {}", short_duration(now - t)))
+                .unwrap_or_default();
+            return Some((format!("Waiting on you{since}"), false));
+        }
         ItemState::Queued => return Some(("Queued for a free slot".into(), false)),
         s if s.is_settled() => return None,
         _ => {}
@@ -570,6 +593,32 @@ mod tests {
             kingdom_core::Workspace::in_place("/tmp/web"),
             kingdom_core::Isolation::Shared,
         )
+    }
+
+    #[test]
+    fn an_item_waiting_on_you_says_since_when() {
+        let mut i = item();
+        i.trail.clear();
+        i.state = ItemState::Waiting(Default::default());
+        assert_eq!(now_doing(&i, None, 90_000).unwrap().0, "Waiting on you");
+        i.log(
+            Some(kingdom_core::Timestamp(20_000)),
+            kingdom_core::TrailKind::Gated,
+            "ready",
+        );
+        assert_eq!(
+            now_doing(&i, None, 90_000).unwrap().0,
+            "Waiting on you \u{b7} 1m 10s"
+        );
+        i.log(
+            Some(kingdom_core::Timestamp(80_000)),
+            kingdom_core::TrailKind::Note,
+            "a note while it waits",
+        );
+        assert_eq!(
+            now_doing(&i, None, 90_000).unwrap().0,
+            "Waiting on you \u{b7} 1m 10s"
+        );
     }
 
     fn item() -> WorkItem {
