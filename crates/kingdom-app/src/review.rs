@@ -149,11 +149,7 @@ pub async fn unified(workspace: &Workspace) -> Option<String> {
     let raw = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])
         .await
         .unwrap_or_default();
-    for path in raw
-        .split('\0')
-        .filter(|p| !p.is_empty())
-        .take(MOST_UNTRACKED)
-    {
+    for path in untracked_paths(root, &raw).into_iter().take(MOST_UNTRACKED) {
         let bytes = std::fs::read(root.join(path)).unwrap_or_default();
         out.push_str(&format!(
             "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n"
@@ -680,7 +676,7 @@ async fn untracked(root: &Path) -> (Vec<ChangedFile>, bool) {
         return (Vec::new(), false);
     };
 
-    let paths: Vec<&str> = raw.split('\0').filter(|p| !p.is_empty()).collect();
+    let paths = untracked_paths(root, &raw);
     let capped = paths.len() > MOST_UNTRACKED;
 
     let listed = paths
@@ -706,6 +702,47 @@ async fn untracked(root: &Path) -> (Vec<ChangedFile>, bool) {
         .collect();
 
     (listed, capped)
+}
+
+/// The paths in `ls-files -z` output, less any inside a factory profile.
+///
+/// A rehearsal server started with `FACTORY_HOME` inside the worktree writes
+/// its whole profile there (WO-178); none of that is the plan's work. A
+/// profile is recognised as a directory holding `settings.json` beside
+/// `kingdoms/` or `realms/`, and only the profile's own records under it are
+/// dropped, so a project's own `.factory/lines/` and charter still count.
+fn untracked_paths<'a>(root: &Path, raw: &'a str) -> Vec<&'a str> {
+    const RECORDS: [&str; 6] = [
+        "kingdoms",
+        "realms",
+        "archive",
+        "settings.json",
+        "services.toml",
+        "sources.toml",
+    ];
+    let mut profiles: HashMap<std::path::PathBuf, bool> = HashMap::new();
+    raw.split('\0')
+        .filter(|p| !p.is_empty())
+        .filter(|path| {
+            let path = Path::new(path);
+            !path.ancestors().skip(1).any(|dir| {
+                let Some(first) = path
+                    .strip_prefix(dir)
+                    .ok()
+                    .and_then(|rest| rest.components().next())
+                    .and_then(|c| c.as_os_str().to_str())
+                else {
+                    return false;
+                };
+                RECORDS.contains(&first)
+                    && *profiles.entry(dir.to_path_buf()).or_insert_with(|| {
+                        let d = root.join(dir);
+                        d.join("settings.json").is_file()
+                            && (d.join("kingdoms").is_dir() || d.join("realms").is_dir())
+                    })
+            })
+        })
+        .collect()
 }
 
 /// Lines as git counts them for `--numstat`: a trailing newline does not open a
@@ -978,6 +1015,39 @@ mod tests {
             .iter()
             .find(|f| f.path == path)
             .unwrap_or_else(|| panic!("{path} missing from {:?}", summary.files))
+    }
+
+    /// WO-178: a rehearsal server pointed at `<worktree>/.factory` writes a
+    /// whole profile there; none of it is the plan's work.
+    #[tokio::test]
+    async fn a_rehearsal_profile_in_the_worktree_is_not_the_plans_work() {
+        let dir = repo().await;
+        let root = dir.path();
+        std::fs::write(root.join("keep.rs"), "a\nB\nc\n").unwrap();
+        let profile = root.join(".factory");
+        std::fs::create_dir_all(profile.join("kingdoms/k/plans")).unwrap();
+        std::fs::create_dir_all(profile.join("realms/mirror")).unwrap();
+        std::fs::create_dir_all(profile.join("lines")).unwrap();
+        std::fs::write(profile.join("kingdoms/k/plans/p.json"), "{}\n").unwrap();
+        std::fs::write(profile.join("realms/mirror/a.rs"), "x\n").unwrap();
+        std::fs::write(profile.join("settings.json"), "{}\n").unwrap();
+        std::fs::write(profile.join("lines/new.toml"), "id = 1\n").unwrap();
+
+        let summary = changes(&workspace(root)).await;
+        find(&summary, "keep.rs");
+        find(&summary, ".factory/lines/new.toml");
+        let stray: Vec<_> = summary
+            .files
+            .iter()
+            .filter(|f| f.path != ".factory/lines/new.toml" && f.path.starts_with(".factory/"))
+            .collect();
+        assert!(stray.is_empty(), "profile counted as work: {stray:?}");
+
+        let patch = unified(&workspace(root)).await.unwrap_or_default();
+        assert!(
+            !patch.contains("kingdoms/k") && !patch.contains(".factory/settings.json"),
+            "profile in the patch:\n{patch}"
+        );
     }
 
     /// WO-156: a fix to a pull request that merges main in must not count

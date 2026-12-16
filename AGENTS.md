@@ -196,6 +196,10 @@ left alone.
 It is plain Rust, so a mistyped fixture fails to compile rather than at seed
 time.
 
+Do not set `FACTORY_HOME` yourself when rehearsing inside a plan: the factory
+already points it inside `.kingdom/`, and a profile written anywhere else in
+the worktree shows up in QC as the plan's own changes.
+
 ### The full check before you hand work back
 
 Test it all with one command:

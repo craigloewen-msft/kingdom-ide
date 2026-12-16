@@ -11,3 +11,12 @@ node_modules
 # Local model configuration (may contain a credential)
 /.kingdom.env
 /.factory.env
+
+# A factory profile a rehearsal server wrote inside the project (WO-178).
+# .factory/lines/ and .factory/charter.md are the project's own and stay.
+/.factory/kingdoms/
+/.factory/realms/
+/.factory/archive/
+/.factory/settings.json
+/.factory/services.toml
+/.factory/sources.toml
