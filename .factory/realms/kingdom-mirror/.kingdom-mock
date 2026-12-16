@@ -1,0 +1,7 @@
+# Kingdom IDE proving ground -- generated, safe to delete.
+fixture = kingdom-mirror
+seed = 0xd1ff0001
+generated_at = 1797455855
+
+Every file under this directory is fake. Edit
+crates/kingdom-core/src/mockdata/fixtures.rs and re-seed to change it.

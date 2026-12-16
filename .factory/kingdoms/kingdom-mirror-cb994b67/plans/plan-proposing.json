@@ -1,0 +1,50 @@
+{
+  "id": "plan-proposing",
+  "city": "almanac",
+  "title": "Cache the scan between runs",
+  "slug": "speed-up-the-start-up-path",
+  "summary": "A plan for the start-up path, awaiting your word.",
+  "prompt": "Speed up the start-up path",
+  "model": "mock",
+  "effort": null,
+  "transcript": [
+    {
+      "Message": {
+        "speaker": "User",
+        "body": "Speed up the start-up path",
+        "at": 1797455855630
+      }
+    }
+  ],
+  "status": "AwaitingReview",
+  "outcome": null,
+  "workspace": {
+    "mode": "InPlace",
+    "path": "almanac",
+    "branch": null,
+    "id": null,
+    "base": null
+  },
+  "isolation": "Shared",
+  "mounts": null,
+  "ports": [],
+  "shared_services": [],
+  "working_on": null,
+  "queued": [],
+  "spawned_by": null,
+  "managed_by": null,
+  "permissions": "Propose",
+  "proposal": {
+    "title": "Cache the scan between runs",
+    "body": "## What I would do\n\nalmanac rescans every file on each start, which is most of the wait. I would keep the previous scan and re-walk only what changed.\n\n```mermaid\nflowchart LR\n  Open[\"open kingdom\"] --> Cached{\"record on disk?\"}\n  Cached -- no --> Full[\"full walk\"]\n  Cached -- yes --> Diff[\"compare mtimes\"]\n  Diff --> Partial[\"walk what moved\"]\n```\n\n## The changes\n\n1. Record the scan under `.kingdom/`, keyed by mtime.\n2. Compare on open, and walk only the folders that moved.\n3. Fall back to a full scan when the record is missing or unreadable.\n\n| Case | Today | After |\n|---|---|---|\n| unchanged tree | full walk | one `stat` per folder |\n| one file moved | full walk | that folder only |\n\n## What I am assuming\n\nThat mtime is trustworthy here. I have *not* checked what happens on a network mount.\n\n(Placeholder agent — no real work was done.)",
+    "at": 1797455855630,
+    "approved": false,
+    "notes": [],
+    "revises": null
+  },
+  "context": null,
+  "review_notes": [],
+  "pr_review": null,
+  "pr_discussion": null,
+  "pr_discussion_new": []
+}

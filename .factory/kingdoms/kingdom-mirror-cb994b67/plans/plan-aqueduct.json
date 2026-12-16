@@ -1,0 +1,50 @@
+{
+  "id": "plan-aqueduct",
+  "city": "chronicle",
+  "title": "The Aqueduct of chronicle",
+  "slug": "run-the-integration-tests-end",
+  "summary": "The agent could not reach a model for chronicle.",
+  "prompt": "Run the integration tests end to end",
+  "model": "mock",
+  "effort": null,
+  "transcript": [
+    {
+      "Message": {
+        "speaker": "User",
+        "body": "Run the integration tests end to end",
+        "at": 1797455855630
+      }
+    },
+    {
+      "Note": {
+        "kind": "Failed",
+        "body": "The agent could not reach a model for chronicle.",
+        "at": 1797455855630
+      }
+    }
+  ],
+  "status": "Failed",
+  "outcome": null,
+  "workspace": {
+    "mode": "InPlace",
+    "path": "chronicle",
+    "branch": null,
+    "id": null,
+    "base": null
+  },
+  "isolation": "Shared",
+  "mounts": null,
+  "ports": [],
+  "shared_services": [],
+  "working_on": null,
+  "queued": [],
+  "spawned_by": null,
+  "managed_by": null,
+  "permissions": "Propose",
+  "proposal": null,
+  "context": null,
+  "review_notes": [],
+  "pr_review": null,
+  "pr_discussion": null,
+  "pr_discussion_new": []
+}

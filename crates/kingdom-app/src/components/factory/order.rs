@@ -129,7 +129,15 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
                 <details class="card logbook">
                     <summary>
                         <h2>"Logbook"</h2>
-                        <span class="small muted">"The agent's full log"</span>
+                        <span class="small muted">
+                            {move || {
+                                if item.with(|i| i.as_ref().is_some_and(is_pull_request_review)) {
+                                    "The review's conversation"
+                                } else {
+                                    "The agent's full log"
+                                }
+                            }}
+                        </span>
                     </summary>
                     <div class="logbook-body">
                     <Show
@@ -729,6 +737,22 @@ mod tests {
         assert!(row[..row.find('}').unwrap()].contains("flex-wrap: wrap"));
     }
 
+    /// The review's conversation sits folded at the foot of the page, not
+    /// behind a link that opens it in full elsewhere.
+    #[test]
+    fn review_conversation_starts_folded_at_the_foot() {
+        let src = include_str!("order.rs");
+        let page = &src[src.find("fn ItemPage(").unwrap()..src.find("enum RailTab").unwrap()];
+        assert!(page.contains("<details class=\"card logbook\">"));
+        assert!(page.contains("\"The review's conversation\""));
+        let packet = &src[src.find("fn ReviewPacket(").unwrap()..];
+        let packet = &packet[..packet.find("\n}\n").unwrap()];
+        assert!(
+            !packet.contains("\"/plan/{}\""),
+            "the review packet must not link away"
+        );
+    }
+
     /// Actions come before the packet, and history lives only in the rail.
     #[test]
     fn actions_lead_and_history_sits_in_the_rail() {
@@ -1033,12 +1057,6 @@ fn ReviewPacket(item: Signal<String>, run: PlanId) -> impl IntoView {
                         discussion=Signal::derive(move || discussion.get().and_then(|d| d.0))
                         new_ids=Signal::derive(move || discussion.get().map(|d| d.1).unwrap_or_default())
                     />
-                    <a
-                        class="small"
-                        href=move || format!("/plan/{}", run.get_value())
-                    >
-                        "Open the review's conversation"
-                    </a>
                 </div>
             }
         })

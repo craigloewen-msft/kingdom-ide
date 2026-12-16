@@ -1,0 +1,132 @@
+{
+  "id": "WO-120",
+  "project": "almanac",
+  "title": "Review PR #42: idempotent scan cache",
+  "request": "Review PR #42: Add an idempotent scan cache",
+  "line": {
+    "id": "pr-review",
+    "name": "PR review",
+    "accepts": [
+      "pr"
+    ],
+    "isolation": "Isolated",
+    "ports": [],
+    "budget": {
+      "usd": null,
+      "wall_minutes": null
+    },
+    "repair_loops": 2,
+    "wip": null,
+    "auto_dispatch": "Medium",
+    "stages": [
+      {
+        "kind": "Triage",
+        "model": null,
+        "permissions": "ReadOnly",
+        "gate": "Always",
+        "instructions": null,
+        "window": null
+      },
+      {
+        "kind": "Review",
+        "model": null,
+        "permissions": "Review",
+        "gate": "Always",
+        "instructions": null,
+        "window": null
+      },
+      {
+        "kind": "Qc",
+        "model": null,
+        "permissions": "Full",
+        "gate": "Always",
+        "instructions": null,
+        "window": null
+      },
+      {
+        "kind": "Ship",
+        "model": null,
+        "permissions": "Full",
+        "gate": "Always",
+        "instructions": null,
+        "window": null
+      }
+    ],
+    "origin": "BuiltIn"
+  },
+  "risk": "Low",
+  "size": "M",
+  "stage": 2,
+  "state": {
+    "Waiting": {
+      "why": "The pull request review is ready for your decision.",
+      "reasons": [
+        "The pull request review is ready for your decision."
+      ],
+      "before": false
+    }
+  },
+  "attempts": 0,
+  "repairs": 0,
+  "run": "plan-pr-review",
+  "pending_effect": null,
+  "rework": null,
+  "report": {
+    "stage": 2,
+    "attempt": 1,
+    "status": "Done",
+    "summary": "Review complete. Two correctness findings are ready.",
+    "evidence": [
+      "Focused cache tests passed; rename fixture exposed stale entries"
+    ],
+    "repro": null,
+    "fixes": []
+  },
+  "spec": null,
+  "spec_approved": null,
+  "checks": [],
+  "doubts": [],
+  "landed": null,
+  "trail": [
+    {
+      "at": 1797455855631,
+      "stage": 0,
+      "kind": "Created",
+      "note": "Opened on the PR review line.",
+      "stop": null
+    }
+  ],
+  "cost": {
+    "tokens_in": 0,
+    "tokens_out": 0,
+    "requests": 0,
+    "usd": null
+  },
+  "spend": [],
+  "from_request": null,
+  "external": {
+    "key": "pr:factory/kingdom-mirror#42",
+    "number": 42,
+    "url": "https://github.com/factory/kingdom-mirror/pull/42"
+  },
+  "fixes": null,
+  "since": null,
+  "reviewed": null,
+  "risk_reasons": [],
+  "repro": null,
+  "repro_red": null,
+  "waived": [],
+  "isolation": null,
+  "waiting_on": null,
+  "doing": null,
+  "waiting_since": null,
+  "running": null,
+  "commands": [],
+  "verdicts": [],
+  "outcome": null,
+  "cleared": null,
+  "finished_at": null,
+  "priority": 0,
+  "created_at": 1797455855631,
+  "updated_at": 1797455855631
+}

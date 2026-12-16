@@ -1,0 +1,52 @@
+{
+  "id": "plan-settled-archived",
+  "city": "almanac",
+  "title": "The Folly of almanac",
+  "slug": "rewrite-the-scanner-from",
+  "summary": "Proposed rewriting the scanner. Set aside.",
+  "prompt": "Rewrite the scanner from scratch",
+  "model": "mock",
+  "effort": null,
+  "transcript": [
+    {
+      "Message": {
+        "speaker": "User",
+        "body": "Rewrite the scanner from scratch",
+        "at": 1797455855630
+      }
+    }
+  ],
+  "status": "Archived",
+  "outcome": {
+    "Archived": {
+      "branch": "kingdom/fabricated",
+      "tip": "0000000fabricated",
+      "base": "main",
+      "base_commit": "0000000fabricatedbase",
+      "patch": null,
+      "pruned": false
+    }
+  },
+  "workspace": {
+    "mode": "InPlace",
+    "path": "almanac",
+    "branch": null,
+    "id": null,
+    "base": null
+  },
+  "isolation": "Shared",
+  "mounts": null,
+  "ports": [],
+  "shared_services": [],
+  "working_on": null,
+  "queued": [],
+  "spawned_by": null,
+  "managed_by": null,
+  "permissions": "Propose",
+  "proposal": null,
+  "context": null,
+  "review_notes": [],
+  "pr_review": null,
+  "pr_discussion": null,
+  "pr_discussion_new": []
+}

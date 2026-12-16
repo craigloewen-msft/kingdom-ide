@@ -1,0 +1,50 @@
+{
+  "id": "plan-ramparts",
+  "city": "almanac",
+  "title": "The Great Refactoring of almanac",
+  "slug": "refactor-the-auth-module",
+  "summary": "Proposes structural changes to almanac.",
+  "prompt": "Refactor the auth module",
+  "model": "mock",
+  "effort": null,
+  "transcript": [
+    {
+      "Message": {
+        "speaker": "User",
+        "body": "Refactor the auth module",
+        "at": 1797455855630
+      }
+    },
+    {
+      "Message": {
+        "speaker": "Assistant",
+        "body": "Proposes structural changes to almanac.",
+        "at": 1797455855630
+      }
+    }
+  ],
+  "status": "Drafting",
+  "outcome": null,
+  "workspace": {
+    "mode": "InPlace",
+    "path": "almanac",
+    "branch": null,
+    "id": null,
+    "base": null
+  },
+  "isolation": "Shared",
+  "mounts": null,
+  "ports": [],
+  "shared_services": [],
+  "working_on": "Reading almanac to draft a plan",
+  "queued": [],
+  "spawned_by": null,
+  "managed_by": null,
+  "permissions": "Propose",
+  "proposal": null,
+  "context": null,
+  "review_notes": [],
+  "pr_review": null,
+  "pr_discussion": null,
+  "pr_discussion_new": []
+}

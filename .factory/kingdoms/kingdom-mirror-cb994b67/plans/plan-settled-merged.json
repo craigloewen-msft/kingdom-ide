@@ -1,0 +1,48 @@
+{
+  "id": "plan-settled-merged",
+  "city": "almanac",
+  "title": "The Old Ramparts of almanac",
+  "slug": "harden-the-error-paths",
+  "summary": "Hardened the error paths. Landed on main.",
+  "prompt": "Harden the error paths",
+  "model": "mock",
+  "effort": null,
+  "transcript": [
+    {
+      "Message": {
+        "speaker": "User",
+        "body": "Harden the error paths",
+        "at": 1797455855630
+      }
+    }
+  ],
+  "status": "Merged",
+  "outcome": {
+    "Merged": {
+      "commit": "0000000fabricated",
+      "into": "main"
+    }
+  },
+  "workspace": {
+    "mode": "InPlace",
+    "path": "almanac",
+    "branch": null,
+    "id": null,
+    "base": null
+  },
+  "isolation": "Shared",
+  "mounts": null,
+  "ports": [],
+  "shared_services": [],
+  "working_on": null,
+  "queued": [],
+  "spawned_by": null,
+  "managed_by": null,
+  "permissions": "Propose",
+  "proposal": null,
+  "context": null,
+  "review_notes": [],
+  "pr_review": null,
+  "pr_discussion": null,
+  "pr_discussion_new": []
+}
