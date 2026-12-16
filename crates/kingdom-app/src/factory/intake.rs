@@ -739,6 +739,7 @@ fn apply_sync(
         head: remote.head.clone(),
         comments: remote.activity,
         at: Timestamp::now(),
+        seen_only: false,
     };
     let item = local.as_ref().map(|(id, _)| id.clone());
     let arrive = |key: String, title: String, since: Option<String>| {
@@ -1198,6 +1199,77 @@ pub fn confirm(id: &RequestId, line: Option<&str>) -> Result<WorkItem, String> {
     dispatch(id, line)
 }
 
+/// What a pull request or issue set aside as seen is closed with.
+pub const SEEN_NOTE: &str = "Seen, no action. A new commit or comment brings it back.";
+
+/// The base key (`pr:o/r#4`) an external key is about, without any
+/// re-review or reopening suffix.
+fn base_key(key: &str) -> &str {
+    key.split(['@', '~']).next().unwrap_or(key)
+}
+
+/// How `external` stands on GitHub now, as a seen-only mark. Refuses when
+/// GitHub cannot be read: a guessed mark would bring it back at once, or never.
+pub async fn seen_mark(
+    project: &CityId,
+    external: &External,
+) -> Result<kingdom_core::ReviewedMark, String> {
+    let root = {
+        let k = lock().map_err(|e| e.to_string())?;
+        k.city(project)
+            .map(|c| std::path::PathBuf::from(&c.path))
+            .ok_or("No such project in this factory.")?
+    };
+    let pull = external.key.starts_with("pr:");
+    let l = github::one(&root, pull, external.number)
+        .await
+        .map_err(|e| format!("Could not read it from GitHub, so it is not set aside: {e}"))?;
+    Ok(kingdom_core::ReviewedMark {
+        head: l.head,
+        comments: l.comments,
+        at: Timestamp::now(),
+        seen_only: true,
+    })
+}
+
+/// Sets a request from GitHub aside as seen: records it as a closed work
+/// order carrying a seen-only mark, so intake watches it, and closes the
+/// request.
+pub async fn set_aside(id: &RequestId) -> Result<Request, String> {
+    let r = request(id).ok_or_else(|| format!("{} is not in this factory.", id.as_str()))?;
+    if !r.state.is_open() {
+        return Err(format!("{} is not waiting in intake.", id.as_str()));
+    }
+    let ext = r
+        .external
+        .clone()
+        .ok_or("Only a pull request or issue can be set aside as seen.")?;
+    let mark = seen_mark(&r.project, &ext).await?;
+    let pull = ext.key.starts_with("pr:");
+    let watched = External {
+        key: base_key(&ext.key).to_string(),
+        ..ext
+    };
+    engine::record_settled(
+        &r.project,
+        &r.title,
+        if pull {
+            kingdom_core::Pipeline::pr_review()
+        } else {
+            kingdom_core::Pipeline::change()
+        },
+        |item| {
+            item.title = r.title.clone();
+            item.external = Some(watched);
+            item.reviewed = Some(mark);
+        },
+        kingdom_core::flow::Event::Answered {
+            note: SEEN_NOTE.into(),
+        },
+    )?;
+    decline(id, "Seen, no action.")
+}
+
 pub fn decline(id: &RequestId, reason: &str) -> Result<Request, String> {
     let reason = reason.trim();
     if reason.is_empty() {
@@ -1302,6 +1374,7 @@ pub(crate) fn backfill_mark(item: &mut WorkItem, plan_head: &str) {
             head: plan_head.to_string(),
             comments: 0,
             at: Timestamp::now(),
+            seen_only: false,
         });
     }
 }
@@ -1336,6 +1409,15 @@ fn backfill_accepted(project: &CityId, base: &str) -> Result<(), String> {
 #[cfg(test)]
 mod pr_tests {
     use super::latest_mark;
+
+    /// WO-171: a request set aside is watched under the pull request's own
+    /// key, whichever re-review or reopening it arrived as.
+    #[test]
+    fn set_aside_watches_the_base_key() {
+        assert_eq!(super::base_key("pr:o/r#4"), "pr:o/r#4");
+        assert_eq!(super::base_key("pr:o/r#4@abc+3"), "pr:o/r#4");
+        assert_eq!(super::base_key("issue:o/r#9~12"), "issue:o/r#9");
+    }
     use kingdom_core::{CityId, External, Pipeline, ReviewedMark, WorkItem, WorkItemId};
 
     fn review(n: u64, key: &str, mark: Option<&str>) -> WorkItem {
@@ -1355,6 +1437,7 @@ mod pr_tests {
             head: h.into(),
             comments: 1,
             at: None,
+            seen_only: false,
         });
         i
     }

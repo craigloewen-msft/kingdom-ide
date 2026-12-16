@@ -283,8 +283,10 @@ pub fn reconcile(remote: &Remote, local: Option<&Local>) -> Option<Sync> {
             }),
             // Accepted here, but GitHub never heard from him: it still
             // needs his review there.
-            Some(_)
-                if remote.reviewed.is_none()
+            // Set aside as seen is his decision, not a missing review.
+            Some(m)
+                if !m.seen_only
+                    && remote.reviewed.is_none()
                     && !remote.heard_from_viewer
                     && !remote.draft
                     && !remote.awaiting_author =>
@@ -340,6 +342,7 @@ mod tests {
                 head: head.into(),
                 comments,
                 at: None,
+                seen_only: false,
             }),
             closed_on_github: false,
         }
@@ -414,6 +417,39 @@ mod tests {
         remote.activity = 0;
         let settled = local(false, Some(("h2", 0)));
         assert_eq!(reconcile(&remote, Some(&settled)), Some(Sync::Reopen));
+    }
+
+    /// WO-171: set aside as "seen, no action", it stays closed until the
+    /// pull request or issue changes, then comes back.
+    #[test]
+    fn a_set_aside_item_comes_back_only_when_it_changes() {
+        let mut remote = open(None);
+        remote.head = "h2".into();
+        remote.activity = 2;
+        let mut seen = local(false, Some(("h2", 2)));
+        if let Some(m) = seen.mark.as_mut() {
+            m.seen_only = true;
+        }
+        assert_eq!(reconcile(&remote, Some(&seen)), None, "unchanged");
+        remote.activity = 3;
+        assert!(
+            matches!(reconcile(&remote, Some(&seen)), Some(Sync::Rereview { .. })),
+            "a new comment"
+        );
+        remote.activity = 2;
+        remote.head = "h3".into();
+        assert!(
+            matches!(reconcile(&remote, Some(&seen)), Some(Sync::Rereview { .. })),
+            "a new commit"
+        );
+        // An issue has no head: only its comments count.
+        remote.head = String::new();
+        assert_eq!(reconcile(&remote, Some(&seen)), None, "issue unchanged");
+        remote.state = RemoteState::Closed;
+        assert!(matches!(
+            reconcile(&remote, Some(&seen)),
+            Some(Sync::NoteClosed { .. })
+        ));
     }
 
     #[test]

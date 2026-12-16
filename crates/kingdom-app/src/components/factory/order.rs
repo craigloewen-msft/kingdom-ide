@@ -164,6 +164,11 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
         item.get().map(|i| {
             let before = matches!(&i.state, ItemState::Waiting(g) if g.before);
             let spec = i.line.spec_before_gate(i.stage).is_some();
+            // Seen, no action: closes a pull request or issue at a gate after
+            // the work, the only place a close is allowed -- the findings
+            // packet included, so it stands outside the verdict bar.
+            let seeable =
+                i.external.is_some() && matches!(&i.state, ItemState::Waiting(g) if !g.before);
             let (class, head) = match &i.state {
                 ItemState::Waiting(g) if g.before => ("callout blue", "Waiting for your go-ahead"),
                 ItemState::Waiting(_) => ("callout blue", "Waiting for your judgement"),
@@ -216,6 +221,9 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
                     </div>
                     <Show when=move || stopped>
                         <RemedyBar item=for_remedy.get_value()/>
+                    </Show>
+                    <Show when=move || seeable>
+                        <SetAside id=Signal::derive(id)/>
                     </Show>
                     <Show when=move || waiting>
                         <VerdictBar id=Signal::derive(id) before=before spec=spec/>
@@ -306,6 +314,39 @@ fn Activity(item: Memo<Option<WorkItem>>) -> impl IntoView {
                 </div>
             </div>
         })
+    }
+}
+
+/// "Seen, no action": closes a pull request or issue without acting on it.
+/// A new commit or comment brings it back through intake.
+#[component]
+fn SetAside(id: Signal<String>) -> impl IntoView {
+    let state = expect_context::<KingdomState>();
+    let set_aside = Action::new(move |_: &()| {
+        let id = id.get_untracked();
+        async move {
+            match crate::factory_api::set_aside_item(id).await {
+                Ok(item) => {
+                    state.error.set(None);
+                    absorb(state, item);
+                }
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+        }
+    });
+    view! {
+        <div class="row">
+            <button
+                class="btn ghost"
+                title="Close it without acting; a new commit or comment brings it back"
+                disabled=move || set_aside.pending().get()
+                on:click=move |_| {
+                    set_aside.dispatch(());
+                }
+            >
+                "Seen \u{2014} no action"
+            </button>
+        </div>
     }
 }
 

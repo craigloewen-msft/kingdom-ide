@@ -161,6 +161,7 @@ pub async fn file_review(
             head,
             comments: count,
             at: kingdom_core::Timestamp::now(),
+            seen_only: false,
         });
         Some(next)
     })
@@ -171,6 +172,41 @@ pub async fn file_review(
             note: format!(
                 "Reviewed on GitHub: {url}. A new commit or comment brings it back for a re-review."
             ),
+        }),
+    )
+    .map_err(fail)
+}
+
+/// "Seen, no action" on a work order about a pull request or issue: marks
+/// it as it stands on GitHub now and closes it. A new commit or comment
+/// brings it back through intake. Returns the order.
+#[server(SetAsideItem, "/api")]
+pub async fn set_aside_item(id: String) -> Result<WorkItem, ServerFnError> {
+    let id = kingdom_core::WorkItemId::new(id);
+    let item = crate::factory::engine::item(&id)
+        .ok_or_else(|| fail("That work order is not in this factory."))?;
+    if !matches!(&item.state, kingdom_core::ItemState::Waiting(g) if !g.before) {
+        return Err(fail(format!(
+            "{id} can be set aside only while it waits at quality control."
+        )));
+    }
+    let external = item
+        .external
+        .clone()
+        .ok_or_else(|| fail("Only a pull request or issue can be set aside as seen."))?;
+    let mark = crate::factory::intake::seen_mark(&item.project, &external)
+        .await
+        .map_err(fail)?;
+    crate::factory::engine::amend(&id, |i| {
+        let mut next = i.clone();
+        next.reviewed = Some(mark.clone());
+        Some(next)
+    })
+    .map_err(fail)?;
+    crate::factory::engine::apply(
+        &id,
+        kingdom_core::flow::Event::Verdict(Verdict::Close {
+            note: crate::factory::intake::SEEN_NOTE.into(),
         }),
     )
     .map_err(fail)
@@ -412,6 +448,15 @@ pub async fn dispatch_request(id: String, line: Option<String>) -> Result<WorkIt
 #[server(DeclineRequest, "/api")]
 pub async fn decline_request(id: String, reason: String) -> Result<Request, ServerFnError> {
     crate::factory::intake::decline(&request_id(id), &reason).map_err(fail)
+}
+
+/// "Seen, no action" on a request from GitHub: closes it, watched, so a new
+/// commit or comment brings it back.
+#[server(SetAsideRequest, "/api")]
+pub async fn set_aside_request(id: String) -> Result<Request, ServerFnError> {
+    crate::factory::intake::set_aside(&request_id(id))
+        .await
+        .map_err(fail)
 }
 
 /// The user says a request triage held as a repeat is not one.

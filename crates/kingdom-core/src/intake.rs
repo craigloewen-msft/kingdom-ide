@@ -228,6 +228,11 @@ pub struct ReviewedMark {
     pub comments: u64,
     #[serde(default)]
     pub at: Option<Timestamp>,
+    /// The user saw it and chose to do nothing, rather than reviewing it:
+    /// GitHub never heard from him, and that is not a reason to bring it
+    /// back. Only a new commit or comment does.
+    #[serde(default)]
+    pub seen_only: bool,
 }
 
 impl ReviewedMark {
@@ -767,6 +772,7 @@ mod tests {
             head: "abc".into(),
             comments: 3,
             at: None,
+            seen_only: false,
         };
         assert!(!mark.moved("abc", 3), "nothing new");
         assert!(mark.moved("def", 3), "a new commit");

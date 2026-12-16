@@ -449,6 +449,7 @@ fn RequestDetail(request: Request) -> impl IntoView {
                 "decline" => crate::factory_api::decline_request(id, arg)
                     .await
                     .map(|_| ()),
+                "set-aside" => crate::factory_api::set_aside_request(id).await.map(|_| ()),
                 "not-duplicate" => crate::factory_api::overrule_duplicate(id).await.map(|_| ()),
                 _ => crate::factory_api::retriage_request(id).await.map(|_| ()),
             };
@@ -464,6 +465,7 @@ fn RequestDetail(request: Request) -> impl IntoView {
         }
     });
 
+    let from_github = request.external.is_some();
     let held_as_repeat = matches!(request.state, RequestState::Duplicate { .. });
     // Triage thinks it repeats something: the user may say it does not.
     let may_repeat = held_as_repeat
@@ -630,6 +632,18 @@ fn RequestDetail(request: Request) -> impl IntoView {
                     >
                         "Triage again"
                     </button>
+                    <Show when=move || from_github>
+                        <button
+                            class="btn ghost"
+                            title="Close it without acting; a new commit or comment brings it back"
+                            disabled=move || act.pending().get()
+                            on:click=move |_| {
+                                act.dispatch(("set-aside", id.get_value(), String::new()));
+                            }
+                        >
+                            "Seen \u{2014} no action"
+                        </button>
+                    </Show>
                     <button class="btn ghost" on:click=move |_| set_declining.update(|d| *d = !*d)>
                         "Decline\u{2026}"
                     </button>

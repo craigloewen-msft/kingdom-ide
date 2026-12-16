@@ -539,7 +539,7 @@ pub struct Listed {
 const PR_FIELDS: &str =
     "number,title,body,author,labels,url,headRefOid,comments,reviews,state,isDraft,reviewDecision";
 /// What intake asks `gh` for about an issue.
-const ISSUE_FIELDS: &str = "number,title,body,author,labels,url,state";
+const ISSUE_FIELDS: &str = "number,title,body,author,labels,url,state,comments";
 
 /// The login `gh` is signed in as: whose reviews count as the user's.
 pub async fn viewer(city_root: &Path) -> Result<String, String> {
