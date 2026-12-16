@@ -1601,3 +1601,37 @@ async fn a_conflicting_pull_request_goes_back_to_build_in_a_fresh_run() {
         "the new run is on the pull request's branch"
     );
 }
+
+/// WO-173: "Mark as seen" said a real git project was "not a git
+/// repository", because it looked for the project relative to the server's
+/// working directory instead of the opened folder.
+#[tokio::test]
+async fn marking_seen_finds_the_project_under_the_opened_folder() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let gh = floor._dir.path().join("gh");
+    std::fs::create_dir_all(&gh).unwrap();
+    let _fake = FakeGh::install(&gh);
+    std::fs::write(
+        gh.join("pr7.json"),
+        serde_json::json!({
+            "number": 7, "title": "Say hello", "body": "", "author": { "login": "a" },
+            "labels": [], "url": "u", "headRefOid": "h1", "comments": [], "reviews": [],
+            "state": "OPEN", "isDraft": false, "reviewDecision": "",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mark = intake::seen_mark(
+        &CityId::new("c1"),
+        &kingdom_core::External {
+            key: "pr:acme/testburg#7".into(),
+            number: 7,
+            url: "u".into(),
+        },
+    )
+    .await
+    .expect("a git project's pull request can be marked seen");
+    assert_eq!(mark.head, "h1");
+    assert!(mark.seen_only);
+}

@@ -1217,7 +1217,7 @@ pub async fn seen_mark(
     let root = {
         let k = lock().map_err(|e| e.to_string())?;
         k.city(project)
-            .map(|c| std::path::PathBuf::from(&c.path))
+            .map(|c| std::path::Path::new(&k.root).join(&c.path))
             .ok_or("No such project in this factory.")?
     };
     let pull = external.key.starts_with("pr:");
