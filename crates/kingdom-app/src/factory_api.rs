@@ -578,9 +578,10 @@ pub async fn factory_insights(
         for entry in &plan.transcript {
             let Entry::Tool(t) = entry else { continue };
             let Some(outcome) = &t.outcome else { continue };
+            let interrupted = outcome.is_interrupted();
             let (refused, result_bytes) = match outcome {
                 ToolOutcome::Done { output, .. } => (false, output.len() as u64),
-                ToolOutcome::Refused { reason } => (true, reason.len() as u64),
+                ToolOutcome::Refused { reason } => (!interrupted, reason.len() as u64),
             };
             tools.push(ToolUse {
                 item: item.to_string(),
@@ -589,6 +590,7 @@ pub async fn factory_insights(
                 at: t.at,
                 ms: t.at.zip(t.settled_at).map(|(a, b)| (b.0 - a.0).max(0)),
                 refused,
+                interrupted,
                 result_bytes,
             });
         }

@@ -122,6 +122,8 @@ impl Tool for Bash {
 Every call starts in your workspace root, so you never need to `cd` there first.
 Bash state changes (working dir, variables, aliases) don't persist between
 calls — each call starts fresh at that root.
+To work in a subdirectory, pass `dir` (relative to the root) rather than
+starting `cmd` with `cd`.
 
 Common patterns:
   Run synchronously:    op="run", cmd="...", wait_seconds=30
@@ -191,6 +193,10 @@ file first and execute the file."#
                 "cmd": {
                     "type": "string",
                     "description": "The shell command, for op=run. Runs under `bash -c` in your workspace root."
+                },
+                "dir": {
+                    "type": "string",
+                    "description": "For op=run: a directory relative to your workspace root to run `cmd` in, instead of `cd dir; ...`. Default: the root."
                 },
                 "handle": {
                     "type": "string",
@@ -310,6 +316,40 @@ fn job(input: &Value) -> Result<Arc<Job>, Refusal> {
     })
 }
 
+/// Where op=run starts: the workspace root, or the `dir` under it. A `dir`
+/// that is absolute, climbs out of the root or does not exist is refused here,
+/// so the model reads one clear reason rather than a `cd:` error mid-chain.
+fn working_dir(input: &Value, root: &std::path::Path) -> Result<std::path::PathBuf, Refusal> {
+    use std::path::{Component, Path};
+    let Some(dir) = input
+        .get("dir")
+        .and_then(Value::as_str)
+        .filter(|d| !d.is_empty())
+    else {
+        return Ok(root.to_path_buf());
+    };
+    let bad = |why: &str| Refusal::BadArguments {
+        tool: "bash".to_string(),
+        detail: format!(
+            "`dir` {dir:?} {why}; it is relative to the workspace root {}",
+            root.display()
+        ),
+    };
+    if !Path::new(dir)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(bad(
+            "must stay inside the workspace (no absolute path, no `..`)",
+        ));
+    }
+    let path = root.join(dir);
+    if !path.is_dir() {
+        return Err(bad("is not a directory"));
+    }
+    Ok(path)
+}
+
 async fn start(input: &Value, shop: &Sandbox) -> ToolOutcome {
     let Some(cmd) = input.get("cmd").and_then(Value::as_str) else {
         return Refusal::BadArguments {
@@ -336,12 +376,12 @@ async fn start(input: &Value, shop: &Sandbox) -> ToolOutcome {
         .into();
     }
 
-    let job = match Job::spawn(
-        cmd,
-        shop.root().to_path_buf(),
-        super::child_environment(shop),
-        enter,
-    ) {
+    let cwd = match working_dir(input, shop.root()) {
+        Ok(cwd) => cwd,
+        Err(refusal) => return refusal.into(),
+    };
+
+    let job = match Job::spawn(cmd, cwd, super::child_environment(shop), enter) {
         Ok(job) => job,
         // A shell that would not start is not a command that failed -- there is
         // no exit code to report, so this is the one place a run refuses.
@@ -794,6 +834,30 @@ mod tests {
             .find(|word| word.starts_with("b-"))
             .expect("a still-running command must name its handle")
             .to_string()
+    }
+
+    #[tokio::test]
+    async fn repro_dir_runs_the_command_in_a_subdirectory_without_cd() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("crates/app")).unwrap();
+        let shop = Sandbox::new(Workspace::in_place(root.path().to_str().unwrap()));
+
+        let ran = bash(root.path(), json!({"cmd": "pwd", "dir": "crates/app"})).await;
+        assert!(
+            ran.contains("crates/app"),
+            "`dir` must set where it runs: {ran}"
+        );
+
+        for bad in ["/etc", "../..", "no/such/dir"] {
+            match Bash.run(json!({"cmd": "pwd", "dir": bad}), &shop).await {
+                ToolOutcome::Refused { .. } => {}
+                other => panic!("dir {bad:?} must be refused, got {other:?}"),
+            }
+        }
+        assert!(
+            Bash.input_schema()["properties"]["dir"].is_object(),
+            "the schema must offer `dir`"
+        );
     }
 
     /// The distinction the whole outcome type turns on. A failing test suite is

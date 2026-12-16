@@ -527,7 +527,10 @@ fn ToolsTab(rows: Vec<ToolRow>) -> impl IntoView {
                         {cell(t.calls as f64, top_calls, t.calls.to_string(), "blue")}
                         {cell(t.ms as f64, top_ms, format!("{} \u{b7} avg {}", span(Some(t.ms)), span(t.avg_ms)), "amber")}
                         {cell(t.est_tokens as f64, top_tok, tokens(t.est_tokens as f64), "violet")}
-                        <td class:no={t.refused > 0}>{format!("{} ({fail})", t.refused)}</td>
+                        <td class:no={t.refused > 0} title="Cut off: calls stopped by a server restart or a halt, not failed by the tool.">
+                            {format!("{} ({fail})", t.refused)}
+                            {(t.interrupted > 0).then(|| view! { <div class="tiny faint">{format!("{} cut off", t.interrupted)}</div> })}
+                        </td>
                         <td>{t.items}</td>
                     </tr>
                 }

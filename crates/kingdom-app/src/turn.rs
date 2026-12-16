@@ -1142,14 +1142,7 @@ fn halted(plan: &mut Plan, in_flight: Option<&str>) {
     plan.status = PlanStatus::AwaitingReview;
 
     if let Some(id) = in_flight {
-        plan.settle_tool_call(
-            id,
-            ToolOutcome::Refused {
-                reason: "The King called a halt while this was running. Whether it \
-                         finished is unknown."
-                    .to_string(),
-            },
-        );
+        plan.settle_tool_call(id, ToolOutcome::interrupted("The King called a halt"));
     }
 
     // A note rather than a reply: the court did not say this, Kingdom did.

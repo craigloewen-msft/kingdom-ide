@@ -328,11 +328,7 @@ fn reconcile(mut plan: Plan) -> Plan {
     for id in orphans {
         plan.settle_tool_call_at_an_unknown_time(
             &id,
-            ToolOutcome::Refused {
-                reason: "The server stopped while this was running. Whether it \
-                         finished is unknown."
-                    .to_string(),
-            },
+            ToolOutcome::interrupted("The server stopped"),
         );
     }
 

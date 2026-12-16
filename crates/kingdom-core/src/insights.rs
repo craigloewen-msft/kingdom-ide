@@ -29,6 +29,10 @@ pub struct ToolUse {
     /// How long it took, where both ends were written down.
     pub ms: Option<i64>,
     pub refused: bool,
+    /// Cut off by a server restart or a halt rather than refused by the tool.
+    /// Such a call is not `refused`.
+    #[serde(default)]
+    pub interrupted: bool,
     /// Size of what came back: what the model must read next.
     pub result_bytes: u64,
 }
@@ -127,6 +131,9 @@ pub struct ToolRow {
     pub tool: String,
     pub calls: usize,
     pub refused: usize,
+    /// Calls cut off by a restart or a halt: not the tool's failure.
+    #[serde(default)]
+    pub interrupted: usize,
     /// Total time over the calls that were timed.
     pub ms: i64,
     pub avg_ms: Option<i64>,
@@ -585,6 +592,7 @@ fn tool_rows(items: &[&WorkItem], tools: &[&ToolUse]) -> Vec<ToolRow> {
                 tool: tool.to_string(),
                 calls: calls.len(),
                 refused: calls.iter().filter(|c| c.refused).count(),
+                interrupted: calls.iter().filter(|c| c.interrupted).count(),
                 ms,
                 avg_ms: (!timed.is_empty()).then(|| ms / timed.len() as i64),
                 est_tokens: calls.iter().map(|c| c.result_bytes).sum::<u64>() / BYTES_PER_TOKEN,
@@ -825,12 +833,17 @@ mod tests {
             at: None,
             ms,
             refused,
+            interrupted: false,
             result_bytes: bytes,
         };
         let tools = [
             call("bash", Some(1000), 400, false),
             call("bash", Some(3000), 400, true),
             call("read_file", None, 4000, false),
+            ToolUse {
+                interrupted: true,
+                ..call("bash", None, 0, false)
+            },
             ToolUse {
                 item: "WO-9".into(),
                 ..call("bash", None, 0, false)
@@ -839,13 +852,14 @@ mod tests {
         let m = compute(&[i], &tools, NOW, 30, &Filter::default());
         assert_eq!(m.tools[0].tool, "bash");
         assert_eq!(
-            m.tools[0].calls, 2,
+            m.tools[0].calls, 3,
             "a call from an unmeasured order is left out"
         );
         assert_eq!(m.tools[0].refused, 1);
+        assert_eq!(m.tools[0].interrupted, 1, "a cut-off call is not a refusal");
         assert_eq!(m.tools[0].avg_ms, Some(2000));
         assert_eq!(m.tools[0].est_tokens, 200);
         assert_eq!(m.tools[1].est_tokens, 1000);
-        assert_eq!(m.tools[0].by_project, vec![("web".to_string(), 2)]);
+        assert_eq!(m.tools[0].by_project, vec![("web".to_string(), 3)]);
     }
 }

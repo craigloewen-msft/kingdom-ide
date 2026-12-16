@@ -2743,6 +2743,9 @@ impl WaitBudget {
     }
 }
 
+/// The sentence that marks a [`ToolOutcome::interrupted`] call.
+const INTERRUPTED: &str = "Whether it finished is unknown.";
+
 /// How a tool call ended.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ToolOutcome {
@@ -2783,6 +2786,22 @@ pub enum ToolOutcome {
 }
 
 impl ToolOutcome {
+    /// A call the factory itself cut off -- the server stopped, or the user
+    /// halted the run -- so whether it finished is unknown. It is written as a
+    /// refusal so the model is told, but it is not the tool failing, and the
+    /// metrics count it apart.
+    pub fn interrupted(why: &str) -> Self {
+        ToolOutcome::Refused {
+            reason: format!("{why} while this was running. {INTERRUPTED}"),
+        }
+    }
+
+    /// Whether this is a call [`ToolOutcome::interrupted`] settled. Reads the
+    /// wording, so records written before the constructor existed count too.
+    pub fn is_interrupted(&self) -> bool {
+        matches!(self, ToolOutcome::Refused { reason } if reason.ends_with(INTERRUPTED))
+    }
+
     /// A tool that ran and produced words.
     ///
     /// The constructor exists so that the next field added to `Done` is one
@@ -3650,6 +3669,25 @@ impl ModelCatalogue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_off_call_is_told_apart_from_a_refusal() {
+        assert!(ToolOutcome::interrupted("The server stopped").is_interrupted());
+        let legacy = ToolOutcome::Refused {
+            reason:
+                "The King called a halt while this was running. Whether it finished is unknown."
+                    .into(),
+        };
+        assert!(
+            legacy.is_interrupted(),
+            "records written before the constructor count"
+        );
+        assert!(!ToolOutcome::Refused {
+            reason: "no such handle".into()
+        }
+        .is_interrupted());
+        assert!(!ToolOutcome::done("Whether it finished is unknown.").is_interrupted());
+    }
     fn catalogue() -> ModelCatalogue {
         ModelCatalogue {
             options: vec![
