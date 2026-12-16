@@ -1491,3 +1491,113 @@ async fn a_clean_rebase_that_breaks_the_build_is_not_shipped() {
         "work that does not compile on the new base was shipped"
     );
 }
+
+/// A fix that Ship finds conflicting on GitHub, with conflicts no merge can
+/// clear, goes back to Build in a fresh checkout of the pull request's
+/// branch -- its first run already pushed and closed -- and comes round to
+/// QC again for the user to see the resolution. GitHub refuses to merge,
+/// or queue, a conflicting pull request; that refusal must not stop Ship
+/// before it deals with the conflict.
+#[tokio::test]
+async fn a_conflicting_pull_request_goes_back_to_build_in_a_fresh_run() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let project = &floor.project;
+    let remote = floor._dir.path().join("remote.git");
+    let remote_arg = remote.to_string_lossy().to_string();
+    git(project, &["init", "-q", "--bare", &remote_arg]);
+    git(project, &["remote", "add", "origin", &remote_arg]);
+    git(project, &["push", "-q", "origin", "main"]);
+    // The author's branch and GitHub's ref for it.
+    git(project, &["checkout", "-q", "-b", "author"]);
+    std::fs::write(project.join("README.md"), "hello from the author\n").unwrap();
+    git(project, &["commit", "-qam", "author's change"]);
+    git(
+        project,
+        &["push", "-q", "origin", "author", "author:refs/pull/7/head"],
+    );
+    // Meanwhile the base moved on the same line.
+    git(project, &["checkout", "-q", "main"]);
+    std::fs::write(project.join("README.md"), "hello from main\n").unwrap();
+    git(project, &["commit", "-qam", "main's change"]);
+    git(project, &["push", "-q", "origin", "main"]);
+
+    let gh = floor._dir.path().join("gh");
+    std::fs::create_dir_all(&gh).unwrap();
+    let script = gh.join("gh");
+    std::fs::write(
+        gh.join("pr7.json"),
+        serde_json::json!({
+            "number": 7, "title": "Say hello", "author": { "login": "author" },
+            "headRefName": "author", "baseRefName": "main", "headRefOid": "stale",
+            "url": "u", "isDraft": false, "body": "", "state": "OPEN",
+            "mergeCommit": null, "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncase \"$1 $2\" in\n\
+             \"repo view\") echo '{{\"nameWithOwner\":\"acme/testburg\"}}' ;;\n\
+             \"pr view\") cat {}/pr7.json ;;\n\
+             \"pr review\") ;;\n\
+             \"pr merge\") echo 'Pull request is not mergeable: the merge commit cannot be cleanly created' >&2; exit 1 ;;\n\
+             *) echo \"fake gh does not know $*\" >&2; exit 1 ;;\nesac\n",
+            gh.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    *crate::github::testing::GH.lock().unwrap() = Some(script.display().to_string());
+    struct Unset;
+    impl Drop for Unset {
+        fn drop(&mut self) {
+            *crate::github::testing::GH
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+    let _unset = Unset;
+
+    let item = engine::create_with(&CityId::new("c1"), "Fix PR #7", line(), |i| {
+        i.fixes = Some(kingdom_core::External {
+            key: "pr:acme/testburg#7".into(),
+            number: 7,
+            url: "u".into(),
+        });
+    })
+    .unwrap();
+    let id = item.id.clone();
+    let waiting = until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    let first = waiting.run.clone().expect("a run did the fix");
+    let tree = PathBuf::from(crate::api::snapshot(&first).unwrap().workspace.path);
+    std::fs::write(tree.join("NOTES.md"), "the fix\n").unwrap();
+    git(&tree, &["add", "."]);
+    git(&tree, &["commit", "-qm", "the fix"]);
+
+    engine::apply(&id, Event::Verdict(kingdom_core::Verdict::Accept)).unwrap();
+    let back = until(&id, "back at QC in a new run", |i| {
+        i.state.is_settled()
+            || (matches!(i.state, ItemState::Waiting(_)) && i.run.as_ref() != Some(&first))
+    })
+    .await;
+    assert!(
+        !back.state.is_settled(),
+        "{:?}: {:?}",
+        back.state,
+        back.trail.last()
+    );
+    assert!(back.repairs >= 1, "it went back to be built");
+    assert!(
+        back.trail.iter().any(|t| t.note.contains("README.md")),
+        "the conflicting file is named"
+    );
+    let fresh = crate::api::snapshot(back.run.as_ref().unwrap()).unwrap();
+    assert!(
+        fresh.workspace.mode.fixing().is_some(),
+        "the new run is on the pull request's branch"
+    );
+}

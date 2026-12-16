@@ -590,31 +590,14 @@ pub async fn push_fix(
         )));
     }
 
-    // Where it goes. A pull request from this repository pushes to the
-    // remote it was fetched from; one from a fork pushes to the fork, spelled
-    // the way the King's remote is so his credentials answer for it.
-    let target = if pr.from_fork {
-        let url = git(city_root, &["remote", "get-url", &pr.remote])
-            .await
-            .map(|u| u.trim().to_string())
-            .unwrap_or_default();
-        match pr
-            .head_repository
-            .as_deref()
-            .and_then(|repo| crate::github::fork_url(&url, repo))
-        {
-            Some(fork) => fork,
-            None => {
-                return Ok(Finish::Refused(format!(
-                    "Pull request #{} comes from a fork, and Kingdom could not work out \
-                     where that fork is, so the fix was not pushed. Push it to `{}` by hand \
-                     from {}.",
-                    pr.number, pr.head, workspace.path
-                )))
-            }
+    let target = match push_target(city_root, pr).await {
+        Ok(target) => target,
+        Err(why) => {
+            return Ok(Finish::Refused(format!(
+                "{why} so the fix was not pushed. Push it to `{}` by hand from {}.",
+                pr.head, workspace.path
+            )))
         }
-    } else {
-        pr.remote.clone()
     };
 
     // The pull request as it stands now, which may be ahead of what was
@@ -677,6 +660,130 @@ pub async fn push_fix(
         branch: pr.head.clone(),
         commit,
     }))
+}
+
+/// Where a push to `pr`'s branch goes. A pull request from this repository
+/// pushes to the remote it was fetched from; one from a fork pushes to the
+/// fork, spelled the way the user's remote is so his credentials answer for it.
+async fn push_target(
+    city_root: &Path,
+    pr: &kingdom_core::PullRequestRef,
+) -> Result<String, String> {
+    if !pr.from_fork {
+        return Ok(pr.remote.clone());
+    }
+    let url = git(city_root, &["remote", "get-url", &pr.remote])
+        .await
+        .map(|u| u.trim().to_string())
+        .unwrap_or_default();
+    pr.head_repository
+        .as_deref()
+        .and_then(|repo| crate::github::fork_url(&url, repo))
+        .ok_or_else(|| {
+            format!(
+                "Pull request #{} comes from a fork, and the factory could not work out \
+                 where that fork is,",
+                pr.number
+            )
+        })
+}
+
+/// What [`catch_up_pull_request`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CatchUp {
+    /// The base merged in cleanly and the result was pushed to the branch.
+    Pushed,
+    /// The base conflicts with the branch on these files; nothing was pushed.
+    Conflicts(Vec<String>),
+    /// It could not be tried, and why.
+    Refused(String),
+}
+
+/// Brings pull request `pr`'s branch up to date with `base` by merging the
+/// base into it, in a scratch checkout, and pushing the merge with a plain
+/// `git push` -- never a rebase, so nobody's history is rewritten and no push
+/// is ever forced. A conflict is aborted and named, leaving nothing behind.
+pub async fn catch_up_pull_request(
+    city_root: &Path,
+    pr: &kingdom_core::PullRequestRef,
+    base: &str,
+    scratch_name: &str,
+) -> Result<CatchUp, WorktreeError> {
+    if let Some(why) = pr.unpushable() {
+        return Ok(CatchUp::Refused(why));
+    }
+    let target = match push_target(city_root, pr).await {
+        Ok(t) => t,
+        Err(why) => return Ok(CatchUp::Refused(format!("{why} so it was not updated."))),
+    };
+    let head_ref = format!("refs/kingdom/catch-up/{scratch_name}/head");
+    let base_ref = format!("refs/kingdom/catch-up/{scratch_name}/base");
+    let fetched = git(
+        city_root,
+        &[
+            "fetch",
+            "--no-tags",
+            &pr.remote,
+            &format!("+pull/{}/head:{head_ref}", pr.number),
+            &format!("+refs/heads/{base}:{base_ref}"),
+        ],
+    )
+    .await;
+    if let Err(e) = fetched {
+        return Ok(CatchUp::Refused(format!(
+            "Could not read #{} and {base} from {}: {e}",
+            pr.number, pr.remote
+        )));
+    }
+    let checkout = city_root
+        .join(WORKTREE_DIR)
+        .join(format!("catch-up-{scratch_name}"));
+    let path = checkout.to_string_lossy().to_string();
+    let _ = git(city_root, &["worktree", "remove", "--force", &path]).await;
+    let result = async {
+        git(
+            city_root,
+            &["worktree", "add", "--detach", "--quiet", &path, &head_ref],
+        )
+        .await?;
+        if is_ancestor(&checkout, &base_ref, "HEAD").await {
+            return Ok(CatchUp::Pushed);
+        }
+        let message = format!("Merge {base} into {}", pr.head);
+        if git(
+            &checkout,
+            &["merge", "--no-edit", "-m", &message, &base_ref],
+        )
+        .await
+        .is_err()
+        {
+            let conflicts = git(&checkout, &["diff", "--name-only", "--diff-filter=U"])
+                .await
+                .unwrap_or_default();
+            let _ = git(&checkout, &["merge", "--abort"]).await;
+            return Ok(CatchUp::Conflicts(
+                conflicts
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(String::from)
+                    .collect(),
+            ));
+        }
+        let refspec = format!("HEAD:refs/heads/{}", pr.head);
+        Ok(match push(&checkout, &target, &refspec).await {
+            Ok(()) => CatchUp::Pushed,
+            Err(said) => CatchUp::Refused(format!(
+                "Merging {base} into `{}` worked, but the push was refused:\n{said}",
+                pr.head
+            )),
+        })
+    }
+    .await;
+    let _ = git(city_root, &["worktree", "remove", "--force", &path]).await;
+    let _ = git(city_root, &["update-ref", "-d", &head_ref]).await;
+    let _ = git(city_root, &["update-ref", "-d", &base_ref]).await;
+    result
 }
 
 /// Runs `git push`, never prompting, within [`PUSH_PATIENCE`]. `Err` carries
@@ -2273,6 +2380,60 @@ mod tests {
         assert!(std::fs::read_to_string(worktree.join("login.rs"))
             .unwrap()
             .contains("mine"));
+    }
+
+    /// Moves `main` on the remote, as another merge would.
+    async fn move_main(root: &Path, name: &str, body: &str) {
+        git(root, &["checkout", "-q", "main"]).await.unwrap();
+        commit(root, name, body).await;
+        git(root, &["push", "-q", "origin", "main"]).await.unwrap();
+    }
+
+    /// A pull request behind its base takes a merge of it, pushed plainly.
+    #[tokio::test]
+    async fn a_pull_request_behind_its_base_is_caught_up_with_a_merge() {
+        let (dir, sha, remote) = repo_with_a_pushable_pull_request().await;
+        let root = dir.path();
+        move_main(root, "docs.md", "elsewhere").await;
+        let got = catch_up_pull_request(root, &pull_seven(&sha), "main", "WO-1")
+            .await
+            .unwrap();
+        assert_eq!(got, CatchUp::Pushed);
+        let tip = git_bare(&remote, &["rev-parse", "author"]).await.unwrap();
+        let main = git_bare(&remote, &["rev-parse", "main"]).await.unwrap();
+        assert!(git_bare(
+            &remote,
+            &["merge-base", "--is-ancestor", main.trim(), tip.trim()]
+        )
+        .await
+        .is_ok());
+        assert!(
+            git_bare(&remote, &["merge-base", "--is-ancestor", &sha, tip.trim()])
+                .await
+                .is_ok(),
+            "the author's commit is kept, not rewritten"
+        );
+        assert!(!root.join(WORKTREE_DIR).join("catch-up-WO-1").exists());
+    }
+
+    /// A real conflict is named and nothing is pushed or left behind.
+    #[tokio::test]
+    async fn a_pull_request_conflicting_with_its_base_names_the_files() {
+        let (dir, sha, remote) = repo_with_a_pushable_pull_request().await;
+        let root = dir.path();
+        move_main(root, "login.rs", "fn login(other: u8) {}").await;
+        let got = catch_up_pull_request(root, &pull_seven(&sha), "main", "WO-1")
+            .await
+            .unwrap();
+        assert_eq!(got, CatchUp::Conflicts(vec!["login.rs".into()]));
+        assert_eq!(
+            git_bare(&remote, &["rev-parse", "author"])
+                .await
+                .unwrap()
+                .trim(),
+            sha
+        );
+        assert!(!root.join(WORKTREE_DIR).join("catch-up-WO-1").exists());
     }
 
     /// Only git's words for a moved branch are a divergence; the rest are the

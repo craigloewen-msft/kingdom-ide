@@ -18,11 +18,9 @@ use std::path::Path;
 /// Lands `item`'s work, or says why not. Always returns an event: shipping
 /// cannot leave an item without an answer.
 pub async fn ship(item: &WorkItem) -> Event {
-    // A pull request lands on GitHub, not here: no local merge queue to wait
-    // in, and nothing of the user's branch is touched until it has merged.
-    if let Some(number) = pull_request_to_merge(item) {
-        return ship_pull_request(item, number).await;
-    }
+    // A pull request lands on GitHub, but still waits its turn in the
+    // project's merge queue: two merged at once is how the second ends up
+    // conflicting. Nothing of the user's branch is touched until it merged.
     let who = item.id.clone();
     let _held = match super::leases::acquire(
         &super::leases::merge_queue(item.project.as_str()),
@@ -38,6 +36,9 @@ pub async fn ship(item: &WorkItem) -> Event {
         // Stopped while it queued; this answer will be refused.
         Err(why) => return Event::ShipRefused { why },
     };
+    if let Some(number) = pull_request_to_merge(item) {
+        return ship_pull_request(item, number).await;
+    }
 
     let Some(run) = item.run.clone() else {
         return Event::ShipRefused {
@@ -218,6 +219,8 @@ pub(crate) fn pull_request_to_merge(item: &WorkItem) -> Option<u64> {
 
 /// How often a merge waiting on GitHub is checked, and for how long.
 const MERGE_POLL: std::time::Duration = std::time::Duration::from_secs(30);
+/// How many times Ship brings a pull request up to date before giving up.
+const MAX_UPDATES: u32 = 3;
 const MERGE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(3 * 60 * 60);
 
 /// Ships a pull request: pushes a fix's work to its branch, approves it and
@@ -226,7 +229,7 @@ const MERGE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(3 * 6
 /// -- a fix already pushed, a pull request already merged -- is skipped, so
 /// a retry picks up where a refusal left off.
 async fn ship_pull_request(item: &WorkItem, number: u64) -> Event {
-    use crate::github::PullState;
+    use crate::github::{Blocked, PullState};
     use crate::worktree::Finish;
 
     let Some(run) = item.run.clone() else {
@@ -312,14 +315,70 @@ async fn ship_pull_request(item: &WorkItem, number: u64) -> Event {
     );
     let asked = crate::github::approve_and_merge(&city_root, number).await;
     super::engine::note_command_finished(id, Some(i32::from(asked.is_err())));
+    let mut merge_asked = asked.is_ok();
     let mut state = match asked {
         Ok(state) => state,
-        Err(why) => return Event::ShipRefused { why },
+        // GitHub may refuse to merge, or even queue, a pull request that
+        // conflicts or is behind; clear that below and ask again.
+        Err(why) => match crate::github::pull_state(&city_root, number).await {
+            Ok(state @ PullState::Open { blocked: Some(_) }) => state,
+            _ => return Event::ShipRefused { why },
+        },
     };
 
     // 3. Watch until it has merged: auto-merge waits on required checks.
     let started = std::time::Instant::now();
-    while state == PullState::Open {
+    let mut updates = 0;
+    while let PullState::Open { blocked } = state {
+        match blocked {
+            Some(Blocked::Behind) if updates >= MAX_UPDATES => {
+                return Event::ShipRefused {
+                    why: format!(
+                        "#{number} is still behind its base after {MAX_UPDATES} updates -- \
+                         its base is moving faster than it can merge. Retry when it settles."
+                    ),
+                };
+            }
+            Some(Blocked::Behind) => {
+                updates += 1;
+                doing(format!("bringing #{number} up to date with its base"));
+                super::engine::note_command_started(
+                    id,
+                    "ship: update branch",
+                    "gh pr update-branch",
+                );
+                let asked = crate::github::update_branch(&city_root, number).await;
+                super::engine::note_command_finished(id, Some(i32::from(asked.is_err())));
+                if let Err(e) = asked {
+                    return Event::ShipRefused {
+                        why: format!(
+                            "#{number} is behind its base and GitHub would not bring it up \
+                             to date: {e}\nUpdate the branch on GitHub, then retry."
+                        ),
+                    };
+                }
+                note(
+                    id,
+                    format!("#{number} was behind its base; asked GitHub to update it."),
+                );
+            }
+            Some(Blocked::Conflicting) => {
+                if let Some(answer) = resolve_conflicts(item, number, pr.as_ref(), &city_root).await
+                {
+                    return answer;
+                }
+            }
+            None if !merge_asked => {
+                super::engine::note_command_started(id, "ship: merge", "gh pr merge");
+                let asked = crate::github::approve_and_merge(&city_root, number).await;
+                super::engine::note_command_finished(id, Some(i32::from(asked.is_err())));
+                match asked {
+                    Ok(_) => merge_asked = true,
+                    Err(why) => return Event::ShipRefused { why },
+                }
+            }
+            None => {}
+        }
         if started.elapsed() > MERGE_PATIENCE {
             return Event::ShipRefused {
                 why: format!(
@@ -341,7 +400,7 @@ async fn ship_pull_request(item: &WorkItem, number: u64) -> Event {
         state = match crate::github::pull_state(&city_root, number).await {
             Ok(s) => s,
             // A gh hiccup is no answer; look again next time.
-            Err(_) => PullState::Open,
+            Err(_) => PullState::OPEN,
         };
     }
     let (commit, into) = match state {
@@ -376,6 +435,97 @@ async fn ship_pull_request(item: &WorkItem, number: u64) -> Event {
         note_on_review(item, fixes, number);
     }
     Event::Shipped { commit, into }
+}
+
+/// Adds a note to `id`'s trail.
+fn note(id: &kingdom_core::WorkItemId, text: String) {
+    let _ = super::engine::amend(id, |i| {
+        let mut next = i.clone();
+        next.log(
+            Timestamp::now(),
+            kingdom_core::TrailKind::Note,
+            text.clone(),
+        );
+        Some(next)
+    });
+}
+
+/// Pull request `number` conflicts with its base on GitHub. Merges the base
+/// into its branch and pushes that when it goes cleanly, and returns `None`
+/// to keep waiting. A real conflict sends a fix back to Build to resolve,
+/// where the line shows the resolution before it ships again; someone
+/// else's pull request, which the factory has no work on, stops for its
+/// author.
+async fn resolve_conflicts(
+    item: &WorkItem,
+    number: u64,
+    pr: Option<&kingdom_core::PullRequestRef>,
+    city_root: &Path,
+) -> Option<Event> {
+    let id = &item.id;
+    let Some(pr) = pr else {
+        return Some(Event::ShipRefused {
+            why: format!("#{number} has merge conflicts on GitHub, and the factory does not know its branch to fix them."),
+        });
+    };
+    super::engine::note_doing(
+        id,
+        Some(format!(
+            "merging {} into #{number} to clear its conflicts",
+            pr.base
+        )),
+    );
+    super::engine::note_command_started(
+        id,
+        "ship: merge base into the pull request",
+        "git merge + git push",
+    );
+    let tried = crate::worktree::catch_up_pull_request(city_root, pr, &pr.base, id.as_str()).await;
+    super::engine::note_command_finished(
+        id,
+        Some(i32::from(!matches!(
+            tried,
+            Ok(crate::worktree::CatchUp::Pushed)
+        ))),
+    );
+    match tried {
+        Ok(crate::worktree::CatchUp::Pushed) => {
+            note(
+                id,
+                format!(
+                    "#{number} conflicted with {} on GitHub; merged {} in cleanly and pushed it.",
+                    pr.base, pr.base
+                ),
+            );
+            None
+        }
+        Ok(crate::worktree::CatchUp::Conflicts(files)) => {
+            let list = files.iter().map(|f| format!("  {f}\n")).collect::<String>();
+            let why = format!(
+                "#{number} has merge conflicts with {} on GitHub that need resolving by hand. \
+                 Merge {} into `{}`, resolve them and push.\n\nConflicting files:\n{list}",
+                pr.base, pr.base, pr.head
+            );
+            Some(if item.fixes.is_some() {
+                Event::ShipNeedsRework {
+                    why,
+                    results: Vec::new(),
+                }
+            } else {
+                Event::ShipRefused {
+                    why: format!("{why}\nThis is someone else's pull request, so its author must resolve them."),
+                }
+            })
+        }
+        Ok(crate::worktree::CatchUp::Refused(why)) => Some(Event::ShipRefused {
+            why: format!(
+                "#{number} has merge conflicts on GitHub, and they could not be cleared: {why}"
+            ),
+        }),
+        Err(e) => Some(Event::ShipRefused {
+            why: format!("git failed while clearing #{number}'s merge conflicts: {e}"),
+        }),
+    }
 }
 
 /// Tells the review a fix came from that the fix has merged.

@@ -286,8 +286,24 @@ pub enum PullState {
     Merged { commit: String, into: String },
     /// Closed without being merged.
     Closed,
-    /// Still open: merging is waiting on something, such as its checks.
-    Open,
+    /// Still open: merging is waiting on something, such as its checks, or
+    /// on something Ship must do first.
+    Open { blocked: Option<Blocked> },
+}
+
+/// Why GitHub cannot merge an open pull request yet, when it is something
+/// Ship can act on rather than wait out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blocked {
+    /// Its branch conflicts with its base.
+    Conflicting,
+    /// Its branch is behind a base that requires it be up to date.
+    Behind,
+}
+
+impl PullState {
+    /// Open, with nothing in the way that Ship could fix.
+    pub const OPEN: PullState = PullState::Open { blocked: None };
 }
 
 pub(crate) fn parse_pull_state(json: &str) -> Result<PullState, String> {
@@ -310,7 +326,18 @@ pub(crate) fn parse_pull_state(json: &str) -> Result<PullState, String> {
                 into: base,
             },
             "CLOSED" => PullState::Closed,
-            _ => PullState::Open,
+            _ => PullState::Open {
+                // `UNKNOWN` means GitHub is still working it out: no answer yet.
+                blocked: if v.get("mergeable").and_then(Value::as_str) == Some("CONFLICTING")
+                    || v.get("mergeStateStatus").and_then(Value::as_str) == Some("DIRTY")
+                {
+                    Some(Blocked::Conflicting)
+                } else if v.get("mergeStateStatus").and_then(Value::as_str) == Some("BEHIND") {
+                    Some(Blocked::Behind)
+                } else {
+                    None
+                },
+            },
         },
     )
 }
@@ -350,11 +377,29 @@ pub async fn pull_state(city_root: &Path, number: u64) -> Result<PullState, Stri
             "--repo",
             &repository,
             "--json",
-            "state,mergeCommit,baseRefName",
+            "state,mergeCommit,baseRefName,mergeable,mergeStateStatus",
         ],
     )
     .await?;
     parse_pull_state(&json)
+}
+
+/// Asks GitHub to bring pull request `number`'s branch up to date with its
+/// base, by merging the base in. GitHub refuses when that would conflict.
+pub async fn update_branch(city_root: &Path, number: u64) -> Result<(), String> {
+    let repository = repository(city_root).await?;
+    gh(
+        city_root,
+        &[
+            "pr",
+            "update-branch",
+            &number.to_string(),
+            "--repo",
+            &repository,
+        ],
+    )
+    .await
+    .map(|_| ())
 }
 
 /// The `gh` commands that approve pull request `number` and ask GitHub to
@@ -968,12 +1013,42 @@ mod tests {
         );
         assert_eq!(
             parse_pull_state(r#"{"state":"OPEN","mergeCommit":null}"#).unwrap(),
-            PullState::Open
+            PullState::OPEN
         );
         assert_eq!(
             parse_pull_state(r#"{"state":"CLOSED"}"#).unwrap(),
             PullState::Closed
         );
+    }
+
+    #[test]
+    fn an_open_pull_request_says_what_stands_in_its_way() {
+        let open = |m: &str, s: &str| {
+            parse_pull_state(&format!(
+                r#"{{"state":"OPEN","mergeable":"{m}","mergeStateStatus":"{s}"}}"#
+            ))
+            .unwrap()
+        };
+        assert_eq!(open("MERGEABLE", "CLEAN"), PullState::OPEN);
+        assert_eq!(
+            open("UNKNOWN", "UNKNOWN"),
+            PullState::OPEN,
+            "still computing"
+        );
+        assert_eq!(
+            open("MERGEABLE", "BEHIND"),
+            PullState::Open {
+                blocked: Some(Blocked::Behind)
+            }
+        );
+        for (m, s) in [("CONFLICTING", "DIRTY"), ("CONFLICTING", "UNKNOWN")] {
+            assert_eq!(
+                open(m, s),
+                PullState::Open {
+                    blocked: Some(Blocked::Conflicting)
+                }
+            );
+        }
     }
 
     #[test]

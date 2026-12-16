@@ -23,6 +23,10 @@ pub async fn ensure(item: &WorkItem) -> Result<PlanId, String> {
         let kingdom = lock().map_err(|e| e.to_string())?;
         match kingdom.plan(run) {
             Some(plan) if !plan.status.is_settled() => return Ok(run.clone()),
+            // A fix whose run already pushed and settled, sent back by Ship
+            // (its pull request conflicts on GitHub): a fresh checkout of
+            // the branch as it now stands, below.
+            Some(_) if item.fixes.is_some() => {}
             Some(_) => {
                 return Err(format!(
                     "{}'s workspace has already been closed, so there is nowhere to work.",
