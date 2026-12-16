@@ -427,7 +427,19 @@ async fn default_branch(root: &Path, workspace: &Workspace) -> Option<Against> {
     //
     // What the King approves and pushes is the fix alone, so that is all the
     // drawer shows. The pull request's own changes were the review's subject.
+    //
+    // Unless the fix merged the base branch in (WO-156): measured from the old
+    // head, every commit that came with the merge would count as the fix's
+    // work. Then measure against the base, as GitHub shows the pull request.
     if let Some(pr) = workspace.mode.fixing() {
+        for base in [format!("{}/{}", pr.remote, pr.base), pr.base.clone()] {
+            let absorbed = is_ancestor(root, &base, "HEAD").await
+                && !is_ancestor(root, &base, &pr.head_sha).await;
+            if absorbed {
+                candidates.push(base);
+                break;
+            }
+        }
         candidates.push(pr.head_sha.clone());
     }
 
@@ -505,6 +517,13 @@ async fn default_branch(root: &Path, workspace: &Workspace) -> Option<Against> {
             "No main or master branch was found, so this shows only work not yet committed.".into(),
         ),
     })
+}
+
+/// Whether `ancestor` names a commit already in `of`'s history.
+async fn is_ancestor(root: &Path, ancestor: &str, of: &str) -> bool {
+    git(root, &["merge-base", "--is-ancestor", ancestor, of])
+        .await
+        .is_ok()
 }
 
 // -- The list -----------------------------------------------------------------
@@ -959,6 +978,96 @@ mod tests {
             .iter()
             .find(|f| f.path == path)
             .unwrap_or_else(|| panic!("{path} missing from {:?}", summary.files))
+    }
+
+    /// WO-156: a fix to a pull request that merges main in must not count
+    /// main's own commits as the fix's work.
+    #[tokio::test]
+    async fn a_fix_that_merges_main_is_not_charged_with_mains_commits() {
+        let dir = repo().await;
+        let root = dir.path();
+        git(root, &["checkout", "-q", "-b", "pr"]).await.unwrap();
+        std::fs::write(root.join("pr.rs"), "pr\n").unwrap();
+        commit(root, "the pull request").await;
+        let head_sha = git(root, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .trim()
+            .to_string();
+
+        git(root, &["checkout", "-q", "main"]).await.unwrap();
+        std::fs::write(root.join("main.rs"), "1\n2\n3\n").unwrap();
+        commit(root, "main moved on").await;
+
+        git(root, &["checkout", "-q", "-b", "fix", &head_sha])
+            .await
+            .unwrap();
+        git(root, &["merge", "-q", "--no-edit", "main"])
+            .await
+            .unwrap();
+        std::fs::write(root.join("fix.rs"), "fix\n").unwrap();
+        commit(root, "the fix").await;
+
+        let mut ws = workspace(root);
+        ws.mode = kingdom_core::WorkspaceMode::PullRequestFix(kingdom_core::PullRequestRef {
+            number: 59,
+            title: "t".into(),
+            url: "u".into(),
+            base: "main".into(),
+            head: "pr".into(),
+            head_sha,
+            remote: "origin".into(),
+            from_fork: false,
+            head_repository: None,
+            maintainer_can_modify: true,
+        });
+        let summary = changes(&ws).await;
+
+        find(&summary, "fix.rs");
+        assert!(
+            summary.files.iter().all(|f| f.path != "main.rs"),
+            "main's commit was counted as the fix's work: {:?}",
+            summary.files
+        );
+    }
+
+    /// A fix that did not merge main is still measured from the pull
+    /// request's head: the PR's own changes are not the fix's.
+    #[tokio::test]
+    async fn a_fix_without_a_merge_shows_only_the_fix() {
+        let dir = repo().await;
+        let root = dir.path();
+        git(root, &["checkout", "-q", "-b", "pr"]).await.unwrap();
+        std::fs::write(root.join("pr.rs"), "pr\n").unwrap();
+        commit(root, "the pull request").await;
+        let head_sha = git(root, &["rev-parse", "HEAD"])
+            .await
+            .unwrap()
+            .trim()
+            .to_string();
+        std::fs::write(root.join("fix.rs"), "fix\n").unwrap();
+        commit(root, "the fix").await;
+
+        let mut ws = workspace(root);
+        ws.mode = kingdom_core::WorkspaceMode::PullRequestFix(kingdom_core::PullRequestRef {
+            number: 59,
+            title: "t".into(),
+            url: "u".into(),
+            base: "main".into(),
+            head: "pr".into(),
+            head_sha,
+            remote: "origin".into(),
+            from_fork: false,
+            head_repository: None,
+            maintainer_can_modify: true,
+        });
+        let summary = changes(&ws).await;
+        find(&summary, "fix.rs");
+        assert!(
+            summary.files.iter().all(|f| f.path != "pr.rs"),
+            "{:?}",
+            summary.files
+        );
     }
 
     /// The drawer's whole promise, in one test: committed, uncommitted and
