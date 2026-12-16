@@ -15,6 +15,43 @@ use crate::CityId;
 /// a reopen brings it back.
 pub const CLOSED_NOTE: &str = "Closed on GitHub.";
 pub const MERGED_NOTE: &str = "Merged on GitHub.";
+/// How an item is closed because its pull request needs no review: it is a
+/// draft, or it waits on its author. Like the notes above, a later poll reads
+/// them to bring the item back once that is no longer so.
+pub const DRAFT_NOTE: &str = "Draft on GitHub; no review needed until it is ready.";
+pub const AWAITING_NOTE: &str = "Changes requested on GitHub and nothing has changed since.";
+
+/// Whether a pull request waits on its author: GitHub's aggregate
+/// `reviewDecision` is `CHANGES_REQUESTED`, the newest request for changes
+/// is of `head` (no commit since), and `author` has neither commented nor
+/// reviewed since it. Other reviewers' activity changes nothing: GitHub's
+/// decision already says whether a request still stands.
+pub fn awaiting_author(
+    decision: &str,
+    author: &str,
+    head: &str,
+    reviews: &[ReviewRow],
+    comments: &[CommentRow],
+) -> bool {
+    if decision != "CHANGES_REQUESTED" || head.is_empty() {
+        return false;
+    }
+    let Some(newest) = reviews
+        .iter()
+        .filter(|r| r.state == "CHANGES_REQUESTED")
+        .max_by(|a, b| a.at.cmp(&b.at))
+    else {
+        return false;
+    };
+    if newest.commit != head {
+        return false;
+    }
+    !reviews
+        .iter()
+        .map(|r| (&r.author, &r.at))
+        .chain(comments.iter().map(|c| (&c.author, &c.at)))
+        .any(|(who, at)| who.eq_ignore_ascii_case(author) && *at > newest.at)
+}
 
 /// Whether it is open on GitHub.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +145,9 @@ pub struct Remote {
     /// The user's standing review of the head, if he has one:
     /// [`reviewed_at_head`].
     pub reviewed: Option<&'static str>,
+    /// Changes were requested of its head and nothing has happened since:
+    /// [`awaiting_author`].
+    pub awaiting_author: bool,
 }
 
 /// What the factory has for it, read from the newest item about it.
@@ -119,7 +159,8 @@ pub struct Local {
     pub open: bool,
     /// What the pull request looked like when the user last reviewed it.
     pub mark: Option<ReviewedMark>,
-    /// It ended because GitHub closed or merged it.
+    /// It ended because GitHub closed or merged it, or because it needed no
+    /// review there (a draft, or waiting on its author).
     pub closed_on_github: bool,
 }
 
@@ -145,7 +186,9 @@ impl Local {
             .max_by_key(|i| i.id.number().unwrap_or(0))?;
         let closed_on_github = item.trail.iter().any(|t| {
             matches!(t.kind, TrailKind::Verdict | TrailKind::Note)
-                && (t.note.starts_with(CLOSED_NOTE) || t.note.starts_with(MERGED_NOTE))
+                && [CLOSED_NOTE, MERGED_NOTE, DRAFT_NOTE, AWAITING_NOTE]
+                    .iter()
+                    .any(|n| t.note.starts_with(n))
         });
         Some((
             item,
@@ -175,7 +218,8 @@ pub enum Sync {
     Remark,
     /// It moved on since he reviewed it: review what changed.
     Rereview { since: String },
-    /// GitHub closed or merged it: close the open item.
+    /// GitHub closed or merged it, or it needs no review (a draft, or
+    /// waiting on its author): close the open item.
     Close { note: &'static str },
     /// GitHub closed or merged it after its item ended: note it, so it is
     /// no longer watched.
@@ -191,10 +235,12 @@ pub enum Sync {
 ///   already reviewed its head, when it is recorded reviewed;
 /// - open, with an open item the user has since reviewed on GitHub: marked
 ///   and closed;
+/// - open, with an open item, but a draft or waiting on its author after a
+///   request for changes: closed, since nothing needs doing;
 /// - reviewed before and moved on since: a re-review -- unless the user
 ///   reviewed the new head on GitHub too, when the mark moves on;
 /// - closed or merged: the open item closes; an ended, watched one is noted;
-/// - reopened after closing: new work.
+/// - reopened after closing, or ready again after needing no review: new work.
 pub fn reconcile(remote: &Remote, local: Option<&Local>) -> Option<Sync> {
     let note = match remote.state {
         RemoteState::Open => None,
@@ -211,11 +257,19 @@ pub fn reconcile(remote: &Remote, local: Option<&Local>) -> Option<Sync> {
     match local {
         None if remote.draft => None,
         None if remote.reviewed.is_some() => Some(Sync::CreateReviewed),
+        None if remote.awaiting_author => None,
         None => Some(Sync::Create),
-        Some(l) if l.open => remote
-            .reviewed
-            .map(|verdict| Sync::MarkAndClose { verdict }),
-        Some(l) if l.closed_on_github => (!remote.draft).then_some(Sync::Reopen),
+        Some(l) if l.open => match remote.reviewed {
+            Some(verdict) => Some(Sync::MarkAndClose { verdict }),
+            None if remote.draft => Some(Sync::Close { note: DRAFT_NOTE }),
+            None if remote.awaiting_author => Some(Sync::Close {
+                note: AWAITING_NOTE,
+            }),
+            None => None,
+        },
+        Some(l) if l.closed_on_github => {
+            (!remote.draft && !remote.awaiting_author).then_some(Sync::Reopen)
+        }
         Some(l) => match &l.mark {
             Some(m) if m.moved(&remote.head, remote.activity) => Some(match remote.reviewed {
                 Some(_) => Sync::Remark,
@@ -259,6 +313,7 @@ mod tests {
             head: "h2".into(),
             activity: 3,
             reviewed,
+            awaiting_author: false,
         }
     }
 
@@ -362,6 +417,79 @@ mod tests {
             None,
             "still being reviewed"
         );
+    }
+
+    #[test]
+    fn changes_requested_waits_on_the_author_until_something_happens() {
+        let cr = "CHANGES_REQUESTED";
+        let asked = vec![review("ann", cr, "h2", T1)];
+        assert!(awaiting_author(cr, "bob", "h2", &asked, &[]));
+        // GitHub no longer says changes are requested.
+        assert!(!awaiting_author("APPROVED", "bob", "h2", &asked, &[]));
+        // A new commit since.
+        assert!(!awaiting_author(cr, "bob", "h3", &asked, &[]));
+        // The author answered.
+        assert!(!awaiting_author(
+            cr,
+            "bob",
+            "h2",
+            &asked,
+            &[comment("Bob", T2)]
+        ));
+        // Anyone else saying more is still waiting on the author.
+        assert!(awaiting_author(
+            cr,
+            "bob",
+            "h2",
+            &asked,
+            &[comment("ann", T2)]
+        ));
+        // Another reviewer approving while ann's request stands.
+        let other = vec![asked[0].clone(), review("cat", "APPROVED", "h2", T2)];
+        assert!(awaiting_author(cr, "bob", "h2", &other, &[]));
+        // The author reviewing or commenting before the request is no answer.
+        assert!(awaiting_author(
+            cr,
+            "bob",
+            "h2",
+            &asked,
+            &[comment("bob", "2025-12-31T00:00:00Z")]
+        ));
+        assert!(!awaiting_author(cr, "bob", "", &asked, &[]));
+        assert!(!awaiting_author(cr, "bob", "h2", &[], &[]));
+    }
+
+    #[test]
+    fn a_pull_request_needing_no_review_closes_its_item_and_comes_back_when_ready() {
+        let mut draft = open(None);
+        draft.draft = true;
+        assert_eq!(
+            reconcile(&draft, Some(&local(true, None))),
+            Some(Sync::Close { note: DRAFT_NOTE })
+        );
+        let mut waiting = open(None);
+        waiting.awaiting_author = true;
+        assert_eq!(
+            reconcile(&waiting, Some(&local(true, None))),
+            Some(Sync::Close {
+                note: AWAITING_NOTE
+            })
+        );
+        assert_eq!(reconcile(&waiting, None), None);
+        // His own review still wins: the item is marked.
+        let mut his = open(Some("requested changes"));
+        his.awaiting_author = true;
+        assert_eq!(
+            reconcile(&his, Some(&local(true, None))),
+            Some(Sync::MarkAndClose {
+                verdict: "requested changes"
+            })
+        );
+        let mut stood = local(false, None);
+        stood.closed_on_github = true;
+        assert_eq!(reconcile(&waiting, Some(&stood)), None);
+        assert_eq!(reconcile(&draft, Some(&stood)), None);
+        assert_eq!(reconcile(&open(None), Some(&stood)), Some(Sync::Reopen));
     }
 
     #[test]

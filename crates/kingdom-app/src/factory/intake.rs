@@ -598,16 +598,19 @@ async fn poll_source(source: &SourceSpec, project: &CityId, path: &Path) -> Resu
     for mut l in listed {
         let base = format!("{prefix}{}", l.number);
         // The listing's reviews do not say which commit each was of; the
-        // REST API does. Asked only where the user has reviewed at all.
+        // REST API does. Asked only where the user has reviewed at all, or
+        // anyone has requested changes.
         if pull
-            && !viewer.is_empty()
-            && l.reviews
-                .iter()
-                .any(|r| r.author.eq_ignore_ascii_case(&viewer))
+            && l.reviews.iter().any(|r| {
+                (!viewer.is_empty() && r.author.eq_ignore_ascii_case(&viewer))
+                    || (l.decision == "CHANGES_REQUESTED" && r.state == "CHANGES_REQUESTED")
+            })
         {
             match github::reviews(path, l.number).await {
                 Ok(rows) => l.reviews = rows,
-                Err(_) => l.reviews.clear(),
+                // Unread is no news: without the commits the reviews were
+                // of, nothing about this one is decided until a later poll.
+                Err(_) => continue,
             }
         }
         let remote = kingdom_core::sync::Remote {
@@ -616,15 +619,27 @@ async fn poll_source(source: &SourceSpec, project: &CityId, path: &Path) -> Resu
             head: l.head.clone(),
             activity: l.comments,
             reviewed: kingdom_core::sync::reviewed_at_head(&viewer, &l.head, &l.reviews, &l.said),
+            awaiting_author: pull
+                && kingdom_core::sync::awaiting_author(
+                    &l.decision,
+                    &l.author,
+                    &l.head,
+                    &l.reviews,
+                    &l.said,
+                ),
         };
         // A request still in intake follows GitHub too: one for something
-        // closed, merged or already reviewed there is declined.
+        // closed, merged, already reviewed, a draft or waiting on its author
+        // there is declined.
         let settled = match remote.state {
             kingdom_core::sync::RemoteState::Closed => Some(kingdom_core::sync::CLOSED_NOTE),
             kingdom_core::sync::RemoteState::Merged => Some(kingdom_core::sync::MERGED_NOTE),
-            kingdom_core::sync::RemoteState::Open => {
-                remote.reviewed.map(|_| "Already reviewed on GitHub.")
-            }
+            kingdom_core::sync::RemoteState::Open => match remote.reviewed {
+                Some(_) => Some("Already reviewed on GitHub."),
+                None if pull && remote.draft => Some(kingdom_core::sync::DRAFT_NOTE),
+                None if remote.awaiting_author => Some(kingdom_core::sync::AWAITING_NOTE),
+                None => None,
+            },
         };
         if let Some(reason) = settled {
             decline_waiting(project, &base, reason)?;
@@ -1355,6 +1370,7 @@ mod pr_tests {
             head: "h2".into(),
             activity: 0,
             reviewed: None,
+            awaiting_author: false,
         };
         let mut items = vec![accepted];
         super::backfill_mark(&mut items[0], "h1");

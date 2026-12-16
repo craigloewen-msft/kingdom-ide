@@ -598,6 +598,75 @@ async fn a_review_request_is_reviewed_on_its_line() {
     until(&item.id, "retired", |_| true).await;
 }
 
+/// A pull request whose changes were requested and whose author has done
+/// nothing since needs no review: its open item is closed, even when another
+/// reviewer approved meanwhile, and it comes back once the author answers.
+#[tokio::test]
+async fn a_pull_request_waiting_on_its_author_closes_its_item() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let gh = floor._dir.path().join("gh");
+    std::fs::create_dir_all(&gh).unwrap();
+    let _fake = FakeGh::install(&gh);
+    sources(
+        &floor,
+        "[[source]]\nname = \"PRs\"\nkind = \"pull-requests\"\n",
+    );
+    let pull = |comments: serde_json::Value| {
+        serde_json::json!([{
+            "number": 7, "title": "Say hello", "body": "", "labels": [],
+            "author": { "login": "author" }, "url": "u", "headRefOid": "h1",
+            "isDraft": false, "state": "OPEN", "comments": comments,
+            "reviewDecision": "CHANGES_REQUESTED",
+            "reviews": [
+                { "author": { "login": "ann" }, "state": "CHANGES_REQUESTED",
+                  "submittedAt": "2026-01-01T00:00:00Z" },
+                { "author": { "login": "cat" }, "state": "APPROVED",
+                  "submittedAt": "2026-01-02T00:00:00Z" }],
+        }])
+    };
+    std::fs::write(
+        gh.join("reviews.json"),
+        r#"[{"user":{"login":"ann"},"state":"CHANGES_REQUESTED",
+             "submitted_at":"2026-01-01T00:00:00Z","commit_id":"h1"},
+            {"user":{"login":"cat"},"state":"APPROVED",
+             "submitted_at":"2026-01-02T00:00:00Z","commit_id":"h1"}]"#,
+    )
+    .unwrap();
+    let item = engine::create_with(&CityId::new("c1"), "Review PR #7", line(), |i| {
+        i.external = Some(kingdom_core::External {
+            key: "pr:acme/testburg#7".into(),
+            number: 7,
+            url: "u".into(),
+        });
+    })
+    .unwrap();
+    std::fs::write(
+        gh.join("pulls.json"),
+        pull(serde_json::json!([])).to_string(),
+    )
+    .unwrap();
+    assert_eq!(intake::poll().await, Ok(0));
+    assert_eq!(
+        engine::item(&item.id).unwrap().state,
+        ItemState::Done {
+            note: kingdom_core::sync::AWAITING_NOTE.into()
+        }
+    );
+
+    // Reviews GitHub cannot be read decide nothing: it stays closed.
+    let rows = std::fs::read(gh.join("reviews.json")).unwrap();
+    std::fs::remove_file(gh.join("reviews.json")).unwrap();
+    assert_eq!(intake::poll().await, Ok(0));
+    std::fs::write(gh.join("reviews.json"), rows).unwrap();
+
+    // The author answers: it needs a review again.
+    let answered = serde_json::json!([{ "author": { "login": "author" },
+                                        "createdAt": "2026-01-03T00:00:00Z" }]);
+    std::fs::write(gh.join("pulls.json"), pull(answered).to_string()).unwrap();
+    assert_eq!(intake::poll().await, Ok(1));
+}
+
 /// GitHub is the source of truth: a pull request the user already reviewed
 /// there is recorded reviewed with no work, a new commit brings a re-review,
 /// and one merged on GitHub closes the item the factory had open for it.

@@ -483,6 +483,8 @@ pub struct Listed {
     /// `OPEN`, `CLOSED` or `MERGED`; empty when unread, which counts as open.
     pub state: String,
     pub draft: bool,
+    /// GitHub's aggregate `reviewDecision`; empty when unread or none.
+    pub decision: String,
     /// A pull request's reviews and comments, for who said what when.
     pub reviews: Vec<kingdom_core::sync::ReviewRow>,
     pub said: Vec<kingdom_core::sync::CommentRow>,
@@ -490,7 +492,7 @@ pub struct Listed {
 
 /// What intake asks `gh` for about a pull request.
 const PR_FIELDS: &str =
-    "number,title,body,author,labels,url,headRefOid,comments,reviews,state,isDraft";
+    "number,title,body,author,labels,url,headRefOid,comments,reviews,state,isDraft,reviewDecision";
 /// What intake asks `gh` for about an issue.
 const ISSUE_FIELDS: &str = "number,title,body,author,labels,url,state";
 
@@ -651,6 +653,7 @@ pub(crate) fn parse_listed(json: &str) -> Result<Vec<Listed>, String> {
                     .sum(),
                 state: text(v, &["state"]),
                 draft: v.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
+                decision: text(v, &["reviewDecision"]),
                 reviews: each(v, "reviews")
                     .map(|r| kingdom_core::sync::ReviewRow {
                         author: text(r, &["author", "login"]),
