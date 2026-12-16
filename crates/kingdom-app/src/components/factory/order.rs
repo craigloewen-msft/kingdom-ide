@@ -115,17 +115,22 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
                     }
                 }
             >
-                {head}
-                <Stepper item=item/>
-                <ItemActions item=item/>
-                {move || item.get().map(|i| view! { <Packet item=i/> })}
-                <div class="grid g3 order-cols">
-                    <Traveler item=item/>
-                    <Trail item=item/>
-                    <Activity item=item/>
+                <div class="item-top">
+                    {head}
+                    <Stepper item=item/>
+                    <ItemActions item=item/>
                 </div>
-                <div class="card logbook">
-                    <h2>"Logbook"</h2>
+                <div class="item-layout">
+                    <div class="item-main">
+                        {move || item.get().map(|i| view! { <Packet item=i/> })}
+                    </div>
+                    <ItemRail item=item/>
+                </div>
+                <details class="card logbook">
+                    <summary>
+                        <h2>"Logbook"</h2>
+                        <span class="small muted">"The agent's full log"</span>
+                    </summary>
                     <Show
                         when=move || run.with(|r| r.is_some())
                         fallback=|| {
@@ -138,9 +143,55 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
                     >
                         <ConversationOf plan_id=run_id/>
                     </Show>
-                </div>
+                </details>
             </Show>
         </div>
+    }
+}
+
+/// Which history the side rail shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RailTab {
+    Activity,
+    Traveler,
+    Trail,
+}
+
+/// The item's history in one bounded, tabbed rail beside the packet: long
+/// logs scroll inside it instead of stretching the page.
+#[component]
+fn ItemRail(item: Memo<Option<WorkItem>>) -> impl IntoView {
+    let running = item.get_untracked().is_some_and(|i| i.run.is_some());
+    let tab = RwSignal::new(if running {
+        RailTab::Activity
+    } else {
+        RailTab::Traveler
+    });
+    let button = move |t: RailTab, label: &'static str| {
+        view! {
+            <button
+                class=move || if tab.get() == t { "rail-tab on" } else { "rail-tab" }
+                on:click=move |_| tab.set(t)
+            >
+                {label}
+            </button>
+        }
+    };
+    view! {
+        <aside class="item-rail">
+            <div class="rail-tabs">
+                {button(RailTab::Activity, "Activity")}
+                {button(RailTab::Traveler, "Traveler")}
+                {button(RailTab::Trail, "Trail")}
+            </div>
+            <div class="rail-body">
+                {move || match tab.get() {
+                    RailTab::Activity => view! { <Activity item=item/> }.into_any(),
+                    RailTab::Traveler => view! { <Traveler item=item/> }.into_any(),
+                    RailTab::Trail => view! { <Trail item=item/> }.into_any(),
+                }}
+            </div>
+        </aside>
     }
 }
 
@@ -653,20 +704,39 @@ fn Trail(item: Memo<Option<WorkItem>>) -> impl IntoView {
 mod tests {
     /// The activity column must stay bounded and scroll inside, not grow the page.
     #[test]
-    fn activity_column_is_bounded_and_scrolls() {
+    fn history_rail_is_bounded_and_scrolls() {
         let css = include_str!("../../../../../style/factory/_floor.scss");
-        let card = &css[css.find(".card.activity {").expect("activity card rule")..];
-        let card = &card[..card.find("\n}").unwrap()];
-        assert!(
-            card.contains("max-height"),
-            "activity card has no height cap"
-        );
-        assert!(
-            card.contains("overflow-y: auto"),
-            "activity timeline does not scroll"
-        );
+        let rail = &css[css.find(".item-rail {").expect("rail rule")..];
+        let rail = &rail[..rail.find("\n}").unwrap()];
+        assert!(rail.contains("max-height"), "rail has no height cap");
+        assert!(rail.contains("overflow-y: auto"), "rail does not scroll");
+        let top = &css[css.find(".item-top {").expect("top rule")..];
+        assert!(top[..top.find("\n}").unwrap()].contains("position: sticky"));
+    }
+
+    /// The packet's action rows wrap inside the narrower main column.
+    #[test]
+    fn main_column_action_rows_wrap() {
+        let css = include_str!("../../../../../style/factory/_floor.scss");
+        let main = &css[css.find(".item-main {").expect("main rule")..];
+        let main = &main[..main.find("\n}").unwrap()];
+        assert!(main.contains(".proposal-actions") && main.contains("flex-wrap: wrap"));
+        // The same rows inside the logbook's review card wrap too.
+        let proposal = include_str!("../../../../../style/components/_proposal.scss");
+        let row = &proposal[proposal.find(".proposal-actions {").unwrap()..];
+        assert!(row[..row.find('}').unwrap()].contains("flex-wrap: wrap"));
+    }
+
+    /// Actions come before the packet, and history lives only in the rail.
+    #[test]
+    fn actions_lead_and_history_sits_in_the_rail() {
         let src = include_str!("order.rs");
-        assert!(src.contains("<div class=\"grid g3 order-cols\">"));
+        let page = &src[src.find("fn ItemPage(").unwrap()..src.find("enum RailTab").unwrap()];
+        let actions = page.find("<ItemActions").unwrap();
+        assert!(actions < page.find("<Packet").unwrap());
+        assert!(!page.contains("<Traveler") && !page.contains("<Activity"));
+        assert!(page.contains("<ItemRail"));
+        assert!(page.contains("<details class=\"card logbook\">"));
     }
 }
 

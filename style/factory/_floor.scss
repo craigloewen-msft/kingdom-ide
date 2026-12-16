@@ -178,9 +178,47 @@ details.card.direct {
 }
 
 
-// The order page's top row: traveler, trail and activity side by side.
-.order-cols { align-items: start; }
-@media (max-width: 1100px) { .order-cols { grid-template-columns: 1fr; } }
+// The work item page: header and actions pinned on top, the packet in the
+// main column, history in a bounded rail beside it.
+.item-top {
+  position: sticky; top: -20px; z-index: 5;
+  background: var(--bg, #111);
+  margin-top: -20px; padding-top: 20px; padding-bottom: 8px;
+  .page-head { margin-bottom: 6px; }
+}
+.item-layout {
+  display: grid; grid-template-columns: minmax(0, 2fr) minmax(280px, 1fr);
+  gap: 16px; align-items: start;
+}
+.item-main {
+  min-width: 0;
+  // The column is narrower than the old full-width packet: every action row
+  // wraps rather than pushing the page sideways.
+  .row, .proposal-actions, .actions, .item-actions { flex-wrap: wrap; }
+  pre, table { max-width: 100%; overflow-x: auto; }
+}
+.item-top .row, .item-top .proposal-actions, .item-top .actions { flex-wrap: wrap; }
+.item-rail {
+  // Sticks below the pinned header; tall headers simply push it on.
+  position: sticky; top: 210px;
+  max-height: calc(100vh - 300px); max-height: calc(100dvh - 300px);
+  overflow-y: auto; min-width: 0;
+  display: flex; flex-direction: column;
+  .rail-tabs { display: flex; gap: 4px; margin-bottom: 6px; position: sticky; top: 0; background: var(--bg, #111); z-index: 1; }
+  .rail-tab { flex: 1; padding: 4px 8px; border: 1px solid var(--line, #333); background: none; color: inherit; border-radius: 4px; cursor: pointer; }
+  .rail-tab.on { border-color: var(--accent, #4a9eff); color: var(--accent, #4a9eff); }
+  .card.activity { max-height: none; }
+}
+@media (max-width: 1100px) {
+  .item-layout { grid-template-columns: 1fr; }
+  .item-rail { position: static; max-height: 60vh; }
+  .item-top { position: static; }
+}
+details.logbook {
+  &:not([open]) { height: auto; }
+  margin-top: 16px;
+  > summary { cursor: pointer; display: flex; align-items: baseline; gap: 10px; h2 { margin: 0; } }
+}
 
 // What an item's stations are running: its own column, scrolling inside.
 .card.activity {

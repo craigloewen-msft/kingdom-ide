@@ -159,10 +159,31 @@ fn browsing(transcript: &[Entry]) -> Option<ToolCall> {
     latest
 }
 
+/// Where a plan's conversation should open: a plan that is a work item's run
+/// opens on that item's page, the one place a work item is shown.
+pub(crate) fn item_page_for(plan: &kingdom_core::Plan) -> Option<String> {
+    plan.managed_by.as_ref().map(|id| format!("/order/{id}"))
+}
+
 #[component]
 pub fn Conversation() -> impl IntoView {
     let params = use_params_map();
     let plan_id = Memo::new(move |_| params.get().get("id").map(PlanId::new));
+    let state = expect_context::<KingdomState>();
+    let navigate = leptos_router::hooks::use_navigate();
+    Effect::new(move |_| {
+        let Some(id) = plan_id.get() else { return };
+        let to = state.kingdom.with(|k| k.plan(&id).and_then(item_page_for));
+        if let Some(to) = to {
+            navigate(
+                &to,
+                leptos_router::NavigateOptions {
+                    replace: true,
+                    ..Default::default()
+                },
+            );
+        }
+    });
     view! { <ConversationOf plan_id=plan_id/> }
 }
 
@@ -3810,6 +3831,14 @@ mod tests {
     ///
     /// Everything that moves during a turn is read through the `live` memo
     /// instead, which is why the body does not need rebuilding to stay current.
+    #[test]
+    fn a_work_items_run_opens_on_the_item_page() {
+        let mut plan = a_plan("p1");
+        assert_eq!(item_page_for(&plan), None);
+        plan.managed_by = Some(kingdom_core::WorkItemId::new("WO-7"));
+        assert_eq!(item_page_for(&plan).as_deref(), Some("/order/WO-7"));
+    }
+
     #[test]
     fn a_plan_that_merely_moved_does_not_rebuild_the_chamber() {
         let before = a_plan("plan-foundations");
