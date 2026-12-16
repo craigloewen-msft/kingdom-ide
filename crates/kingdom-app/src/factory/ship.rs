@@ -211,10 +211,7 @@ async fn check_after_rebase(id: &kingdom_core::WorkItemId, tree: &Path) -> Optio
 /// The pull request Ship merges for `item`: the one it reviewed, or the one
 /// its work fixes.
 pub(crate) fn pull_request_to_merge(item: &WorkItem) -> Option<u64> {
-    item.fixes
-        .as_ref()
-        .or(item.external.as_ref().filter(|e| e.key.starts_with("pr:")))
-        .map(|e| e.number)
+    item.pull_request_number()
 }
 
 /// How often a merge waiting on GitHub is checked, and for how long.

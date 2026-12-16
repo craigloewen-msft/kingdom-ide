@@ -692,6 +692,15 @@ pub struct WorkItem {
 }
 
 impl WorkItem {
+    /// The pull request this item is attached to: the one it fixes, or the
+    /// one it was taken in from. An issue is not one.
+    pub fn pull_request_number(&self) -> Option<u64> {
+        self.fixes
+            .as_ref()
+            .or(self.external.as_ref().filter(|e| e.key.starts_with("pr:")))
+            .map(|e| e.number)
+    }
+
     /// A new item at the first stage of `line`.
     pub fn new(
         id: WorkItemId,
@@ -959,6 +968,23 @@ impl ItemPulse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_item_is_attached_to_a_pull_request_only_through_one() {
+        let ext = |key: &str, number| crate::intake::External {
+            key: key.into(),
+            number,
+            url: String::new(),
+        };
+        let mut item = at_qc(1, Risk::Low, 0);
+        assert_eq!(item.pull_request_number(), None);
+        item.external = Some(ext("issue:o/r#12", 12));
+        assert_eq!(item.pull_request_number(), None, "an issue is not a PR");
+        item.external = Some(ext("pr:o/r#40", 40));
+        assert_eq!(item.pull_request_number(), Some(40));
+        item.fixes = Some(ext("pr:o/r#41", 41));
+        assert_eq!(item.pull_request_number(), Some(41));
+    }
 
     #[test]
     fn a_waiting_item_records_which_queue_it_is_in() {

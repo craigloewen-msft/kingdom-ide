@@ -426,7 +426,7 @@ async fn a_trusted_issue_is_triaged_and_dispatched_on_its_own() {
     );
     assert_eq!(requests().len(), 1);
 
-    let restarted = intake::restart(&id).unwrap();
+    let restarted = intake::restart(&id).await.unwrap();
     assert!(!restarted.confirmed, "a restart needs the go-ahead again");
     assert!(
         matches!(

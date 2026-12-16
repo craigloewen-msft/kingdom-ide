@@ -1282,13 +1282,57 @@ pub fn decline(id: &RequestId, reason: &str) -> Result<Request, String> {
     })
 }
 
+/// Whether a request's work order lets it be restarted, and if so whether
+/// it must be scrapped first. An unsettled one is scrapped; a completed one
+/// may be revived only while the pull request it is attached to is open
+/// (`pr_open`, asked of GitHub by the caller), and is left as it is.
+pub(crate) fn may_restart(
+    item: Option<&WorkItem>,
+    pr_open: Option<Result<bool, String>>,
+) -> Result<bool, String> {
+    let Some(item) = item else { return Ok(false) };
+    if !item.state.is_settled() {
+        return Ok(true);
+    }
+    let Some(number) = item.pull_request_number() else {
+        return Err(format!(
+            "{} is completed and has no pull request to revive it for.",
+            item.id.as_str()
+        ));
+    };
+    match pr_open {
+        Some(Ok(true)) => Ok(false),
+        Some(Ok(false)) => Err(format!(
+            "PR #{number} is no longer open, so {} cannot be revived.",
+            item.id.as_str()
+        )),
+        Some(Err(e)) => Err(format!("Could not ask GitHub about PR #{number}: {e}")),
+        None => Err(format!("Could not ask GitHub about PR #{number}.")),
+    }
+}
+
 /// Takes a request back to the very start: scraps the work order it was
 /// dispatched as, if that is still unsettled, and sends it through triage
-/// again with nothing confirmed.
-pub fn restart(id: &RequestId) -> Result<Request, String> {
+/// again with nothing confirmed. A completed work order is revived this way
+/// only while its pull request is still open.
+pub async fn restart(id: &RequestId) -> Result<Request, String> {
     let r = request(id).ok_or_else(|| format!("{} is not in this factory.", id.as_str()))?;
     if let RequestState::Dispatched { item } = &r.state {
-        if engine::item(item).is_some_and(|i| !i.state.is_settled()) {
+        let found = engine::item(item);
+        let pr_open = match &found {
+            Some(i) if i.state.is_settled() => {
+                match (i.pull_request_number(), engine::project_root(&i.project)) {
+                    (Some(n), Some(root)) => Some(
+                        crate::github::pull_state(&root, n)
+                            .await
+                            .map(|s| matches!(s, crate::github::PullState::Open { .. })),
+                    ),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if may_restart(found.as_ref(), pr_open)? {
             engine::apply(
                 item,
                 kingdom_core::flow::Event::Verdict(kingdom_core::Verdict::Scrap {
@@ -1539,5 +1583,50 @@ mod pr_tests {
             latest_mark(&[review(3, "pr:o/r#40", Some("z"))], &p, base),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::may_restart;
+    use kingdom_core::intake::External;
+    use kingdom_core::{CityId, ItemState, Pipeline, WorkItem, WorkItemId};
+
+    fn item(settled: bool, pr: bool) -> WorkItem {
+        let mut i = WorkItem::new(
+            WorkItemId::numbered(7),
+            CityId::new("web"),
+            "A change",
+            Pipeline::change(),
+            None,
+        );
+        if settled {
+            i.state = ItemState::Scrapped {
+                reason: "done with".into(),
+            };
+        }
+        if pr {
+            i.external = Some(External {
+                key: "pr:o/r#40".into(),
+                number: 40,
+                url: String::new(),
+            });
+        }
+        i
+    }
+
+    #[test]
+    fn an_unsettled_work_order_is_scrapped_first() {
+        assert_eq!(may_restart(Some(&item(false, false)), None), Ok(true));
+        assert_eq!(may_restart(None, None), Ok(false));
+    }
+
+    #[test]
+    fn a_completed_work_order_is_revived_only_while_its_pr_is_open() {
+        let done = item(true, true);
+        assert_eq!(may_restart(Some(&done), Some(Ok(true))), Ok(false));
+        assert!(may_restart(Some(&done), Some(Ok(false))).is_err());
+        assert!(may_restart(Some(&done), Some(Err("gh down".into()))).is_err());
+        assert!(may_restart(Some(&item(true, false)), None).is_err());
     }
 }

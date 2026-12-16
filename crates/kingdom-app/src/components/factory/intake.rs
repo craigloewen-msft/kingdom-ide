@@ -523,7 +523,7 @@ fn RequestDetail(request: Request) -> impl IntoView {
                             "On the line as "
                             <a href=href>{item.clone()}</a>
                             ". "
-                            <RestartFromIntake request=id.get_value() item=item/>
+                            <RestartFromIntake request=id.get_value() item=item pr=None/>
                         </div>
                     }
                 })}
@@ -722,7 +722,12 @@ mod source_summary_tests {
 /// "Restart from intake", confirmed inline: scraps the request's work order
 /// and sends the request back through triage.
 #[component]
-pub fn RestartFromIntake(request: String, item: String) -> impl IntoView {
+pub fn RestartFromIntake(
+    request: String,
+    item: String,
+    /// The open pull request a completed work order is revived for.
+    pr: Option<u64>,
+) -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let (asking, set_asking) = signal(false);
     let request = StoredValue::new(request);
@@ -756,7 +761,12 @@ pub fn RestartFromIntake(request: String, item: String) -> impl IntoView {
                 }
             }
         >
-            <span>{format!("Scrap {item} and restart? ")}</span>
+            <span>
+                {match pr {
+                    Some(n) => format!("Restart {item} from intake? This checks first that PR #{n} is still open. "),
+                    None => format!("Scrap {item} and restart? "),
+                }}
+            </span>
             <button
                 class="btn danger"
                 disabled=move || restart.pending().get()

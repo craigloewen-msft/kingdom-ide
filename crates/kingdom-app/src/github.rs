@@ -407,7 +407,7 @@ pub(crate) fn parse_pull_state(json: &str) -> Result<PullState, String> {
                 into: base,
             },
             "CLOSED" => PullState::Closed,
-            _ => PullState::Open {
+            "OPEN" => PullState::Open {
                 // `UNKNOWN` means GitHub is still working it out: no answer yet.
                 blocked: if v.get("mergeable").and_then(Value::as_str) == Some("CONFLICTING")
                     || v.get("mergeStateStatus").and_then(Value::as_str) == Some("DIRTY")
@@ -420,6 +420,7 @@ pub(crate) fn parse_pull_state(json: &str) -> Result<PullState, String> {
                     (!failed.is_empty()).then_some(Blocked::ChecksFailed(failed))
                 },
             },
+            other => return Err(format!("gh gave no pull request state I know: {other:?}")),
         },
     )
 }
@@ -1459,5 +1460,15 @@ mod tests {
         .contains("no GitHub remote"));
         assert_eq!(trouble(""), "gh failed without saying why.");
         assert!(trouble("HTTP 502").contains("HTTP 502"));
+    }
+}
+
+#[cfg(test)]
+mod pull_state_strict {
+    #[test]
+    fn a_missing_or_unknown_state_is_not_taken_as_open() {
+        assert!(super::parse_pull_state("{}").is_err());
+        assert!(super::parse_pull_state(r#"{"state":"DRAFTY"}"#).is_err());
+        assert!(super::parse_pull_state(r#"{"state":"OPEN"}"#).is_ok());
     }
 }

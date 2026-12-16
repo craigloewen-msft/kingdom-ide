@@ -275,9 +275,10 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
                                 }
                             }
                         </Show>
-                        {i.from_request.clone().filter(|_| !i.state.is_settled()).map(|r| {
+                        {i.from_request.clone().filter(|_| !i.state.is_settled() || i.pull_request_number().is_some()).map(|r| {
+                            let pr = i.pull_request_number().filter(|_| i.state.is_settled());
                             view! {
-                                <RestartFromIntake request=r.to_string() item=i.id.to_string()/>
+                                <RestartFromIntake request=r.to_string() item=i.id.to_string() pr=pr/>
                             }
                         })}
                     </div>
