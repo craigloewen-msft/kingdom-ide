@@ -3,7 +3,8 @@
 //! One run (a [`Plan`] with `managed_by` set) per item, opened the first time
 //! an agent stage starts and kept for the item's life. The worktree and the
 //! conversation carry over from stage to stage, so the builder can read what
-//! reproduce found, and the user reads one log per item.
+//! reproduce found, and the user reads one log per item. What the model is
+//! *shown* of earlier stages is narrower than the log -- see [`briefed`].
 //!
 //! A stage attempt is one turn: the run's remit is set from the stage, it is
 //! told what the stage is for and which attempt this is, and the turn ends
@@ -12,7 +13,8 @@
 
 use crate::api::{lock, update};
 use kingdom_core::{
-    Entry, ModelChoice, Plan, PlanId, Speaker, WorkItem, WorkItemId, WorkspaceMode,
+    Entry, ModelChoice, Plan, PlanId, Speaker, ToolCall, ToolOutcome, Turn, WorkItem, WorkItemId,
+    WorkspaceMode,
 };
 
 /// The run an item's stages happen in, opened if it has none yet.
@@ -194,10 +196,8 @@ pub fn stage_prompt(
         return String::new();
     };
     let mut out = format!(
-        "[{} {} -- {}, attempt {attempt}]\n\n{}",
-        item.id,
-        item.title,
-        s.kind.label(),
+        "{}\n\n{}",
+        stage_header(&item.id, &item.title, s.kind.label(), attempt),
         item.line.brief(s.kind)
     );
     if let Some(extra) = s.instructions.as_deref().filter(|t| !t.trim().is_empty()) {
@@ -248,6 +248,114 @@ pub fn stage_prompt(
          call report_stage with status \"blocked\" and say what is in the way."
     ));
     out
+}
+
+/// The line a stage prompt opens with: `[WO-12 Title -- Build, attempt 2]`.
+///
+/// One function for the writer and for [`is_stage_prompt`], which finds where
+/// each attempt begins in a run's conversation by this header; the two must
+/// not drift apart.
+fn stage_header(item: &WorkItemId, title: &str, stage: &str, attempt: u32) -> String {
+    format!("[{item} {title} -- {stage}, attempt {attempt}]")
+}
+
+/// Whether `body` is a stage prompt for `item`, rather than words the user
+/// said in its run.
+fn is_stage_prompt(item: &WorkItemId, body: &str) -> bool {
+    let Some(rest) = body.strip_prefix(&format!("[{item} ")) else {
+        return false;
+    };
+    // The title is the user's and may hold anything, brackets included, so the
+    // header is recognised by how it ends: "-- <stage>, attempt <n>]".
+    rest.match_indices(", attempt ").any(|(at, sep)| {
+        let tail = &rest[at + sep.len()..];
+        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        digits > 0 && tail[digits..].starts_with(']') && rest[..at].contains(" -- ")
+    })
+}
+
+/// What a run's model is shown of its conversation so far.
+///
+/// One run carries every stage of an item -- spec, build, review, build again,
+/// review again -- so after a few round trips most of its conversation is
+/// attempts that are over. Each is passed on by what it is worth to the one
+/// now running:
+///
+/// - **This attempt**: in full.
+/// - **An earlier attempt by this same model that reported**: in full. It is
+///   this model's own reading and reasoning, and dropping it would have every
+///   build that review sends back re-read the files the last one read. Results
+///   from settled stages already go on the wire short (`SETTLED_REPLAYED` in
+///   `llm/copilot.rs`), so keeping them is cheap.
+/// - **An earlier attempt by another model that reported**: its prompt and its
+///   report, without the narration and thinking that came with them. Another
+///   model's words replayed to this one as its own is what tripped the
+///   gateway's safety filter on every retry of WO-164, and the report is what
+///   that stage was for.
+/// - **An earlier attempt that never reported**: only the user's own words.
+///   Whatever it held -- a filtered reply, a loop, a run out of rounds -- is
+///   what the next attempt is retrying, and resending it is how three retries
+///   became three identical failures. Its edits are still in the worktree.
+///
+/// The user's own words are never dropped, and everything before the first
+/// stage prompt -- the request -- is kept as it is. A call recorded before
+/// [`ToolCall::model`] existed counts as this model's. Only the wire is
+/// affected; the record on disk keeps everything.
+pub fn briefed(turns: Vec<Turn>, item: &WorkItemId, model: &str) -> Vec<Turn> {
+    let starts: Vec<usize> = turns
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            matches!(t, Turn::Message(m) if m.speaker == Speaker::User && is_stage_prompt(item, &m.body))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let (Some(&first), Some(&current)) = (starts.first(), starts.last()) else {
+        return turns;
+    };
+
+    let mut out = turns[..first].to_vec();
+    for bounds in starts.windows(2) {
+        let attempt = &turns[bounds[0]..bounds[1]];
+        let calls = || {
+            attempt.iter().filter_map(|t| match t {
+                Turn::Tool(c) => Some(c),
+                Turn::Message(_) => None,
+            })
+        };
+        let reported = calls().any(accepted_report);
+        let own = calls().all(|c| c.model.as_deref().is_none_or(|m| m == model));
+        if reported && own {
+            out.extend_from_slice(attempt);
+            continue;
+        }
+        for (i, turn) in attempt.iter().enumerate() {
+            match turn {
+                // The prompt itself only where there is a report answering it.
+                Turn::Message(m) if m.speaker == Speaker::User && (i > 0 || reported) => {
+                    out.push(turn.clone())
+                }
+                Turn::Tool(c) if reported && accepted_report(c) => {
+                    let mut report = c.clone();
+                    report.narration = None;
+                    report.reasoning = None;
+                    out.push(Turn::Tool(report));
+                }
+                _ => {}
+            }
+        }
+    }
+    out.extend_from_slice(&turns[current..]);
+    out
+}
+
+/// A `report_stage` call the engine took, as opposed to one it refused.
+fn accepted_report(call: &ToolCall) -> bool {
+    call.tool == "report_stage"
+        && matches!(
+            &call.outcome,
+            Some(ToolOutcome::Done { output, .. }) if output == crate::tools::report_stage::REPORTED
+        )
 }
 
 /// Runs one attempt at an agent stage, to the end of its turn.

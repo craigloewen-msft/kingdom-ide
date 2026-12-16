@@ -86,7 +86,10 @@ crates/
                     flow::advance (`apply`, the single funnel), and on
                     restart pick up effects nobody is performing
       runs.rs       One managed Plan per item (`managed_by`), one turn per
-                    stage attempt, ended by the report_stage tool
+                    stage attempt, ended by the report_stage tool. What
+                    each attempt is shown of earlier ones is `briefed`:
+                    its own model's reported work in full, another
+                    model's report only, an unreported attempt not at all
       executors.rs  Running a stage's checks (inside the run's namespaces
                     when it is walled off), logs kept as evidence; the
                     repro's red run and its red → green check

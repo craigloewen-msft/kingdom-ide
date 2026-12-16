@@ -1153,6 +1153,169 @@ fn a_later_stage_points_back_to_the_request_instead_of_repeating_it() {
     assert!(first.contains("LONG PULL REQUEST DESCRIPTION"), "{first}");
 }
 
+/// The pieces of a run's conversation the briefing tests are made of.
+mod briefing {
+    use kingdom_core::{Message, Speaker, ToolCall, ToolOutcome, Turn, WorkItem};
+
+    pub const BUILDER: &str = "copilot/builder";
+    pub const REVIEWER: &str = "copilot/reviewer";
+
+    pub fn said(body: impl Into<String>) -> Turn {
+        Turn::Message(Message::new(Speaker::User, body))
+    }
+
+    pub fn prompt(item: &WorkItem, stage: usize, attempt: u32) -> Turn {
+        said(super::super::runs::stage_prompt(
+            item, stage, attempt, None, true,
+        ))
+    }
+
+    pub fn call(id: &str, tool: &str, model: &str, narration: &str, output: &str) -> Turn {
+        let mut call = ToolCall::started(id, tool, serde_json::json!({}))
+            .in_reply(format!("reply-{id}"), None, Some(narration.into()))
+            .by(model);
+        call.outcome = Some(ToolOutcome::done(output));
+        Turn::Tool(call)
+    }
+
+    pub fn report(id: &str, model: &str, narration: &str) -> Turn {
+        call(
+            id,
+            "report_stage",
+            model,
+            narration,
+            crate::tools::report_stage::REPORTED,
+        )
+    }
+
+    pub fn ids(turns: &[Turn]) -> Vec<String> {
+        turns
+            .iter()
+            .map(|t| match t {
+                Turn::Tool(c) => c.id.clone(),
+                Turn::Message(m) => m.body.clone(),
+            })
+            .collect()
+    }
+
+    pub fn narration_of<'a>(turns: &'a [Turn], id: &str) -> Option<&'a str> {
+        turns.iter().find_map(|t| match t {
+            Turn::Tool(c) if c.id == id => Some(c.narration.as_deref()),
+            _ => None,
+        })?
+    }
+}
+
+/// A build sent back by review keeps its own earlier work, and is handed the
+/// review's report without the reviewing model's own words.
+#[test]
+fn a_run_passes_on_its_own_work_and_another_models_report_only() {
+    use briefing::*;
+    // A title with a bracket and a line break, as users write them.
+    let item = WorkItem::new(
+        WorkItemId::new("WO-7"),
+        CityId::new("c1"),
+        "Fix [the] ship stage\n\nIt sticks…",
+        Pipeline::bug_fix(),
+        None,
+    );
+    let turns = vec![
+        said("The request."),
+        prompt(&item, 0, 1),
+        call(
+            "b-read",
+            "bash",
+            BUILDER,
+            "Reading ship.rs.",
+            "fn ship() {}",
+        ),
+        report("b-report", BUILDER, "Done."),
+        prompt(&item, 1, 1),
+        call(
+            "r-read",
+            "bash",
+            REVIEWER,
+            "Fine GitHub exposes refs. okay.",
+            "diff",
+        ),
+        said("[WO-7 is mine] look at the push path too"),
+        report("r-report", REVIEWER, "Two findings."),
+        prompt(&item, 0, 2),
+        call("b-now", "bash", BUILDER, "Fixing the push path.", "ok"),
+    ];
+
+    let briefed = super::runs::briefed(turns.clone(), &item.id, BUILDER);
+    let shown = ids(&briefed);
+    let reviewer_prompt = ids(&turns[4..5]).remove(0);
+
+    for kept in ["The request.", "b-read", "b-report", "r-report", "b-now"] {
+        assert!(shown.iter().any(|s| s == kept), "{kept} missing: {shown:?}");
+    }
+    assert!(
+        shown.contains(&reviewer_prompt),
+        "the report's question goes with it"
+    );
+    assert!(
+        shown.iter().any(|s| s.starts_with("[WO-7 is mine]")),
+        "the user's own words are never dropped: {shown:?}"
+    );
+    assert!(
+        !shown.iter().any(|s| s == "r-read"),
+        "another model's working is not replayed: {shown:?}"
+    );
+    assert_eq!(narration_of(&briefed, "r-report"), None);
+    assert_eq!(narration_of(&briefed, "b-read"), Some("Reading ship.rs."));
+
+    // The reviewer, coming round again, sees the builder's reports only.
+    let for_reviewer = ids(&super::runs::briefed(turns, &item.id, REVIEWER));
+    assert!(for_reviewer.iter().any(|s| s == "b-report"));
+    assert!(
+        !for_reviewer.iter().any(|s| s == "b-read"),
+        "{for_reviewer:?}"
+    );
+    assert!(
+        for_reviewer.iter().any(|s| s == "r-read"),
+        "its own work stays"
+    );
+}
+
+/// An attempt that ended without a report -- a filtered reply, a loop -- is
+/// not resent to the attempt retrying it.
+#[test]
+fn an_attempt_that_never_reported_is_not_resent() {
+    use briefing::*;
+    let item = WorkItem::new(
+        WorkItemId::new("WO-7"),
+        CityId::new("c1"),
+        "title",
+        Pipeline::bug_fix(),
+        None,
+    );
+    let turns = vec![
+        said("The request."),
+        prompt(&item, 0, 1),
+        call(
+            "tripped",
+            "bash",
+            BUILDER,
+            "Reading.",
+            "whatever tripped it",
+        ),
+        said("try the other file"),
+        prompt(&item, 0, 2),
+    ];
+    let shown = ids(&super::runs::briefed(turns.clone(), &item.id, BUILDER));
+    let retry = ids(&turns[4..5]).remove(0);
+    assert_eq!(
+        shown,
+        vec![
+            "The request.".to_string(),
+            "try the other file".into(),
+            retry
+        ]
+    );
+}
+
 #[test]
 fn overruling_a_repeat_covers_every_request_triage_named() {
     use kingdom_core::{Request, RequestState, Risk, Size, TriageReport};

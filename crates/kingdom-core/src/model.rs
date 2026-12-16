@@ -2396,6 +2396,15 @@ pub struct ToolCall {
     /// the same reason as [`ToolCall::reasoning`].
     #[serde(default)]
     pub narration: Option<String>,
+    /// Which model asked for this call, as its namespaced id.
+    ///
+    /// A factory run's stages can each use a different model, and one model's
+    /// words replayed to another as its own were enough to trip a gateway's
+    /// safety filter on every retry (WO-164). `factory::runs::briefed` reads
+    /// this to tell its own earlier work from another model's. `None` on a
+    /// record written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// A model's own reasoning, kept so it can be handed back to it.
@@ -2513,7 +2522,14 @@ impl ToolCall {
             batch: None,
             reasoning: None,
             narration: None,
+            model: None,
         }
+    }
+
+    /// Marks which model asked for this call. See [`ToolCall::model`].
+    pub fn by(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
     }
 
     /// Marks this call as part of one reply, optionally with the thinking and

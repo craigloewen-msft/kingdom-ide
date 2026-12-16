@@ -310,8 +310,15 @@ pub(crate) async fn converse(
             let Some(plan) = kingdom.plan(&plan_id) else {
                 return Err(ServerFnError::new("That plan vanished mid-decree."));
             };
+            let turns = plan.turns().collect::<Vec<_>>();
+            // A factory run's earlier stage attempts are passed on by what
+            // they are worth to this one. See `factory::runs::briefed`.
+            let turns = match &plan.managed_by {
+                Some(item) => crate::factory::runs::briefed(turns, item, model.id()),
+                None => turns,
+            };
             (
-                plan.turns().collect::<Vec<_>>(),
+                turns,
                 plan.permissions,
                 plan.approved_proposal().is_some(),
                 follows_silence(plan),
@@ -610,6 +617,7 @@ pub(crate) async fn converse(
                                     act.input.clone(),
                                 )
                                 .in_reply(batch.clone(), reasoning.clone(), narration.clone())
+                                .by(model.id())
                                 // Asked of the tool itself, from the same
                                 // arguments the deed is being recorded with, so
                                 // what the chamber tells the King it is waiting
