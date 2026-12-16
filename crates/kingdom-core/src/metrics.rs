@@ -21,8 +21,9 @@ pub const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// How many days before a chart day its limits are drawn from.
 pub const BASELINE_DAYS: i64 = 60;
 
-/// The model a line's Build stage uses when it names none.
-pub const DEFAULT_MODEL: &str = "factory default";
+/// Shown for an item that recorded no build model call and whose line names
+/// no model: older items, from before spend was kept per stage.
+pub const UNRECORDED_MODEL: &str = "unrecorded";
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Metrics {
@@ -451,14 +452,27 @@ fn lines(finished: &[&WorkItem], all: &[WorkItem], from: i64) -> Vec<LineRow> {
     rows
 }
 
-/// The model that built an item: its line's first building stage's.
+/// The model that built an item: the one that made most of its building
+/// stages' model calls, as recorded in its spend. An item with no such
+/// record falls back to the model its line names, then to
+/// [`UNRECORDED_MODEL`].
 pub fn build_model(item: &WorkItem) -> String {
+    let mut by: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+    for e in item.spend.iter().filter(|e| e.kind.builds()) {
+        let t = by.entry(e.model.as_str()).or_default();
+        t.0 += e.cost.requests;
+        t.1 += e.cost.tokens_in + e.cost.tokens_out;
+    }
+    // Most requests, then most tokens; the BTreeMap order breaks a full tie.
+    if let Some((m, _)) = by.iter().rev().max_by_key(|(_, t)| **t) {
+        return m.to_string();
+    }
     item.line
         .stages
         .iter()
         .find(|s| s.kind.builds())
         .and_then(|s| s.model.clone())
-        .unwrap_or_else(|| DEFAULT_MODEL.to_string())
+        .unwrap_or_else(|| UNRECORDED_MODEL.to_string())
 }
 
 fn models(finished: &[&WorkItem]) -> Vec<ModelRow> {
@@ -572,6 +586,27 @@ mod tests {
 
     const H: i64 = 60 * 60 * 1000;
 
+    #[test]
+    fn build_model_is_the_model_that_actually_ran() {
+        let mut i = shipped(1, 0, 1, None);
+        i.stage = i.line.build_stage_before(i.line.stages.len()).unwrap();
+        i.note_usage("copilot/claude-opus-5", 100, 50);
+        assert_eq!(build_model(&i), "copilot/claude-opus-5");
+    }
+
+    #[test]
+    fn the_model_that_ran_beats_the_one_the_line_names() {
+        let mut i = shipped(1, 0, 1, None);
+        let b = i.line.build_stage_before(i.line.stages.len()).unwrap();
+        i.line.stages[b].model = Some("named".into());
+        assert_eq!(build_model(&i), "named");
+        i.stage = b;
+        i.note_usage("ran-a", 10, 10);
+        i.note_usage("ran-b", 10, 10);
+        i.note_usage("ran-b", 10, 10);
+        assert_eq!(build_model(&i), "ran-b");
+    }
+
     fn entry(at: i64, stage: usize, kind: TrailKind) -> TrailEntry {
         TrailEntry {
             at: Some(Timestamp(at)),
@@ -664,7 +699,7 @@ mod tests {
         assert_eq!(m.cost.tokens_per_verified, Some(2000));
         assert_eq!(m.lines.len(), 1);
         assert_eq!(m.lines[0].finished, 4);
-        assert_eq!(m.models[0].model, DEFAULT_MODEL);
+        assert_eq!(m.models[0].model, UNRECORDED_MODEL);
     }
 
     #[test]
@@ -727,7 +762,7 @@ mod tests {
         assert!((last.center.unwrap() - 0.9).abs() < 1e-9);
         assert_eq!(
             last.cause.as_deref(),
-            Some("build model changed: factory default → cheap-1")
+            Some("build model changed: unrecorded → cheap-1")
         );
         assert!(!m.chart[1].out, "{:?}", m.chart[1]);
     }
