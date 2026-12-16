@@ -94,3 +94,21 @@ main { grid-area: main; overflow: auto; padding: 20px 24px 120px; }
 body.resizing { user-select: none; cursor: col-resize; }
 .topbar .intake-switch { background: none; border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; cursor: pointer; font: inherit; }
 .topbar .intake-switch.off { color: var(--amber); border-color: currentColor; }
+
+// Narrow screens: the nav becomes a scrolling strip above the page, so the
+// page keeps the full width.
+@media (max-width: 760px) {
+  .factory-shell {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: 48px auto minmax(0, 1fr);
+    grid-template-areas: "top" "nav" "main";
+    .brand { display: none; }
+    .nav {
+      flex-direction: row; overflow-x: auto; padding: 6px 8px;
+      border-right: 0; border-bottom: 1px solid var(--line-soft);
+      .group, .foot { display: none; }
+      a { white-space: nowrap; flex: none; }
+    }
+    main { padding: 14px 12px 80px; }
+  }
+}

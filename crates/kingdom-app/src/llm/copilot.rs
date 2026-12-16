@@ -1510,6 +1510,7 @@ fn answer_from(parsed: &Value) -> Result<Answer, ModelError> {
     // Read once, before any ending: how full the window is is true of the turn,
     // not of the way it happened to end.
     let tokens = tokens_used(parsed);
+    let usage = usage_of(parsed);
     // `length` beats whatever the first choice happened to say. A split reply
     // can finish `tool_calls` on `choices[0]` and `length` on a later one --
     // the model was cut off mid-thought, and taking the first non-null answer
@@ -1582,6 +1583,7 @@ fn answer_from(parsed: &Value) -> Result<Answer, ModelError> {
                 narration: (!text.is_empty()).then_some(text),
             }),
             tokens,
+            usage,
             // `answer_from` reads the *response* and has never seen the request.
             // `take_turn` measured that on its way out and fills this in with
             // `Answer::weighing`.
@@ -1688,6 +1690,7 @@ fn answer_from(parsed: &Value) -> Result<Answer, ModelError> {
             body: text,
         }),
         tokens,
+        usage,
         // See the note on the acting arm above: the request's weight is the
         // caller's to add.
         bytes: 0,
@@ -1703,6 +1706,21 @@ fn answer_from(parsed: &Value) -> Result<Answer, ModelError> {
 ///
 /// `None` rather than `0` when the block is absent. Zero would be drawn as an
 /// empty window, which is a claim about the conversation; absence is the truth.
+/// The (input, output) tokens a response was billed as, in either the chat
+/// (`prompt_tokens`/`completion_tokens`) or responses (`input_tokens`/
+/// `output_tokens`) spelling.
+fn usage_of(response: &Value) -> Option<(u64, u64)> {
+    let usage = &response["usage"];
+    let input = usage["prompt_tokens"]
+        .as_u64()
+        .or_else(|| usage["input_tokens"].as_u64())?;
+    let output = usage["completion_tokens"]
+        .as_u64()
+        .or_else(|| usage["output_tokens"].as_u64())
+        .unwrap_or(0);
+    Some((input, output))
+}
+
 fn tokens_used(response: &Value) -> Option<usize> {
     let usage = &response["usage"];
     usage["total_tokens"]
@@ -3468,6 +3486,14 @@ mod tests {
 
         let prompt_only = serde_json::json!({"usage": {"prompt_tokens": 900}});
         assert_eq!(tokens_used(&prompt_only), Some(900));
+        assert_eq!(
+            usage_of(&serde_json::json!({"usage": {"prompt_tokens": 9, "completion_tokens": 2}})),
+            Some((9, 2))
+        );
+        assert_eq!(
+            usage_of(&serde_json::json!({"usage": {"input_tokens": 10, "output_tokens": 5}})),
+            Some((10, 5))
+        );
 
         assert_eq!(
             tokens_used(&serde_json::json!({"choices": []})),

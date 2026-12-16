@@ -601,6 +601,8 @@ mod tests {
             i.verdicts.push(QcVerdict {
                 at: Some(Timestamp(end)),
                 verdict: v,
+                stage: None,
+                design: None,
             });
         }
         i.cost.tokens_in = 1000;
@@ -706,6 +708,8 @@ mod tests {
             let mut i = shipped(1000 + k, 60 * DAY_MS, 1, None);
             i.line = line;
             i.verdicts.push(QcVerdict {
+                stage: None,
+                design: None,
                 at: Some(Timestamp(60 * DAY_MS + H)),
                 verdict: if k < 2 {
                     Verdict::Accept

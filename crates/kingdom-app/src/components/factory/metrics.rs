@@ -60,9 +60,9 @@ pub fn MetricsPage() -> impl IntoView {
                 <div>
                     <h1>"Metrics"</h1>
                     <p>
-                        "How much the factory ships, how fast, how often it is right the first \
-                         time, and what it costs. Each figure is computed from the orders \
-                         themselves."
+                        "How your designs and ship reviews went, where the tokens and hours go, \
+                         and which actions the agents lean on. Each figure is computed from the \
+                         orders themselves; open any row for the orders behind it."
                     </p>
                 </div>
                 <div class="actions seg">
@@ -82,6 +82,8 @@ pub fn MetricsPage() -> impl IntoView {
                         .collect_view()}
                 </div>
             </div>
+            <super::dashboard::Dashboard days=days/>
+            <h2 class="section">"Flow and quality"</h2>
             {body}
         </div>
     }

@@ -521,12 +521,12 @@ pub(crate) async fn converse(
         }
 
         // A run on a factory line rolls what it cost up into its work item.
-        crate::factory::engine::note_usage(
-            &plan_id,
-            model.id(),
-            answer.tokens.unwrap_or(0) as u64,
-            0,
-        );
+        // Billed input and output where the provider said; otherwise the
+        // window's fill stands in for input, as it always has.
+        let (tokens_in, tokens_out) = answer
+            .usage
+            .unwrap_or((answer.tokens.unwrap_or(0) as u64, 0));
+        crate::factory::engine::note_usage(&plan_id, model.id(), tokens_in, tokens_out);
 
         match answer.reply {
             Reply::Spoke(draft) => {

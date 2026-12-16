@@ -303,6 +303,9 @@ pub struct Answer {
     /// thing from zero and must stay tellable apart: zero would be drawn as an
     /// empty window, which is a claim rather than an absence.
     pub tokens: Option<usize>,
+    /// What the provider billed this turn as (input, output) tokens, when
+    /// it said. [`Self::tokens`] is how full the window is; this is spend.
+    pub usage: Option<(u64, u64)>,
     /// Bytes the request that earned this answer weighed on the wire.
     ///
     /// Zero means unmeasured, which is the honest reading for a provider that
@@ -322,6 +325,7 @@ impl Answer {
         Self {
             reply,
             tokens: None,
+            usage: None,
             bytes: 0,
         }
     }

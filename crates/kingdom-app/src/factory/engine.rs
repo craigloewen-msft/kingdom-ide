@@ -948,7 +948,7 @@ pub fn note_usage(run: &PlanId, model: &str, tokens_in: u64, tokens_out: u64) {
         return;
     };
     if let Some(item) = k.items.iter_mut().find(|i| i.id == id) {
-        item.cost.add(model, tokens_in, tokens_out);
+        item.note_usage(model, tokens_in, tokens_out);
         let saved = item.clone();
         let _ = store::save(&root, &saved);
     }

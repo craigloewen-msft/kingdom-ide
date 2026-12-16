@@ -118,6 +118,16 @@ impl Gate {
     }
 }
 
+/// What an item spent at one stage with one model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpendEntry {
+    /// The stage, by index into the item's line.
+    pub stage: usize,
+    pub kind: StageKind,
+    pub model: String,
+    pub cost: Cost,
+}
+
 /// A verdict given at QC, kept so the line's first-pass yield can be read
 /// back without parsing the trail.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -125,6 +135,14 @@ pub struct QcVerdict {
     #[serde(default)]
     pub at: Option<Timestamp>,
     pub verdict: Verdict,
+    /// The gate it was given at, by index. `None` on verdicts recorded
+    /// before the gate was written down.
+    #[serde(default)]
+    pub stage: Option<usize>,
+    /// Given on a proposal (a QC gate straight after a Spec stage) rather
+    /// than on finished work. `None` when not recorded.
+    #[serde(default)]
+    pub design: Option<bool>,
 }
 
 /// What became of shipped work once it was out (SPEC §9).
@@ -337,6 +355,13 @@ impl Cost {
             let usd = (tokens_in as f64 * per_in + tokens_out as f64 * per_out) / 1_000_000.0;
             self.usd = Some(self.usd.unwrap_or(0.0) + usd);
         }
+    }
+
+    /// What one model call costs, priced when `model` has a known price.
+    pub fn of(model: &str, tokens_in: u64, tokens_out: u64) -> Self {
+        let mut c = Cost::default();
+        c.add(model, tokens_in, tokens_out);
+        c
     }
 
     /// Dollars as the user reads them: `$0.48`, or `None` when unpriced.
@@ -587,6 +612,10 @@ pub struct WorkItem {
     pub trail: Vec<TrailEntry>,
     #[serde(default)]
     pub cost: Cost,
+    /// The same spend, split by stage and model. Empty on items from before
+    /// it was recorded.
+    #[serde(default)]
+    pub spend: Vec<SpendEntry>,
     /// The intake request it was dispatched from, if it came through intake.
     #[serde(default)]
     pub from_request: Option<crate::intake::RequestId>,
@@ -696,6 +725,7 @@ impl WorkItem {
             landed: None,
             trail: Vec::new(),
             cost: Cost::default(),
+            spend: Vec::new(),
             from_request: None,
             external: None,
             fixes: None,
@@ -756,6 +786,40 @@ impl WorkItem {
             return None;
         }
         self.finished_at.or(self.updated_at)
+    }
+
+    /// Adds one model call to the item's cost, attributed to its current
+    /// stage and `model`.
+    pub fn note_usage(&mut self, model: &str, tokens_in: u64, tokens_out: u64) {
+        self.cost.add(model, tokens_in, tokens_out);
+        let stage = self.stage;
+        let kind = self
+            .line
+            .stages
+            .get(stage)
+            .map(|s| s.kind)
+            .unwrap_or(StageKind::Build);
+        let call = Cost::of(model, tokens_in, tokens_out);
+        match self
+            .spend
+            .iter_mut()
+            .find(|e| e.stage == stage && e.model == model)
+        {
+            Some(e) => {
+                e.cost.tokens_in += call.tokens_in;
+                e.cost.tokens_out += call.tokens_out;
+                e.cost.requests += call.requests;
+                if let Some(u) = call.usd {
+                    e.cost.usd = Some(e.cost.usd.unwrap_or(0.0) + u);
+                }
+            }
+            None => self.spend.push(SpendEntry {
+                stage,
+                kind,
+                model: model.to_string(),
+                cost: call,
+            }),
+        }
     }
 
     pub fn log(&mut self, at: Option<Timestamp>, kind: TrailKind, note: impl Into<String>) {

@@ -164,6 +164,8 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
         (_, Event::Verdict(Verdict::Scrap { reason })) => {
             if matches!(&item.state, ItemState::Waiting(g) if !g.before) {
                 next.verdicts.push(QcVerdict {
+                    stage: Some(item.stage),
+                    design: Some(item.line.spec_before_gate(item.stage).is_some()),
                     at,
                     verdict: Verdict::Scrap {
                         reason: reason.clone(),
@@ -194,6 +196,8 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
 
         (ItemState::Waiting(gate), Event::Verdict(Verdict::Close { note })) if !gate.before => {
             next.verdicts.push(QcVerdict {
+                stage: Some(item.stage),
+                design: Some(item.line.spec_before_gate(item.stage).is_some()),
                 at,
                 verdict: Verdict::Close { note: note.clone() },
             });
@@ -452,6 +456,8 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
         (ItemState::Waiting(_), Event::Verdict(verdict)) => match verdict {
             Verdict::Accept => {
                 next.verdicts.push(QcVerdict {
+                    stage: Some(item.stage),
+                    design: Some(item.line.spec_before_gate(item.stage).is_some()),
                     at,
                     verdict: verdict.clone(),
                 });
@@ -470,6 +476,8 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
                 // user steering, not a failure, so no repair loop is spent.
                 let spec = item.line.spec_before_gate(item.stage).unwrap_or_default();
                 next.verdicts.push(QcVerdict {
+                    stage: Some(item.stage),
+                    design: Some(item.line.spec_before_gate(item.stage).is_some()),
                     at,
                     verdict: verdict.clone(),
                 });
@@ -486,6 +494,8 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
                     )));
                 };
                 next.verdicts.push(QcVerdict {
+                    stage: Some(item.stage),
+                    design: Some(item.line.spec_before_gate(item.stage).is_some()),
                     at,
                     verdict: verdict.clone(),
                 });
@@ -566,6 +576,8 @@ fn reroute(
         return Err(Refused("A fix needs a line that builds.".into()));
     }
     next.verdicts.push(QcVerdict {
+        stage: Some(item.stage),
+        design: Some(item.line.spec_before_gate(item.stage).is_some()),
         at,
         verdict: Verdict::Reroute {
             line: line.clone(),
@@ -1279,6 +1291,13 @@ mod tests {
             assert_eq!(i.rework.as_deref(), Some("cover the empty case"));
             assert_eq!(i.repairs, 0, "a revision spends no repair loop");
             assert!(i.spec_approved.is_none());
+            let v = i.verdicts.last().expect("the verdict is kept");
+            assert_eq!(
+                v.design,
+                Some(true),
+                "a proposal's verdict is a design verdict"
+            );
+            assert!(v.stage.is_some());
         }
     }
 

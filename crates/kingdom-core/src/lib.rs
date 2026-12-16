@@ -25,6 +25,7 @@ pub mod flow;
 pub mod gate;
 pub mod guards;
 pub mod ids;
+pub mod insights;
 pub mod intake;
 pub mod lease;
 pub mod metrics;

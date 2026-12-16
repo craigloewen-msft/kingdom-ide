@@ -6,6 +6,7 @@
 
 mod andon;
 mod badges;
+mod dashboard;
 mod floor;
 mod intake;
 mod items;
