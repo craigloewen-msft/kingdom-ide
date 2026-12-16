@@ -131,6 +131,7 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
                         <h2>"Logbook"</h2>
                         <span class="small muted">"The agent's full log"</span>
                     </summary>
+                    <div class="logbook-body">
                     <Show
                         when=move || run.with(|r| r.is_some())
                         fallback=|| {
@@ -143,6 +144,7 @@ fn ItemPage(id: Memo<String>) -> impl IntoView {
                     >
                         <ConversationOf plan_id=run_id/>
                     </Show>
+                    </div>
                 </details>
             </Show>
         </div>

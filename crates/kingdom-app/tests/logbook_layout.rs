@@ -8,7 +8,7 @@ fn logbook_rule() -> String {
         "/../../style/factory/_floor.scss"
     ))
     .expect("read _floor.scss");
-    let start = scss.find(".card.logbook").expect(".card.logbook rule");
+    let start = scss.find(".logbook-body").expect(".logbook-body rule");
     let rest = &scss[start..];
     let open = rest.find('{').unwrap();
     // Take the balanced block.

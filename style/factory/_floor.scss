@@ -165,13 +165,15 @@ details.card.direct {
 }
 
 .item-actions { margin-bottom: 14px; }
-.card.logbook {
-  margin-top: 14px;
-  // Held to the screen: the messages scroll inside, the composer stays put.
-  height: calc(100vh - 40px);
-  height: calc(100dvh - 40px);
+.card.logbook { margin-top: 14px; }
+// A <details> wraps its content in a box of its own, so the bounded column
+// lives on this plain element: the messages scroll inside, the composer stays put.
+.logbook-body {
+  height: calc(100vh - 80px);
+  height: calc(100dvh - 80px);
   display: flex;
   flex-direction: column;
+  min-height: 0;
   overflow: hidden;
 
   > .chamber { flex: 1; min-height: 0; }
