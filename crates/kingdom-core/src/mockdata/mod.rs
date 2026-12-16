@@ -46,6 +46,7 @@
 pub mod build;
 pub mod fixtures;
 pub mod starter_plans;
+pub mod work_items;
 
 use crate::model::{City, CityKind, Language, Plan};
 use std::ops::Range;

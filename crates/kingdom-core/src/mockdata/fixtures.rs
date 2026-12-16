@@ -58,6 +58,7 @@ fn kingdom_mirror() -> FixtureSpec {
         MIRROR_SEED,
     )
     .starter_plans(super::starter_plans::default_plans_with_review)
+    .starter_items(super::work_items::with_review)
     .cities([
         rust_city("orchard")
             .dir(
@@ -172,6 +173,7 @@ fn crowded() -> FixtureSpec {
         "Forty projects of wildly varying size, for a busy floor.",
         CROWDED_SEED,
     )
+    .starter_items(super::work_items::crowded)
     .cities(cities)
 }
 
@@ -217,6 +219,7 @@ fn monorepo() -> FixtureSpec {
         "One vast project: depth caps, file caps, and a huge asset.",
         MONOREPO_SEED,
     )
+    .starter_items(super::work_items::catalogue)
     .city(
         node_city("leviathan")
             .files([deep])
@@ -416,6 +419,7 @@ use the same address and all reach the same database.
         "One project, one shared MongoDB, five agents -- and it really runs.",
         SHOPFRONT_SEED,
     )
+    .starter_items(super::work_items::catalogue)
     .city(
         // `CitySpec::new` rather than `node_city`, which would write its own
         // placeholder `package.json` and `README.md` on top of the real ones
