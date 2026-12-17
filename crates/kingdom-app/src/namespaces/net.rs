@@ -1056,8 +1056,14 @@ pub async fn run_relay(bind: &str, target: &str) {
         };
         let target = target.clone();
         tokio::spawn(async move {
-            let Ok(mut outbound) = tokio::net::TcpStream::connect(&target).await else {
-                return;
+            let mut outbound = match tokio::net::TcpStream::connect(&target).await {
+                Ok(outbound) => outbound,
+                Err(e) => {
+                    // Closing the client with no word reads, at the far end, as
+                    // a protocol error; say here which address was dead.
+                    eprintln!("relay -> {target}: {e}");
+                    return;
+                }
             };
             let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
         });
@@ -1117,6 +1123,24 @@ pub async fn open_wells(plan: &PlanId, services: &[(String, u16)]) -> Vec<String
         )
     };
 
+    // A well aimed at an address no service has any more is a dead relay: under
+    // the wslc runtime a service's address is a host tunnel whose port changes
+    // whenever the tunnel is rebuilt, and the old relay accepts every
+    // connection only to close it (`SSLRequest: 0x00`, WO-193). Stop it and
+    // free the port, so the loop below aims a new relay at the live address.
+    let stale = stale_wells(&standing, services);
+    if !stale.is_empty() {
+        let mut registry = lock();
+        if let Some(namespace) = registry.get_mut(plan) {
+            for port in &stale {
+                if let Some(well) = namespace.wells.remove(port) {
+                    kill(well.pid);
+                }
+            }
+        }
+        standing.retain(|(port, _)| !stale.contains(port));
+    }
+
     for (target, port) in services {
         // Already relayed -- either this very container, in which case there is
         // nothing to do, or a *different* one holding the port. Both are the
@@ -1156,6 +1180,20 @@ pub async fn open_wells(plan: &PlanId, services: &[(String, u16)]) -> Vec<String
     open.sort();
     open.dedup();
     open
+}
+
+/// The ports of the wells in `standing` whose target is no longer the address
+/// of any service in `services`, and so need a new relay.
+///
+/// A port held by a target that *is* still live stays, even when another
+/// service also wants that port: that is two real databases on one port, and
+/// the second keeps its container address (see [`open_wells`]).
+fn stale_wells(standing: &[(u16, String)], services: &[(String, u16)]) -> Vec<u16> {
+    standing
+        .iter()
+        .filter(|(_, target)| !services.iter().any(|(live, _)| live == target))
+        .map(|(port, _)| *port)
+        .collect()
 }
 
 /// Which shared services are answering on this plan's own loopback, by the
@@ -1744,5 +1782,90 @@ mod tests {
             "binding the King's own loopback is the one outcome worth refusing"
         );
         assert!(wells_of(&plan).is_empty());
+    }
+
+    #[test]
+    fn only_a_well_whose_target_is_gone_is_stale() {
+        let standing = vec![
+            (5432, "192.168.1.175:40773".to_string()),
+            (6379, "172.31.4.11:6379".to_string()),
+        ];
+        // The tunnel to 5432 moved; redis is unchanged.
+        let services = vec![
+            ("192.168.1.175:45375".to_string(), 5432),
+            ("172.31.4.11:6379".to_string(), 6379),
+        ];
+        assert_eq!(stale_wells(&standing, &services), vec![5432]);
+
+        // A second, live service wanting a held port does not unseat the first.
+        let services = vec![
+            ("192.168.1.175:40773".to_string(), 5432),
+            ("172.31.9.10:5432".to_string(), 5432),
+        ];
+        assert!(stale_wells(&standing[..1], &services).is_empty());
+    }
+
+    /// A well whose tunnel has moved is replaced, not kept pointing at the dead
+    /// address.
+    ///
+    /// Under the wslc runtime a service's address is a host tunnel on a random
+    /// port, and that port changes whenever the tunnel is rebuilt (a server
+    /// restart, a service raised again). A relay left on `127.0.0.1:5432` aimed
+    /// at the old port accepts every connection and closes it at once -- which
+    /// Postgres clients report as `unexpected response from SSLRequest: 0x00`
+    /// (WO-193). The stale relay must go, and the plan must stop being told its
+    /// loopback reaches the old address.
+    #[tokio::test]
+    async fn a_well_whose_tunnel_moved_is_not_kept_on_the_dead_address() {
+        let plan = PlanId::new("plan-whose-tunnel-moved");
+        // Stands in for the old relay, so the test can see whether it was
+        // stopped without signalling anything it does not own.
+        let mut old_relay = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep should be spawnable");
+        let mut wells = HashMap::new();
+        wells.insert(
+            5432,
+            Well {
+                pid: old_relay.id(),
+                target: "192.168.1.175:40773".to_string(),
+            },
+        );
+        namespaces().lock().unwrap().insert(
+            plan.clone(),
+            Namespace {
+                // No such holder: the new relay cannot be spawned here, which
+                // keeps the test free of a kernel namespace.
+                holder: u32::MAX,
+                slirp: u32::MAX,
+                api_socket: PathBuf::from("/run/nowhere.sock"),
+                forwards: HashMap::new(),
+                cdp_ports: HashMap::new(),
+                wells,
+                workdir: None,
+                scratch: None,
+            },
+        );
+
+        let opened = open_wells(&plan, &[("192.168.1.175:45375".to_string(), 5432)]).await;
+
+        let mut stopped = false;
+        for _ in 0..20 {
+            if matches!(old_relay.try_wait(), Ok(Some(_))) {
+                stopped = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = old_relay.kill();
+        let _ = old_relay.wait();
+        namespaces().lock().unwrap().remove(&plan);
+
+        assert!(
+            !opened.contains(&"192.168.1.175:40773".to_string()),
+            "the dead tunnel is still reported as the plan's loopback: {opened:?}"
+        );
+        assert!(stopped, "the relay to the dead tunnel was left running");
     }
 }
