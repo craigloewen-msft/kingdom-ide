@@ -285,7 +285,7 @@ pub(crate) fn ticking_clock() -> RwSignal<i64> {
     now
 }
 
-fn clock() -> i64 {
+pub(crate) fn clock() -> i64 {
     #[cfg(feature = "hydrate")]
     {
         js_sys::Date::now() as i64

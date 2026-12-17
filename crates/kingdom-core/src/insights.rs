@@ -189,7 +189,26 @@ pub fn compute(
     days: i64,
     filter: &Filter,
 ) -> Insights {
-    let from = now.0 - days * DAY_MS;
+    compute_between(
+        items,
+        tools,
+        Timestamp(now.0 - days * DAY_MS),
+        now,
+        days,
+        filter,
+    )
+}
+
+/// Measures the items active between `start` and `now`, both inclusive.
+pub fn compute_between(
+    items: &[WorkItem],
+    tools: &[ToolUse],
+    start: Timestamp,
+    now: Timestamp,
+    days: i64,
+    filter: &Filter,
+) -> Insights {
+    let from = start.0;
     let mut projects: Vec<String> = items.iter().map(|i| i.project.to_string()).collect();
     projects.sort();
     projects.dedup();
@@ -232,6 +251,7 @@ pub fn compute(
         .iter()
         .filter(|t| ids.contains(&t.item.as_str()))
         .filter(|t| filter.model.as_deref().is_none_or(|m| t.model == m))
+        .filter(|t| t.at.is_none_or(|a| a.0 >= from && a.0 <= now.0))
         .collect();
 
     let spend = spend(&touched, filter.model.as_deref());
@@ -250,7 +270,7 @@ pub fn compute(
         spend,
         time: time(&mine),
         tools: tool_rows(&touched, &tools),
-        stops: stops(&mine, from),
+        stops: stops(&mine, from, now),
     }
 }
 
@@ -604,11 +624,11 @@ fn tool_rows(items: &[&WorkItem], tools: &[&ToolUse]) -> Vec<ToolRow> {
     rows
 }
 
-fn stops(items: &[&WorkItem], from: i64) -> Vec<Row> {
+fn stops(items: &[&WorkItem], from: i64, now: Timestamp) -> Vec<Row> {
     let mut t = Tally::default();
     for item in items {
         for e in &item.trail {
-            if e.kind != TrailKind::Stopped || e.at.is_some_and(|a| a.0 < from) {
+            if e.kind != TrailKind::Stopped || e.at.is_some_and(|a| a.0 < from || a.0 > now.0) {
                 continue;
             }
             match e.stop {
@@ -882,5 +902,13 @@ mod tests {
         assert_eq!(m.tools[0].est_tokens, 200);
         assert_eq!(m.tools[1].est_tokens, 1000);
         assert_eq!(m.tools[0].by_project, vec![("web".to_string(), 3)]);
+
+        let late = ToolUse {
+            at: Some(Timestamp(NOW.0 + 1)),
+            ..call("grep", None, 0, false)
+        };
+        let i = item(1, "web", Pipeline::bug_fix());
+        let m = compute_between(&[i], &[late], Timestamp(0), NOW, 30, &Filter::default());
+        assert!(m.tools.is_empty(), "a call after the range is left out");
     }
 }

@@ -81,9 +81,9 @@ const TABS: [(Tab, &str); 4] = [
     (Tab::Tools, "Actions"),
 ];
 
-/// The dashboard, for `days` back; its own project and model filters.
+/// The dashboard, over `range`; its own project and model filters.
 #[component]
-pub fn Dashboard(days: ReadSignal<i64>) -> impl IntoView {
+pub fn Dashboard(range: Memo<kingdom_core::range::DateRange>) -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let (project, set_project) = signal(String::new());
     let (model, set_model) = signal(String::new());
@@ -97,8 +97,12 @@ pub fn Dashboard(days: ReadSignal<i64>) -> impl IntoView {
             Some(picked)
         };
         let model = Some(model.get()).filter(|m| !m.is_empty());
-        let days = days.get();
-        async move { crate::factory_api::factory_insights(project, model, days).await }
+        let r = range.get();
+        let (from, to) = (
+            kingdom_core::range::iso(r.from),
+            kingdom_core::range::iso(r.to),
+        );
+        async move { crate::factory_api::factory_insights(project, model, from, to).await }
     });
     let picker = move |label: &'static str,
                        options: Vec<String>,

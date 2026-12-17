@@ -36,16 +36,44 @@ fn usd(x: Option<f64>) -> String {
         .unwrap_or_else(|| "\u{2014}".to_string())
 }
 
-const WINDOWS: [i64; 3] = [7, 30, 90];
+/// Today's day number, from the browser's clock.
+fn today() -> i64 {
+    kingdom_core::range::day_of(kingdom_core::Timestamp(super::items::clock()))
+}
 
 #[component]
 pub fn MetricsPage() -> impl IntoView {
+    use kingdom_core::range::{iso, parse_iso, DateRange};
     let state = expect_context::<KingdomState>();
-    let (days, set_days) = signal(30_i64);
+    let query = leptos_router::hooks::use_query_map();
+    let navigate = leptos_router::hooks::use_navigate();
+    // The range lives in the address, so a reload or a shared link keeps it.
+    let range = Memo::new(move |_| {
+        let q = query.get();
+        let today = today();
+        match (
+            q.get("from").and_then(|s| parse_iso(&s)),
+            q.get("to").and_then(|s| parse_iso(&s)),
+        ) {
+            (Some(from), Some(to)) => DateRange { from, to }.clamp(today),
+            _ => DateRange::last(30, today),
+        }
+    });
+    let set_range = Callback::new(move |r: DateRange| {
+        let r = r.clamp(today());
+        navigate(
+            &format!("?from={}&to={}", iso(r.from), iso(r.to)),
+            leptos_router::NavigateOptions {
+                replace: true,
+                scroll: false,
+                ..Default::default()
+            },
+        );
+    });
     let metrics = LocalResource::new(move || {
         let project = state.project.get().to_query();
-        let days = days.get();
-        async move { crate::factory_api::factory_metrics(project, days).await }
+        let r = range.get();
+        async move { crate::factory_api::factory_metrics(project, iso(r.from), iso(r.to)).await }
     });
 
     let body = move || match metrics.get() {
@@ -65,24 +93,11 @@ pub fn MetricsPage() -> impl IntoView {
                          orders themselves; open any row for the orders behind it."
                     </p>
                 </div>
-                <div class="actions seg">
-                    {WINDOWS
-                        .iter()
-                        .map(|&d| {
-                            view! {
-                                <button
-                                    class="btn sm"
-                                    class:on=move || days.get() == d
-                                    on:click=move |_| set_days.set(d)
-                                >
-                                    {format!("{d} days")}
-                                </button>
-                            }
-                        })
-                        .collect_view()}
+                <div class="actions">
+                    <RangePicker range=range set_range=set_range/>
                 </div>
             </div>
-            <super::dashboard::Dashboard days=days/>
+            <super::dashboard::Dashboard range=range/>
             <h2 class="section">"Flow and quality"</h2>
             {body}
         </div>
@@ -434,5 +449,94 @@ mod tests {
         assert_eq!(span(Some(200 * 60_000)), "3h 20m");
         assert_eq!(span(Some((52 * 60 + 5) * 60_000)), "2d 4h");
         assert_eq!(span(None), "\u{2014}");
+    }
+}
+
+/// The range control: a button naming the range, arrows that step it by its
+/// own length, and a panel of presets and a custom from/to.
+#[component]
+fn RangePicker(
+    range: Memo<kingdom_core::range::DateRange>,
+    set_range: Callback<kingdom_core::range::DateRange>,
+) -> impl IntoView {
+    use kingdom_core::range::{iso, parse_iso, presets, DateRange};
+    let (open, set_open) = signal(false);
+    let (from, set_from) = signal(String::new());
+    let (to, set_to) = signal(String::new());
+    let show = move |_| {
+        let r = range.get_untracked();
+        set_from.set(iso(r.from));
+        set_to.set(iso(r.to));
+        set_open.update(|o| *o = !*o);
+    };
+    let custom = move || match (parse_iso(&from.get()), parse_iso(&to.get())) {
+        (Some(f), Some(t)) if f <= t => Some(DateRange { from: f, to: t }),
+        _ => None,
+    };
+    let apply = move |_| {
+        if let Some(r) = custom() {
+            set_range.run(r);
+            set_open.set(false);
+        }
+    };
+    let today_iso = move || iso(today());
+    let escape = window_event_listener(leptos::ev::keydown, move |e| {
+        if e.key() == "Escape" {
+            set_open.set(false);
+        }
+    });
+    on_cleanup(move || escape.remove());
+    view! {
+        <div class="range-picker">
+            <button class="btn sm" title="Earlier" aria-label="Earlier"
+                on:click=move |_| set_range.run(range.get_untracked().shift(-1))>"\u{2039}"</button>
+            <button class="btn sm range-trigger" aria-haspopup="dialog" aria-expanded=move || open.get().to_string() on:click=show>
+                {move || {
+                    let r = range.get();
+                    let name = presets(today())
+                        .into_iter()
+                        .find(|(_, p)| *p == r)
+                        .map(|(n, _)| n.to_string());
+                    format!("{} \u{00b7} {}", r.describe(), name.unwrap_or_else(|| format!("{} days", r.days())))
+                }}
+            </button>
+            <button class="btn sm" title="Later" aria-label="Later"
+                disabled=move || { range.get().to >= today() }
+                on:click=move |_| set_range.run(range.get_untracked().shift(1))>"\u{203a}"</button>
+            <Show when=move || open.get()>
+                <div class="range-scrim" on:click=move |_| set_open.set(false)></div>
+                <div class="range-panel" role="dialog" aria-label="Pick a date range">
+                    <div class="range-presets">
+                        {presets(today())
+                            .into_iter()
+                            .map(|(name, r)| view! {
+                                <button class="btn sm" class:on=move || range.get() == r
+                                    on:click=move |_| { set_range.run(r); set_open.set(false); }>{name}</button>
+                            })
+                            .collect_view()}
+                    </div>
+                    <div class="range-custom">
+                        <label>"From"
+                            <input type="date" prop:value=from max=move || to.get()
+                                on:input=move |e| set_from.set(event_target_value(&e))/>
+                        </label>
+                        <label>"To"
+                            <input type="date" prop:value=to min=move || from.get() max=today_iso
+                                on:input=move |e| set_to.set(event_target_value(&e))/>
+                        </label>
+                        <p class="muted small">{move || match custom() {
+                            Some(r) if r.days() > kingdom_core::range::MAX_DAYS =>
+                                format!("{} days; the last 365 will be measured.", r.days()),
+                            Some(r) => format!("{} days", r.days()),
+                            None => "Pick a start on or before the end.".to_string(),
+                        }}</p>
+                        <div class="range-actions">
+                            <button class="btn sm" on:click=move |_| set_open.set(false)>"Cancel"</button>
+                            <button class="btn sm on" disabled=move || custom().is_none() on:click=apply>"Apply"</button>
+                        </div>
+                    </div>
+                </div>
+            </Show>
+        </div>
     }
 }

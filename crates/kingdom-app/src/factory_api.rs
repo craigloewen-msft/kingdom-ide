@@ -540,11 +540,28 @@ pub struct Recipe {
     pub remits: Vec<(String, String)>,
 }
 
-/// How the factory is doing over the last `days`, for one project or all.
+/// Reads a "YYYY-MM-DD" pair into a range, put right against today.
+#[cfg(feature = "ssr")]
+fn date_range(
+    from: &str,
+    to: &str,
+    now: kingdom_core::Timestamp,
+) -> Result<kingdom_core::range::DateRange, ServerFnError> {
+    use kingdom_core::range::{day_of, parse_iso, DateRange};
+    let read = |s: &str| parse_iso(s).ok_or_else(|| fail(format!("\"{s}\" is not a date.")));
+    Ok(DateRange {
+        from: read(from)?,
+        to: read(to)?,
+    }
+    .clamp(day_of(now)))
+}
+
+/// How the factory is doing over a range of days, for one project or all.
 #[server(FactoryMetrics, "/api")]
 pub async fn factory_metrics(
     project: String,
-    days: i64,
+    from: String,
+    to: String,
 ) -> Result<kingdom_core::Metrics, ServerFnError> {
     let project = kingdom_core::ProjectFilter::from_query(&project);
     let items: Vec<WorkItem> = crate::api::lock()?
@@ -554,10 +571,12 @@ pub async fn factory_metrics(
         .cloned()
         .collect();
     let now = kingdom_core::Timestamp::now().ok_or_else(|| fail("The clock is unreadable."))?;
-    Ok(kingdom_core::metrics::compute(
+    let range = date_range(&from, &to, now)?;
+    Ok(kingdom_core::metrics::compute_between(
         &items,
-        now,
-        days.clamp(1, 365),
+        range.start(),
+        range.end(now),
+        range.days(),
     ))
 }
 
@@ -567,7 +586,8 @@ pub async fn factory_metrics(
 pub async fn factory_insights(
     project: Option<String>,
     model: Option<String>,
-    days: i64,
+    from: String,
+    to: String,
 ) -> Result<kingdom_core::insights::Insights, ServerFnError> {
     use kingdom_core::insights::{Filter, ToolUse};
     use kingdom_core::{Entry, ToolOutcome};
@@ -598,11 +618,13 @@ pub async fn factory_insights(
         }
     }
     let now = kingdom_core::Timestamp::now().ok_or_else(|| fail("The clock is unreadable."))?;
-    Ok(kingdom_core::insights::compute(
+    let range = date_range(&from, &to, now)?;
+    Ok(kingdom_core::insights::compute_between(
         &k.items,
         &tools,
-        now,
-        days.clamp(1, 365),
+        range.start(),
+        range.end(now),
+        range.days(),
         &Filter { project, model },
     ))
 }

@@ -150,7 +150,13 @@ pub struct ChartDay {
 
 /// Measures the items that finished within `days` of `now`.
 pub fn compute(items: &[WorkItem], now: Timestamp, days: i64) -> Metrics {
-    let from = now.0 - days * DAY_MS;
+    compute_between(items, Timestamp(now.0 - days * DAY_MS), now, days)
+}
+
+/// Measures the items that finished between `start` and `now`, both
+/// inclusive; `days` is how many calendar days the per-day charts show.
+pub fn compute_between(items: &[WorkItem], start: Timestamp, now: Timestamp, days: i64) -> Metrics {
+    let from = start.0;
     let finished: Vec<&WorkItem> = items
         .iter()
         .filter(|i| i.finished().is_some_and(|t| t.0 >= from && t.0 <= now.0))
@@ -199,7 +205,7 @@ pub fn compute(items: &[WorkItem], now: Timestamp, days: i64) -> Metrics {
         quality,
         cost,
         stream: stream(&finished),
-        lines: lines(&finished, items, from),
+        lines: lines(&finished, items, from, now),
         models: models(&finished),
         chart: chart(items, now, days),
     }
@@ -400,7 +406,7 @@ fn step_of(phase: &Phase, item: &WorkItem) -> (u8, String, String) {
     }
 }
 
-fn lines(finished: &[&WorkItem], all: &[WorkItem], from: i64) -> Vec<LineRow> {
+fn lines(finished: &[&WorkItem], all: &[WorkItem], from: i64, now: Timestamp) -> Vec<LineRow> {
     let mut ids: Vec<&str> = Vec::new();
     for i in all {
         if !ids.contains(&i.line.id.as_str()) {
@@ -436,13 +442,16 @@ fn lines(finished: &[&WorkItem], all: &[WorkItem], from: i64) -> Vec<LineRow> {
                 escapes: all
                     .iter()
                     .filter(|i| i.line.id == id)
-                    .filter(|i| escaped_within(i, from, Timestamp(i64::MAX)))
+                    .filter(|i| escaped_within(i, from, now))
                     .count(),
                 stops: all
                     .iter()
                     .filter(|i| i.line.id == id)
                     .flat_map(|i| &i.trail)
-                    .filter(|t| t.kind == TrailKind::Stopped && t.at.is_none_or(|a| a.0 >= from))
+                    .filter(|t| {
+                        t.kind == TrailKind::Stopped
+                            && t.at.is_none_or(|a| a.0 >= from && a.0 <= now.0)
+                    })
                     .count(),
                 lead_p50: percentile(&leads, 50),
             }
@@ -669,6 +678,34 @@ mod tests {
         assert_eq!((api.kind.as_str(), api.usd), ("project", Some(4.0)));
         let web = m.cost.by_area.iter().find(|a| a.name == "web").unwrap();
         assert_eq!(web.usd, Some(3.0));
+    }
+
+    #[test]
+    fn a_past_range_is_bounded_at_both_ends() {
+        let (start, end) = (Timestamp(5 * DAY_MS), Timestamp(7 * DAY_MS - 1));
+        // Finishes exactly at the first instant of the range.
+        let mut edge = shipped(1, 5 * DAY_MS, 0, None);
+        edge.finished_at = Some(start);
+        let mut later = shipped(2, 8 * DAY_MS, 1, None);
+        later.outcome = Some(WatchOutcome::Escaped {
+            at: Some(Timestamp(9 * DAY_MS)),
+            signal: "reverted".into(),
+        });
+        later.trail.push(crate::work::TrailEntry {
+            at: Some(Timestamp(9 * DAY_MS)),
+            stage: 0,
+            kind: TrailKind::Stopped,
+            note: "late".into(),
+            stop: None,
+        });
+        let m = compute_between(&[edge, later], start, end, 2);
+        assert_eq!(
+            m.flow.shipped + m.flow.done,
+            1,
+            "the first millisecond counts"
+        );
+        assert_eq!(m.quality.escapes, 0);
+        assert!(m.lines.iter().all(|l| l.escapes == 0 && l.stops == 0));
     }
 
     #[test]

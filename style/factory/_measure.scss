@@ -183,3 +183,21 @@
     .tools-table { display: block; overflow-x: auto; }
   }
 }
+
+.range-picker {
+  position: relative; display: flex; gap: 4px; align-items: center;
+  .range-trigger { min-width: 16em; }
+  .range-scrim { position: fixed; inset: 0; z-index: 40; }
+  .range-panel {
+    position: absolute; right: 0; top: calc(100% + 6px); z-index: 41;
+    display: flex; gap: 16px; padding: 12px;
+    background: var(--panel, #1b1b1b); border: 1px solid var(--line, #333); border-radius: 8px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, .35);
+  }
+  .range-presets { display: flex; flex-direction: column; gap: 4px; min-width: 9em;
+    .btn { text-align: left; } }
+  .range-custom { display: flex; flex-direction: column; gap: 8px;
+    label { display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
+    input[type=date] { color-scheme: dark; padding: 4px 6px; } }
+  .range-actions { display: flex; justify-content: flex-end; gap: 6px; }
+}
