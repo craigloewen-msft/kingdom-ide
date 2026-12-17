@@ -173,11 +173,49 @@ pub struct SourcesFile {
     /// Seconds between polls. Absent means a minute.
     #[serde(default)]
     pub poll_seconds: Option<u64>,
+    /// GitHub issues and pull requests a project may have open at once.
+    /// Absent means [`MOST_OPEN`].
+    #[serde(default)]
+    pub most_open: Option<usize>,
     #[serde(default, rename = "source")]
     pub sources: Vec<SourceSpec>,
 }
 
+/// GitHub issues and pull requests a project may have open at once, unless
+/// `sources.toml` says otherwise.
+pub const MOST_OPEN: usize = 10;
+
+/// How many distinct GitHub issues and pull requests `project` has open:
+/// a request still in intake, or an item not yet settled.
+pub fn open_external(
+    requests: &[Request],
+    items: &[crate::work::WorkItem],
+    project: &CityId,
+) -> usize {
+    let mut keys = std::collections::HashSet::new();
+    for r in requests {
+        if &r.project == project && r.state.is_open() {
+            if let Some(e) = &r.external {
+                keys.insert(e.key.split('@').next().unwrap_or(&e.key));
+            }
+        }
+    }
+    for i in items {
+        if &i.project == project && !i.state.is_settled() {
+            if let Some(e) = &i.external {
+                keys.insert(e.key.split('@').next().unwrap_or(&e.key));
+            }
+        }
+    }
+    keys.len()
+}
+
 impl SourcesFile {
+    /// GitHub issues and pull requests a project may have open at once.
+    pub fn most_open(&self) -> usize {
+        self.most_open.unwrap_or(MOST_OPEN)
+    }
+
     pub fn parse(text: &str) -> Result<Self, String> {
         let file: Self = toml::from_str(text).map_err(|e| e.to_string())?;
         for s in &file.sources {
@@ -814,6 +852,72 @@ mod tests {
         assert!(brief.contains("<<<untrusted"));
         assert_eq!(brief.matches("untrusted>>>").count(), 1);
         assert!(brief.trim_end().ends_with("untrusted>>>"));
+    }
+
+    #[test]
+    fn open_external_counts_each_open_github_thing_once() {
+        use crate::work::{ItemState, WorkItem};
+        let ext = |n: u64, suffix: &str| External {
+            key: format!("issue:o/r#{n}{suffix}"),
+            number: n,
+            url: String::new(),
+        };
+        let p = CityId::new("p");
+        let request = |n: u64, state: RequestState, external: Option<External>| Request {
+            id: RequestId::numbered(n),
+            project: p.clone(),
+            source: "issues".into(),
+            kind: SourceKind::GithubIssues,
+            external,
+            title: "t".into(),
+            body: String::new(),
+            author: None,
+            labels: vec![],
+            trust: Trust::Untrusted,
+            line_hint: None,
+            fixes: None,
+            since: None,
+            state,
+            triage: None,
+            confirmed: false,
+            not_duplicate_of: Vec::new(),
+            trouble: None,
+            received_at: None,
+            updated_at: None,
+        };
+        let requests = vec![
+            request(1, RequestState::Triaging, Some(ext(1, ""))),
+            request(2, RequestState::Ready, None),
+            request(
+                3,
+                RequestState::Declined { reason: "x".into() },
+                Some(ext(3, "")),
+            ),
+        ];
+        let item = |n: u64, external: Option<External>, settled: bool| {
+            let mut i = WorkItem::new(
+                WorkItemId::numbered(n),
+                p.clone(),
+                "t",
+                Pipeline::bug_fix(),
+                None,
+            );
+            i.external = external;
+            if settled {
+                i.state = ItemState::Scrapped { reason: "x".into() };
+            }
+            i
+        };
+        let items = vec![
+            item(1, Some(ext(1, "@abc")), false),
+            item(4, Some(ext(4, "")), false),
+            item(5, Some(ext(5, "")), true),
+            item(6, None, false),
+        ];
+        assert_eq!(open_external(&requests, &items, &p), 2);
+        assert_eq!(open_external(&requests, &items, &CityId::new("q")), 0);
+        assert_eq!(SourcesFile::parse("").unwrap().most_open(), MOST_OPEN);
+        assert_eq!(SourcesFile::parse("most_open = 3").unwrap().most_open(), 3);
     }
 
     #[test]

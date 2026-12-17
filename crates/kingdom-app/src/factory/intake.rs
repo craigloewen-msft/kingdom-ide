@@ -541,8 +541,17 @@ async fn poll_all() -> Result<usize, String> {
                 }
                 continue;
             }
-            match poll_source(source, id, path).await {
-                Ok(n) => arrived += n,
+            match poll_source(source, id, path, file.most_open()).await {
+                Ok((n, held)) => {
+                    arrived += n;
+                    if held > 0 {
+                        trouble.push(format!(
+                            "{name}: holding {held} new at the limit of {} open; \
+                             more come in as open ones finish.",
+                            file.most_open()
+                        ));
+                    }
+                }
                 Err(e) => trouble.push(format!("{name}: {e}")),
             }
         }
@@ -567,14 +576,23 @@ const MOST_LOOKED_UP: usize = 20;
 /// Brings the factory into line with what GitHub says about the source's
 /// pull requests or issues: [`kingdom_core::sync::reconcile`] decides, this
 /// reads and does. Returns how many requests arrived.
-async fn poll_source(source: &SourceSpec, project: &CityId, path: &Path) -> Result<usize, String> {
+/// Polls one source for one project. Returns how many arrived and how many
+/// new ones were held back because `most_open` were already open.
+async fn poll_source(
+    source: &SourceSpec,
+    project: &CityId,
+    path: &Path,
+    most_open: usize,
+) -> Result<(usize, usize), String> {
     let (listed, key) = match source.kind {
         SourceKind::GithubIssues => (github::issues(path, &source.labels).await?, "issue"),
         SourceKind::ReviewRequests => (github::review_requests(path, true).await?, "pr"),
         SourceKind::PullRequests => (github::review_requests(path, false).await?, "pr"),
-        SourceKind::Manual => return Ok(0),
+        SourceKind::Manual => return Ok((0, 0)),
     };
     let (repository, mut listed) = listed;
+    // Oldest first, so a backlog held at the limit drains in order.
+    listed.sort_by_key(|l| l.number);
     let pull = key == "pr";
     let prefix = format!("{key}:{repository}#");
 
@@ -595,6 +613,7 @@ async fn poll_source(source: &SourceSpec, project: &CityId, path: &Path) -> Resu
         String::new()
     };
     let mut arrived = 0;
+    let mut held = 0;
     for mut l in listed {
         let base = format!("{prefix}{}", l.number);
         // The listing's reviews do not say which commit each was of; the
@@ -663,11 +682,28 @@ async fn poll_source(source: &SourceSpec, project: &CityId, path: &Path) -> Resu
         else {
             continue;
         };
+        if takes_in(&action) && !may_take_in(project, most_open) {
+            held += 1;
+            continue;
+        }
         arrived += usize::from(apply_sync(
             source, project, &base, l, &remote, local, action,
         )?);
     }
-    Ok(arrived)
+    Ok((arrived, held))
+}
+
+/// Whether `action` opens new work, and so counts against the limit.
+fn takes_in(action: &kingdom_core::sync::Sync) -> bool {
+    use kingdom_core::sync::Sync;
+    matches!(action, Sync::Create | Sync::Reopen | Sync::Rereview { .. })
+}
+
+/// Whether `project` has room for another GitHub issue or pull request.
+fn may_take_in(project: &CityId, most_open: usize) -> bool {
+    lock()
+        .map(|k| kingdom_core::intake::open_external(&k.requests, &k.items, project) < most_open)
+        .unwrap_or(false)
 }
 
 /// The numbers of pull requests or issues under `prefix` the factory still
@@ -1453,6 +1489,19 @@ fn backfill_accepted(project: &CityId, base: &str) -> Result<(), String> {
 #[cfg(test)]
 mod pr_tests {
     use super::latest_mark;
+
+    /// Only what opens new work waits for room under the limit; closing and
+    /// marking still follow GitHub, which is what frees room.
+    #[test]
+    fn only_new_work_counts_against_the_open_limit() {
+        use kingdom_core::sync::Sync;
+        assert!(super::takes_in(&Sync::Create));
+        assert!(super::takes_in(&Sync::Reopen));
+        assert!(super::takes_in(&Sync::Rereview { since: "h".into() }));
+        assert!(!super::takes_in(&Sync::Close { note: "x" }));
+        assert!(!super::takes_in(&Sync::Remark));
+        assert!(!super::takes_in(&Sync::CreateReviewed));
+    }
 
     /// WO-171: a request set aside is watched under the pull request's own
     /// key, whichever re-review or reopening it arrived as.
