@@ -6,7 +6,7 @@
 //! something.
 
 use crate::app::KingdomState;
-use kingdom_core::{Attention, CityId, ItemState, Plan, PlanStatus, WorkItem};
+use kingdom_core::{Attention, CityId, ItemState, Plan, PlanStatus, ProjectFilter, WorkItem};
 use leptos::prelude::*;
 use leptos_router::components::Outlet;
 use leptos_router::hooks::{use_location, use_navigate, use_query_map};
@@ -80,11 +80,15 @@ const MEASURE: &[NavLink] = &[
 
 /// `path` with the current project filter carried along, so moving between
 /// screens never drops it.
-pub fn project_href(path: &str, project: Option<&CityId>) -> String {
-    match project {
-        Some(p) if path.contains('?') => format!("{path}&project={p}"),
-        Some(p) => format!("{path}?project={p}"),
-        None => path.to_string(),
+pub fn project_href(path: &str, project: &ProjectFilter) -> String {
+    if project.is_all() {
+        return path.to_string();
+    }
+    let p = project.to_query();
+    if path.contains('?') {
+        format!("{path}&project={p}")
+    } else {
+        format!("{path}?project={p}")
     }
 }
 
@@ -107,12 +111,12 @@ pub(crate) struct Tally {
 pub(crate) fn tally(
     items: &[WorkItem],
     plans: &[Plan],
-    project: Option<&CityId>,
+    project: &ProjectFilter,
     attention_of: impl Fn(&Plan) -> Option<Attention>,
 ) -> Tally {
     let mut tally = Tally::default();
     for item in items {
-        if project.is_some_and(|c| &item.project != c) {
+        if !project.includes(&item.project) {
             continue;
         }
         match item.state {
@@ -127,7 +131,7 @@ pub(crate) fn tally(
         .iter()
         .filter(|p| !p.is_subagent() && p.managed_by.is_none())
     {
-        if project.is_some_and(|c| &plan.city != c) {
+        if !project.includes(&plan.city) {
             continue;
         }
         let attention = attention_of(plan);
@@ -153,10 +157,16 @@ pub fn Shell() -> impl IntoView {
     // carry no query at all, and following one must not silently widen the
     // view to every project. "All projects" is chosen from the select, which
     // writes the state itself.
-    Effect::new(move |_| {
-        if let Some(p) = query.with(|q| q.get("project")).filter(|p| !p.is_empty()) {
-            state.set_project(Some(CityId::new(p)));
+    // Applied only when the query itself changes, so a rerun with a stale
+    // query cannot undo a choice made in the chooser before navigation lands.
+    Effect::new(move |last: Option<Option<String>>| {
+        let p = query.with(|q| q.get("project")).filter(|p| !p.is_empty());
+        if last.as_ref() != Some(&p) {
+            if let Some(p) = &p {
+                state.set_project(ProjectFilter::from_query(p));
+            }
         }
+        p
     });
 
     super::items::watch_items(state);
@@ -166,7 +176,7 @@ pub fn Shell() -> impl IntoView {
         state.items.with(|items| {
             state
                 .kingdom
-                .with(|k| tally(items, &k.plans, project.as_ref(), |p| state.attention_of(p)))
+                .with(|k| tally(items, &k.plans, &project, |p| state.attention_of(p)))
         })
     });
 
@@ -181,13 +191,26 @@ pub fn Shell() -> impl IntoView {
 
     let choose_project = {
         let navigate = navigate.clone();
-        move |ev: leptos::ev::Event| {
-            let value = event_target_value(&ev);
-            let project = (!value.is_empty()).then(|| CityId::new(value));
+        move |project: ProjectFilter| {
             let path = location.pathname.get_untracked();
             state.set_project(project.clone());
             state.remember_project();
-            navigate(&project_href(&path, project.as_ref()), Default::default());
+            navigate(&project_href(&path, &project), Default::default());
+        }
+    };
+    let (chooser_open, set_chooser_open) = signal(false);
+    let chooser_label = move || {
+        let filter = state.project.get();
+        match filter.0.len() {
+            0 => "All projects".to_string(),
+            1 => {
+                let id = filter.single().cloned().unwrap_or_else(|| CityId::new(""));
+                state
+                    .kingdom
+                    .with(|k| k.city(&id).map(|c| c.name.clone()))
+                    .unwrap_or_else(|| id.to_string())
+            }
+            n => format!("{n} projects"),
         }
     };
 
@@ -225,7 +248,7 @@ pub fn Shell() -> impl IntoView {
                         let project = state.project.get();
                         state
                             .requests
-                            .with(|rs| super::intake::needing_you(rs, project.as_ref()))
+                            .with(|rs| super::intake::needing_you(rs, &project))
                     };
                     match path {
                         "/intake" => Some((asking(), "hot")),
@@ -241,7 +264,7 @@ pub fn Shell() -> impl IntoView {
                 };
                 view! {
                     <a
-                        href=move || project_href(path, state.project.get().as_ref())
+                        href=move || project_href(path, &state.project.get())
                         class:active=active
                     >
                         <span class="ico">{link.icon}</span>
@@ -269,33 +292,93 @@ pub fn Shell() -> impl IntoView {
                 "Factory"
             </div>
             <div class="topbar">
-                <select
+                <div
                     class="project-filter"
-                    title="Show one project, or all of them"
-                    on:change=choose_project
-                    prop:value=move || {
-                        state.project.get().map(|p| p.to_string()).unwrap_or_default()
+                    title="Choose which projects every screen shows"
+                    on:focusout=move |ev| {
+                        use leptos::wasm_bindgen::JsCast;
+                        let inside = ev
+                            .related_target()
+                            .and_then(|t| t.dyn_into::<leptos::web_sys::Node>().ok())
+                            .zip(
+                                ev
+                                    .current_target()
+                                    .and_then(|t| t.dyn_into::<leptos::web_sys::Node>().ok()),
+                            )
+                            .is_some_and(|(to, me)| me.contains(Some(&to)));
+                        if !inside {
+                            set_chooser_open.set(false);
+                        }
+                    }
+                    on:keydown=move |ev| {
+                        if ev.key() == "Escape" {
+                            set_chooser_open.set(false);
+                        }
                     }
                 >
-                    <option value="">"All projects"</option>
-                    {move || {
-                        projects()
-                            .into_iter()
-                            .map(|(id, name)| {
-                                let value = id.to_string();
-                                let selected = {
-                                    let id = id.clone();
-                                    move || state.project.get().as_ref() == Some(&id)
-                                };
-                                view! {
-                                    <option value=value selected=selected>
-                                        {name}
-                                    </option>
+                    <button
+                        class="project-filter-button"
+                        aria-haspopup="true"
+                        aria-expanded=move || chooser_open.get().to_string()
+                        on:click=move |_| set_chooser_open.update(|o| *o = !*o)
+                    >
+                        {chooser_label}
+                        " \u{25BE}"
+                    </button>
+                    <Show when=move || chooser_open.get()>
+                        <div class="project-filter-menu" role="menu">
+                            <div class="project-filter-actions">
+                                <button
+                                    class="small"
+                                    on:click={
+                                        let choose = choose_project.clone();
+                                        move |_| choose(ProjectFilter::all())
+                                    }
+                                >
+                                    "Select all"
+                                </button>
+                            </div>
+                            {
+                                let choose = choose_project.clone();
+                                move || {
+                                    projects()
+                                        .into_iter()
+                                        .map(|(id, name)| {
+                                            let checked = {
+                                                let id = id.clone();
+                                                move || state.project.with(|f| f.includes(&id))
+                                            };
+                                            let choose = choose.clone();
+                                            view! {
+                                                <label class="project-filter-option">
+                                                    <input
+                                                        type="checkbox"
+                                                        prop:checked=checked
+                                                        on:change=move |_| {
+                                                            let mut f = state.project.get_untracked();
+                                                            if f.is_all() {
+                                                                f = state.kingdom.with_untracked(|k| {
+                                                                    ProjectFilter(k.cities.iter().map(|c| c.id.clone()).collect())
+                                                                });
+                                                            }
+                                                            f.toggle(&id);
+                                                            let every = state.kingdom.with_untracked(|k| k.cities.len());
+                                                            if f.0.len() == every {
+                                                                f = ProjectFilter::all();
+                                                            }
+                                                            choose(f)
+                                                        }
+                                                    />
+                                                    {name}
+                                                </label>
+                                            }
+                                        })
+                                        .collect_view()
                                 }
-                            })
-                            .collect_view()
-                    }}
-                </select>
+                            }
+                        </div>
+                    </Show>
+                </div>
                 <div class="spacer"></div>
                 <button
                     class="stat intake-switch"
@@ -330,7 +413,7 @@ pub fn Shell() -> impl IntoView {
                     href=move || {
                         format!(
                             "{}#new-order",
-                            project_href("/floor", state.project.get().as_ref()),
+                            project_href("/floor", &state.project.get()),
                         )
                     }
                 >
@@ -398,7 +481,7 @@ mod tests {
             plan("plan-b", PlanStatus::AwaitingReview),
             plan("plan-c", PlanStatus::Failed),
         ];
-        let t = tally(&[], &plans, None, |_| None);
+        let t = tally(&[], &plans, &kingdom_core::ProjectFilter::all(), |_| None);
         assert_eq!(
             t.awaiting, 0,
             "Quality control shows nothing, yet its badge says {}",
@@ -422,14 +505,17 @@ mod tests {
 
     #[test]
     fn a_link_carries_the_project_filter_only_when_there_is_one() {
-        assert_eq!(project_href("/qc", None), "/qc");
+        assert_eq!(project_href("/qc", &ProjectFilter::all()), "/qc");
         assert_eq!(
-            project_href("/qc", Some(&CityId::new("agora"))),
+            project_href("/qc", &ProjectFilter::from_query("agora")),
             "/qc?project=agora"
         );
         assert_eq!(
-            project_href("/intake?request=RQ-1", Some(&CityId::new("agora"))),
-            "/intake?request=RQ-1&project=agora"
+            project_href(
+                "/intake?request=RQ-1",
+                &ProjectFilter::from_query("forum,agora")
+            ),
+            "/intake?request=RQ-1&project=agora,forum"
         );
     }
 }

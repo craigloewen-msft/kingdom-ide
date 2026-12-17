@@ -315,16 +315,15 @@ pub async fn apply_remedy(
 /// What the machine is carrying: load, slots, who holds what, and how each
 /// line's work is walled off -- the lines of `project` only, if one is named.
 #[server(PlantStatusNow, "/api")]
-pub async fn plant_status(
-    project: Option<String>,
-) -> Result<kingdom_core::PlantStatus, ServerFnError> {
+pub async fn plant_status(project: String) -> Result<kingdom_core::PlantStatus, ServerFnError> {
     use kingdom_core::{LineIsolation, PlantStatus};
+    let project = kingdom_core::ProjectFilter::from_query(&project);
     let (root, projects) = {
         let k = crate::api::lock()?;
         let projects: Vec<(String, std::path::PathBuf)> = k
             .cities
             .iter()
-            .filter(|c| project.as_deref().is_none_or(|p| c.id.as_str() == p))
+            .filter(|c| project.includes(&c.id))
             .map(|c| (c.name.clone(), std::path::Path::new(&k.root).join(&c.path)))
             .collect();
         (k.root.clone(), projects)
@@ -544,13 +543,14 @@ pub struct Recipe {
 /// How the factory is doing over the last `days`, for one project or all.
 #[server(FactoryMetrics, "/api")]
 pub async fn factory_metrics(
-    project: Option<String>,
+    project: String,
     days: i64,
 ) -> Result<kingdom_core::Metrics, ServerFnError> {
+    let project = kingdom_core::ProjectFilter::from_query(&project);
     let items: Vec<WorkItem> = crate::api::lock()?
         .items
         .iter()
-        .filter(|i| project.as_deref().is_none_or(|p| i.project.as_str() == p))
+        .filter(|i| project.includes(&i.project))
         .cloned()
         .collect();
     let now = kingdom_core::Timestamp::now().ok_or_else(|| fail("The clock is unreadable."))?;

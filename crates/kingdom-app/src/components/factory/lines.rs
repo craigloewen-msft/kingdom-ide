@@ -26,6 +26,7 @@ pub(crate) fn chosen_project(
         state
             .project
             .get()
+            .single()
             .map(|p| p.to_string())
             .or_else(|| picked.get())
             .or_else(|| {
@@ -44,7 +45,7 @@ pub(crate) fn ProjectPick(
 ) -> impl IntoView {
     let state = expect_context::<KingdomState>();
     view! {
-        <Show when=move || state.project.with(|p| p.is_none())>
+        <Show when=move || state.project.with(|p| p.single().is_none())>
             <label class="small muted project-pick">
                 "Project "
                 <select on:change=move |ev| set_picked.set(Some(event_target_value(&ev)))>

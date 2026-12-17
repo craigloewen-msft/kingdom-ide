@@ -112,3 +112,29 @@ body.resizing { user-select: none; cursor: col-resize; }
     main { padding: 14px 12px 80px; }
   }
 }
+
+.topbar .project-filter { position: relative; }
+.topbar .project-filter-button {
+  background: var(--bg); color: var(--text);
+  border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px;
+  font: inherit; cursor: pointer; white-space: nowrap;
+}
+.topbar .project-filter-menu {
+  position: absolute; top: calc(100% + 4px); left: 0; z-index: 50;
+  min-width: 220px; max-height: 60vh; overflow-y: auto;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+  padding: 6px; box-shadow: 0 6px 20px rgba(0, 0, 0, .35);
+}
+.topbar .project-filter-actions {
+  display: flex; gap: 6px; padding: 2px 2px 6px;
+  border-bottom: 1px solid var(--line-soft); margin-bottom: 4px;
+}
+.topbar .project-filter-actions button {
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
+  border-radius: 4px; padding: 2px 8px; font: inherit; cursor: pointer;
+}
+.topbar .project-filter-option {
+  display: flex; align-items: center; gap: 8px;
+  padding: 4px 6px; border-radius: 4px; cursor: pointer; white-space: nowrap;
+}
+.topbar .project-filter-option:hover { background: var(--panel-2); }

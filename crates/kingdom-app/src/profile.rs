@@ -389,7 +389,8 @@ pub fn remember_preferences(p: &crate::api::Preferences) -> std::io::Result<()> 
     // `None` is "not said", so a caller that knows nothing of the filter does
     // not clear it; an empty string is "every project".
     if let Some(project) = &p.project {
-        s.project = (!project.is_empty()).then(|| project.clone());
+        s.project =
+            (!project.is_empty() && project != crate::app::ALL_PROJECTS).then(|| project.clone());
     }
     save_settings(&s)
 }
@@ -661,6 +662,22 @@ mod tests {
 
         assert_eq!(preferences(), chosen);
         assert_eq!(last_kingdom(), Some(root.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn several_projects_are_kept_and_every_project_clears_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let _p = Profile::at(dir.path());
+        let mut p = crate::api::Preferences {
+            project: Some("agora,forum".into()),
+            ..Default::default()
+        };
+        remember_preferences(&p).unwrap();
+        assert_eq!(preferences().project.as_deref(), Some("agora,forum"));
+
+        p.project = Some(crate::app::ALL_PROJECTS.into());
+        remember_preferences(&p).unwrap();
+        assert_eq!(preferences().project, None);
     }
 
     #[test]

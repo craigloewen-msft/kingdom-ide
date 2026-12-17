@@ -212,7 +212,7 @@ fn StopCard(item: WorkItem, now: Memo<Option<Timestamp>>) -> impl IntoView {
     let at = stopped_at(&item);
     let href = project_href(
         &format!("/order/{}", item.id),
-        state.project.get_untracked().as_ref(),
+        &state.project.get_untracked(),
     );
     let stage = item
         .stage_kind()

@@ -74,7 +74,7 @@ pub fn Floor() -> impl IntoView {
     // The new-work target follows the filter, so "+ Work order" under a
     // filtered floor files the order in that project without asking again.
     Effect::new(move |_| {
-        if let Some(project) = state.project.get() {
+        if let Some(project) = state.project.get().single().cloned() {
             state.selected.set(Some(project));
         }
     });
@@ -101,7 +101,7 @@ pub fn Floor() -> impl IntoView {
                 .plans
                 .iter()
                 .filter(|p| !p.is_subagent() && p.managed_by.is_none())
-                .filter(|p| project.as_ref().is_none_or(|c| &p.city == c))
+                .filter(|p| project.includes(&p.city))
                 .cloned()
                 .collect();
             plans
@@ -114,7 +114,7 @@ pub fn Floor() -> impl IntoView {
         let project = state.project.get();
         state.requests.with(|rs| {
             rs.iter()
-                .filter(|r| project.as_ref().is_none_or(|p| &r.project == p))
+                .filter(|r| project.includes(&r.project))
                 .cloned()
                 .collect::<Vec<_>>()
         })
@@ -157,7 +157,7 @@ pub fn Floor() -> impl IntoView {
                 .iter()
                 .map(|&(path, label)| {
                     view! {
-                        <a class="small" href=move || project_href(path, state.project.get().as_ref())>
+                        <a class="small" href=move || project_href(path, &state.project.get())>
                             {label}" \u{2192}"
                         </a>
                         " "
@@ -214,7 +214,7 @@ pub fn Floor() -> impl IntoView {
         .collect_view();
 
     let project_name = move || {
-        state.project.get().map(|id| {
+        state.project.get().single().cloned().map(|id| {
             state
                 .kingdom
                 .with(|k| k.city(&id).map(|c| c.name.clone()))
@@ -302,7 +302,7 @@ fn OrderComposer() -> impl IntoView {
         state.kingdom.with(|k| {
             order_target(
                 project.get(),
-                state.project.get(),
+                state.project.get().single().cloned(),
                 remembered,
                 &k.cities.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
             )
@@ -335,7 +335,7 @@ fn OrderComposer() -> impl IntoView {
                         state.error.set(None);
                         let href = project_href(
                             &format!("/intake?request={}", r.id.as_str()),
-                            state.project.get_untracked().as_ref(),
+                            &state.project.get_untracked(),
                         );
                         navigate(&href, Default::default());
                     }
@@ -349,7 +349,7 @@ fn OrderComposer() -> impl IntoView {
                     state.error.set(None);
                     let href = project_href(
                         &format!("/order/{}", item.id),
-                        state.project.get_untracked().as_ref(),
+                        &state.project.get_untracked(),
                     );
                     absorb(state, item);
                     navigate(&href, Default::default());
@@ -485,7 +485,7 @@ fn PlanCard(
     };
     let href = {
         let id = plan.id.clone();
-        move || project_href(&format!("/order/{id}"), state.project.get().as_ref())
+        move || project_href(&format!("/order/{id}"), &state.project.get())
     };
     let edge = match station {
         Station::Design | Station::Build | Station::AgentReview => "running",
@@ -516,12 +516,7 @@ fn RequestCard(request: Request) -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let href = {
         let id = request.id.clone();
-        move || {
-            project_href(
-                &format!("/intake?request={id}"),
-                state.project.get().as_ref(),
-            )
-        }
+        move || project_href(&format!("/intake?request={id}"), &state.project.get())
     };
     let kind = request
         .triage

@@ -6,7 +6,9 @@ use crate::components::factory::{
     PlantPage, QcInbox, QueuePage, Shell,
 };
 use crate::components::{Conversation, PullRequestsView, SharedResourcesView};
-use kingdom_core::{Attention, CityId, Isolation, Kingdom, ModelChoice, Plan, WorkspaceMode};
+use kingdom_core::{
+    Attention, CityId, Isolation, Kingdom, ModelChoice, Plan, ProjectFilter, WorkspaceMode,
+};
 use leptos::prelude::*;
 use leptos_meta::{provide_meta_context, MetaTags, Stylesheet, Title};
 use leptos_router::components::{ParentRoute, Redirect, Route, Router, Routes};
@@ -106,12 +108,12 @@ pub struct KingdomState {
     pub kingdom: RwSignal<Kingdom>,
     /// The city the user has selected, if any. Used as the target for a new prompt.
     pub selected: RwSignal<Option<CityId>>,
-    /// The project filter: `None` shows every project.
+    /// The project filter: empty shows every project.
     ///
     /// Kept in the URL as `?project=` and in the profile -- see
     /// `components::factory::shell`. While it is set it is also the target
     /// for new work, which is why setting it writes [`Self::selected`] too.
-    pub project: RwSignal<Option<CityId>>,
+    pub project: RwSignal<ProjectFilter>,
     /// Current width of the changes rail beside a work order's logbook.
     pub changes_width: RwSignal<f64>,
     /// False shows only live plans; true also shows settled history.
@@ -202,7 +204,7 @@ impl KingdomState {
         Self {
             kingdom: RwSignal::new(Kingdom::unopened()),
             selected: RwSignal::new(None),
-            project: RwSignal::new(None),
+            project: RwSignal::new(ProjectFilter::all()),
             changes_width: RwSignal::new(DEFAULT_CHANGES_WIDTH),
             show_all_plans: RwSignal::new(false),
             loading: RwSignal::new(false),
@@ -302,19 +304,20 @@ impl KingdomState {
                 .and_then(|c| c.effort)
                 .map(|e| e.wire_name().to_string()),
             isolation: Some(self.isolation.get_untracked()),
+            // `*` rather than an empty string: the form encoding a server function
+            // travels in reads an empty string back as "not said".
             project: Some(
-                self.project
-                    .get_untracked()
-                    .map(|p| p.to_string())
-                    .unwrap_or_default(),
+                Some(self.project.get_untracked().to_query())
+                    .filter(|q| !q.is_empty())
+                    .unwrap_or_else(|| ALL_PROJECTS.to_string()),
             ),
         };
         send_preferences(preferences);
     }
 
-    /// Narrows every screen to one project, or widens it back to all of them.
-    pub fn set_project(&self, project: Option<CityId>) {
-        if let Some(p) = &project {
+    /// Narrows every screen to the chosen projects, or widens it back to all.
+    pub fn set_project(&self, project: ProjectFilter) {
+        if let Some(p) = project.single() {
             self.selected.set(Some(p.clone()));
         }
         self.project.set(project);
@@ -448,13 +451,36 @@ fn restore_isolation(mode: RwSignal<Isolation>) {
     let _ = mode;
 }
 
+/// How the preferences say "every project".
+pub(crate) const ALL_PROJECTS: &str = "*";
+
 fn send_preferences(preferences: crate::api::Preferences) {
+    // One save in flight at a time, and only the newest waiting behind it:
+    // two quick choices sent side by side can land out of order and leave
+    // the older one saved.
     #[cfg(feature = "hydrate")]
-    leptos::task::spawn_local(async move {
-        if let Err(e) = crate::api::save_preferences(preferences).await {
-            leptos::logging::warn!("could not remember your choices: {e}");
+    {
+        use std::cell::RefCell;
+        thread_local! {
+            static SAVING: RefCell<(bool, Option<crate::api::Preferences>)> =
+                const { RefCell::new((false, None)) };
         }
-    });
+        let start = SAVING.with(|s| {
+            let mut s = s.borrow_mut();
+            s.1 = Some(preferences);
+            !std::mem::replace(&mut s.0, true)
+        });
+        if start {
+            leptos::task::spawn_local(async move {
+                while let Some(next) = SAVING.with(|s| s.borrow_mut().1.take()) {
+                    if let Err(e) = crate::api::save_preferences(next).await {
+                        leptos::logging::warn!("could not remember your choices: {e}");
+                    }
+                }
+                SAVING.with(|s| s.borrow_mut().0 = false);
+            });
+        }
+    }
 
     #[cfg(not(feature = "hydrate"))]
     let _ = preferences;
@@ -506,9 +532,19 @@ fn restore_preferences(state: KingdomState) {
                 isolation.set(mode);
             }
             // Only when the URL has not already chosen: a deep link wins.
-            if let Some(project) = stored.project.filter(|p| !p.is_empty()) {
-                if state.project.get_untracked().is_none() {
-                    state.set_project(Some(CityId::new(project)));
+            if let Some(project) = stored
+                .project
+                .filter(|p| !p.is_empty() && p != ALL_PROJECTS)
+            {
+                if state.project.get_untracked().is_all() {
+                    let mut filter = ProjectFilter::from_query(&project);
+                    let known: Vec<CityId> = state
+                        .kingdom
+                        .with_untracked(|k| k.cities.iter().map(|c| c.id.clone()).collect());
+                    if !known.is_empty() {
+                        filter.retain_known(&known);
+                    }
+                    state.set_project(filter);
                 }
             }
         });

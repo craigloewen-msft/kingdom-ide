@@ -18,7 +18,7 @@ pub fn QueuePage() -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let status = LocalResource::new(move || {
         state.items.track();
-        async move { crate::factory_api::plant_status(None).await.ok() }
+        async move { crate::factory_api::plant_status(String::new()).await.ok() }
     });
     // A running order sits in the lane of the slot it holds now, which
     // follows what its agent is waiting on: the model, or a tool call.
@@ -204,7 +204,7 @@ fn QueueRow(
     let state = expect_context::<KingdomState>();
     let href = project_href(
         &format!("/order/{}", item.id),
-        state.project.get_untracked().as_ref(),
+        &state.project.get_untracked(),
     );
     let (label, tint) = pill_of(&item.state);
     let at = whereabouts(&item);

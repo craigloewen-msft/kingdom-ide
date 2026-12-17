@@ -89,7 +89,7 @@ pub fn Dashboard(days: ReadSignal<i64>) -> impl IntoView {
     let (model, set_model) = signal(String::new());
     let (tab, set_tab) = signal(Tab::Decisions);
     let data = LocalResource::new(move || {
-        let shell = state.project.get().map(|p| p.to_string());
+        let shell = Some(state.project.get().to_query()).filter(|q| !q.is_empty());
         let picked = project.get();
         let project = if picked.is_empty() {
             shell
@@ -234,10 +234,7 @@ fn contributors(list: &[Contributor], unit: Unit) -> impl IntoView {
     let items = list
         .iter()
         .map(|c| {
-            let href = project_href(
-                &format!("/order/{}", c.id),
-                state.project.get_untracked().as_ref(),
-            );
+            let href = project_href(&format!("/order/{}", c.id), &state.project.get_untracked());
             view! {
                 <li>
                     <a href=href class="mono">{c.id.clone()}</a>

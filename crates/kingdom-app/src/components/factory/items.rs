@@ -202,7 +202,7 @@ pub(crate) fn filtered(state: KingdomState) -> Vec<WorkItem> {
     state.items.with(|items| {
         items
             .iter()
-            .filter(|i| project.as_ref().is_none_or(|p| &i.project == p))
+            .filter(|i| project.includes(&i.project))
             .cloned()
             .collect()
     })
@@ -214,7 +214,7 @@ pub(crate) fn ItemCard(item: WorkItem) -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let href = {
         let id = item.id.clone();
-        move || super::project_href(&format!("/order/{id}"), state.project.get().as_ref())
+        move || super::project_href(&format!("/order/{id}"), &state.project.get())
     };
     let city = state
         .kingdom

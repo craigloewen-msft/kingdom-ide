@@ -43,7 +43,7 @@ pub fn MetricsPage() -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let (days, set_days) = signal(30_i64);
     let metrics = LocalResource::new(move || {
-        let project = state.project.get().map(|p| p.to_string());
+        let project = state.project.get().to_query();
         let days = days.get();
         async move { crate::factory_api::factory_metrics(project, days).await }
     });

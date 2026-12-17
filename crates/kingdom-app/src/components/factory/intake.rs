@@ -7,9 +7,7 @@
 use super::badges::{rail_clock, since};
 use super::project_href;
 use crate::app::KingdomState;
-use kingdom_core::{
-    CityId, IntakeOverview, Request, RequestId, RequestState, Risk, SourceKind, Trust,
-};
+use kingdom_core::{IntakeOverview, Request, RequestId, RequestState, Risk, SourceKind, Trust};
 use leptos::prelude::*;
 use leptos_router::hooks::use_query_map;
 
@@ -65,7 +63,7 @@ pub fn IntakePage() -> impl IntoView {
         let project = state.project.get();
         let mut list: Vec<Request> = state.requests.with(|rs| {
             rs.iter()
-                .filter(|r| project.as_ref().is_none_or(|p| &r.project == p))
+                .filter(|r| project.includes(&r.project))
                 .cloned()
                 .collect()
         });
@@ -517,7 +515,7 @@ fn RequestDetail(request: Request) -> impl IntoView {
             {request.trouble.clone().map(|t| view! { <div class="callout red small">{t}</div> })}
             {dispatched
                 .map(|item| {
-                    let href = project_href(&format!("/order/{item}"), state.project.get_untracked().as_ref());
+                    let href = project_href(&format!("/order/{item}"), &state.project.get_untracked());
                     view! {
                         <div class="callout small">
                             "On the line as "
@@ -674,10 +672,10 @@ fn RequestDetail(request: Request) -> impl IntoView {
 }
 
 /// How many requests are waiting on the user, under the project filter.
-pub(crate) fn needing_you(requests: &[Request], project: Option<&CityId>) -> usize {
+pub(crate) fn needing_you(requests: &[Request], project: &kingdom_core::ProjectFilter) -> usize {
     requests
         .iter()
-        .filter(|r| project.is_none_or(|p| &r.project == p))
+        .filter(|r| project.includes(&r.project))
         .filter(|r| matches!(r.state, RequestState::NeedsYou { .. }))
         .count()
 }

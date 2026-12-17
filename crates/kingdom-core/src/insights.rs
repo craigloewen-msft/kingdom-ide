@@ -40,6 +40,7 @@ pub struct ToolUse {
 /// Which slice to measure. `None` means all.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Filter {
+    /// One project, or several joined by commas.
     pub project: Option<String>,
     pub model: Option<String>,
 }
@@ -201,6 +202,7 @@ pub fn compute(
     models.sort();
     models.dedup();
 
+    let chosen = crate::ProjectFilter::from_query(filter.project.as_deref().unwrap_or(""));
     // Orders in the window and project. Spend and actions are counted
     // per model call, so under a model filter they take that model's share
     // of every order that used it; decisions, time and stops belong to a
@@ -208,12 +210,7 @@ pub fn compute(
     let in_scope: Vec<&WorkItem> = items
         .iter()
         .filter(|i| active_at(i).is_some_and(|t| t >= from && t <= now.0))
-        .filter(|i| {
-            filter
-                .project
-                .as_deref()
-                .is_none_or(|p| i.project.as_str() == p)
-        })
+        .filter(|i| chosen.includes(&i.project))
         .collect();
     let touched: Vec<&WorkItem> = in_scope
         .iter()
@@ -795,6 +792,30 @@ mod tests {
             },
         );
         assert_eq!(web.spend.by_project.len(), 1);
+        let both = compute(
+            &items,
+            &[],
+            NOW,
+            30,
+            &Filter {
+                project: Some("web,api".into()),
+                ..Filter::default()
+            },
+        );
+        let every = compute(&items, &[], NOW, 30, &Filter::default());
+        assert_eq!(both.tokens, every.tokens, "web and api are every project");
+        assert_eq!(both.spend.by_project.len(), 2);
+        let none = compute(
+            &items,
+            &[],
+            NOW,
+            30,
+            &Filter {
+                project: Some("docs,ops".into()),
+                ..Filter::default()
+            },
+        );
+        assert_eq!(none.tokens, 0);
     }
 
     #[test]

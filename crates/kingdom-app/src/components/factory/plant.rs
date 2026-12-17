@@ -44,7 +44,7 @@ pub(crate) fn describe(lease: &Leased) -> String {
 pub fn PlantPage() -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let status = LocalResource::new(move || {
-        let project = state.project.get().map(|p| p.to_string());
+        let project = state.project.get().to_query();
         async move { crate::factory_api::plant_status(project).await }
     });
 
@@ -80,7 +80,7 @@ pub fn PlantPage() -> impl IntoView {
                     </p>
                 </div>
                 <div class="actions">
-                    <a class="btn" href=move || project_href("/resources", state.project.get().as_ref())>
+                    <a class="btn" href=move || project_href("/resources", &state.project.get())>
                         "Shared services →"
                     </a>
                 </div>
