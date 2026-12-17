@@ -11,7 +11,7 @@
 //! would throw away real work. [`merge`] and [`archive`] are the two answers.
 
 use kingdom_core::{Outcome, Workspace, WorkspaceMode};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Folder inside a city where isolated worktrees are cut.
 pub const WORKTREE_DIR: &str = ".kingdom";
@@ -28,6 +28,8 @@ pub enum WorktreeError {
     NotARepo(String),
     #[error("could not run git: {0}")]
     Spawn(String),
+    #[error("could not reclaim Rust build artifacts at {0}: {1}")]
+    BuildArtifacts(PathBuf, std::io::Error),
     /// git's own refusal, passed through untouched -- it is nearly always more
     /// specific than anything this layer could say about it.
     #[error("git refused: {0}")]
@@ -66,6 +68,8 @@ pub async fn prepare(
                 .to_string(),
         ));
     }
+
+    prune_orphaned_plan_targets(city_root).await?;
 
     // Kingdom's own scratch space must not show up as uncommitted work in the
     // repo it is isolating. `info/exclude` rather than `.gitignore`, because the
@@ -145,6 +149,81 @@ pub async fn prepare(
         id: Some(id),
         base,
     })
+}
+
+/// The build directory assigned to a plan, if its stored id is a single path
+/// component. Persisted plans are untrusted enough that a traversal here must
+/// never turn cleanup into a deletion outside the project's `target/plans`.
+fn plan_target(city_root: &Path, workspace: &Workspace) -> Option<PathBuf> {
+    let id = workspace.id.as_deref()?;
+    let mut parts = Path::new(id).components();
+    match (parts.next(), parts.next()) {
+        (Some(Component::Normal(_)), None) => Some(city_root.join("target/plans").join(id)),
+        _ => None,
+    }
+}
+
+async fn remove_plan_target(path: PathBuf) -> Result<(), WorktreeError> {
+    let shown = path.clone();
+    tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    })
+    .await
+    .map_err(|error| {
+        WorktreeError::BuildArtifacts(shown.clone(), std::io::Error::other(error.to_string()))
+    })?
+    .map_err(|error| WorktreeError::BuildArtifacts(shown, error))
+}
+
+async fn reclaim_plan_target(city_root: &Path, workspace: &Workspace) -> Result<(), WorktreeError> {
+    if let Some(path) = plan_target(city_root, workspace) {
+        remove_plan_target(path).await?;
+    }
+    Ok(())
+}
+
+/// Removes plan targets left by worktrees that are already gone. Active plans
+/// keep their matching `<city>/.kingdom/<id>` directory and are untouched.
+async fn prune_orphaned_plan_targets(city_root: &Path) -> Result<usize, WorktreeError> {
+    let root = city_root.to_path_buf();
+    let targets = root.join("target/plans");
+    let shown = targets.clone();
+    tokio::task::spawn_blocking(move || -> std::io::Result<usize> {
+        let entries = match std::fs::read_dir(&targets) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error),
+        };
+
+        let mut removed = 0;
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            if root.join(WORKTREE_DIR).join(entry.file_name()).exists() {
+                continue;
+            }
+            remove_plan_target_sync(entry.path())?;
+            removed += 1;
+        }
+        Ok(removed)
+    })
+    .await
+    .map_err(|error| {
+        WorktreeError::BuildArtifacts(shown.clone(), std::io::Error::other(error.to_string()))
+    })?
+    .map_err(|error| WorktreeError::BuildArtifacts(shown, error))
+}
+
+fn remove_plan_target_sync(path: PathBuf) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// How many `-2`, `-3`, ... suffixes to try before falling back to the uuid.
@@ -430,6 +509,8 @@ pub async fn land(city_root: &Path, workspace: &Workspace) -> Result<Finish, Wor
         ));
     };
 
+    reclaim_plan_target(city_root, workspace).await?;
+
     // Only ever a fast-forward: the plan's branch is now one commit on top of
     // `base`. `--autostash` sets the user's own uncommitted edits aside and
     // puts them back, so an edit elsewhere in a file the plan touched does not
@@ -685,6 +766,11 @@ pub async fn push_fix(
                 .to_string(),
         ));
     }
+
+    // Reclaim before pushing: if cleanup fails, the work stays retryable.
+    // Cleaning after a successful push would turn a retry into a misleading
+    // "nothing to push" result.
+    reclaim_plan_target(city_root, workspace).await?;
 
     let refspec = format!("HEAD:refs/heads/{}", pr.head);
     if let Err(said) = push(&worktree, &target, &refspec).await {
@@ -979,6 +1065,8 @@ pub async fn archive(
         _ => None,
     };
 
+    reclaim_plan_target(city_root, workspace).await?;
+
     git(
         city_root,
         &["worktree", "remove", "--force", &workspace.path],
@@ -1063,6 +1151,8 @@ pub async fn close_review(
         // the branch below can be deleted.
         let _ = git(city_root, &["worktree", "prune"]).await;
     }
+
+    reclaim_plan_target(city_root, workspace).await?;
 
     if let Some(branch) = workspace
         .branch
@@ -1284,6 +1374,70 @@ mod tests {
         git(root, &["add", "."]).await.unwrap();
         git(root, &["commit", "-m", "first"]).await.unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn landing_reclaims_the_plans_build_artifacts() {
+        let dir = repo().await;
+        let root = dir.path();
+        let workspace = prepare(root, &WorkspaceMode::Fresh, "build-something")
+            .await
+            .unwrap();
+        let target = plan_target(root, &workspace).unwrap();
+        std::fs::create_dir_all(target.join("debug")).unwrap();
+        std::fs::write(target.join("debug/output"), "large build output").unwrap();
+
+        std::fs::write(Path::new(&workspace.path).join("answer.txt"), "42").unwrap();
+        git(Path::new(&workspace.path), &["add", "."])
+            .await
+            .unwrap();
+        git(
+            Path::new(&workspace.path),
+            &["commit", "-m", "build something"],
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            merge(root, &workspace, "Build something").await.unwrap(),
+            Finish::Settled(Outcome::Merged { .. })
+        ));
+        assert!(
+            !target.exists(),
+            "a settled plan must not retain its build directory"
+        );
+    }
+
+    #[tokio::test]
+    async fn preparing_a_worktree_prunes_only_orphaned_build_targets() {
+        let dir = repo().await;
+        let root = dir.path();
+        let active = prepare(root, &WorkspaceMode::Fresh, "active")
+            .await
+            .unwrap();
+        let active_target = plan_target(root, &active).unwrap();
+        let orphan_target = root.join("target/plans/orphan");
+        std::fs::create_dir_all(&active_target).unwrap();
+        std::fs::create_dir_all(&orphan_target).unwrap();
+
+        prepare(root, &WorkspaceMode::Fresh, "another")
+            .await
+            .unwrap();
+
+        assert!(active_target.is_dir(), "a live worktree keeps its build");
+        assert!(
+            !orphan_target.exists(),
+            "a target without a worktree must be pruned"
+        );
+    }
+
+    #[test]
+    fn persisted_plan_ids_cannot_escape_the_build_target() {
+        let workspace = Workspace {
+            id: Some("../outside".to_string()),
+            ..Workspace::in_place("/dev/city/.kingdom/a-plan")
+        };
+        assert_eq!(plan_target(Path::new("/dev/city"), &workspace), None);
     }
 
     /// The whole point of the feature: each mode must put the plan somewhere
@@ -1666,6 +1820,8 @@ mod tests {
             .await
             .unwrap();
         let worktree = PathBuf::from(&workspace.path);
+        let target = plan_target(root, &workspace).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
         std::fs::write(worktree.join("folly.rs"), "fn doomed() {}").unwrap();
 
         let patch_path = dir.path().join("archive").join("plan-1.patch");
@@ -1688,6 +1844,7 @@ mod tests {
             !worktree.exists(),
             "reclaiming the checkout is the point of archiving"
         );
+        assert!(!target.exists(), "archiving reclaims the plan's build");
         assert!(pruned, "the plan's branch goes with its worktree");
         assert!(
             !branches(root).await.contains(&branch),
@@ -1993,6 +2150,8 @@ mod tests {
             .await
             .unwrap();
         let worktree = PathBuf::from(&workspace.path);
+        let target = plan_target(root, &workspace).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
         std::fs::write(worktree.join("login.rs"), "fn login() { todo!() }").unwrap();
 
         let patch_path = dir.path().join("archive").join("plan-9.patch");
@@ -2012,6 +2171,7 @@ mod tests {
             .unwrap()
             .contains("todo!()"));
         assert!(!worktree.exists(), "the checkout is gone");
+        assert!(!target.exists(), "closing a review reclaims its build");
         assert!(
             !git(root, &["branch", "--list", "kingdom/pr-7-review"])
                 .await
@@ -2249,6 +2409,8 @@ mod tests {
         let root = dir.path();
         let workspace = prepare(root, &fixing_seven(&sha), "").await.unwrap();
         let worktree = PathBuf::from(&workspace.path);
+        let target = plan_target(root, &workspace).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
         commit(&worktree, "login.rs", "fn login(user: &str) {}").await;
         std::fs::write(worktree.join("tests.rs"), "#[test] fn t() {}").unwrap();
 
@@ -2279,6 +2441,7 @@ mod tests {
             "one plain commit on top of the author's"
         );
         assert!(!worktree.exists(), "a pushed fix's checkout is disposed of");
+        assert!(!target.exists(), "a pushed fix's build is disposed of");
         assert!(!git(root, &["branch", "--list", "kingdom/*"])
             .await
             .unwrap()

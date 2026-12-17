@@ -839,6 +839,9 @@ pub fn child_environment(shop: &Sandbox) -> Vec<(String, String)> {
     }
     if let Some(dir) = plan_cargo_target(shop.root()) {
         out.push(("CARGO_TARGET_DIR".to_string(), dir.display().to_string()));
+        // Incremental output is local to this target directory, cannot be
+        // shared by sccache, and otherwise accounts for most of each plan.
+        out.push(("CARGO_INCREMENTAL".to_string(), "0".to_string()));
         if which("sccache") {
             out.push(("RUSTC_WRAPPER".to_string(), "sccache".to_string()));
         }
@@ -1056,6 +1059,9 @@ mod tests {
                 .map(|(_, value)| Path::new(value));
             let expected = dir.path().join("target").join("plans").join(id);
             assert_eq!(target, Some(expected.as_path()));
+            assert!(env
+                .iter()
+                .any(|(key, value)| key == "CARGO_INCREMENTAL" && value == "0"));
         }
     }
 
