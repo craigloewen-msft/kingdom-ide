@@ -274,32 +274,68 @@ fn state_pill(s: &RequestState) -> AnyView {
     }
 }
 
-/// How many sources there are, and how many are in trouble -- all the
-/// intake page says about them; the cards live on `/intake/sources`.
-pub(crate) fn source_summary(o: &IntakeOverview) -> (usize, usize) {
-    let troubled = o
-        .sources
+/// Every live problem with the sources, as (where, full message): the
+/// sources file's own trouble first, then each enabled source's.
+pub(crate) fn source_problems(o: &IntakeOverview) -> Vec<(String, String)> {
+    o.trouble
         .iter()
-        .filter(|s| s.enabled && s.trouble.is_some())
-        .count()
-        + usize::from(o.trouble.is_some());
-    (o.sources.len(), troubled)
+        .map(|t| (o.file.clone(), t.clone()))
+        .chain(
+            o.sources
+                .iter()
+                .filter(|s| s.enabled)
+                .filter_map(|s| s.trouble.as_ref().map(|t| (s.name.clone(), t.clone()))),
+        )
+        .collect()
+}
+
+/// The first non-blank line of a message, for a one-line headline.
+pub(crate) fn headline(message: &str) -> &str {
+    message
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
 }
 
 #[component]
 fn SourcesLink(overview: IntakeOverview) -> impl IntoView {
-    let (count, troubled) = source_summary(&overview);
-    let text = if troubled > 0 {
-        format!("{troubled} source problem(s) \u{2014} see sources \u{2192}")
-    } else {
-        format!("{count} source(s) \u{2192}")
-    };
-    let class = if troubled > 0 {
-        "callout red small"
-    } else {
-        "faint small"
-    };
-    view! { <div class=class><a href="/intake/sources">{text}</a></div> }
+    let problems = source_problems(&overview);
+    if problems.is_empty() {
+        let text = format!("{} source(s) \u{2192}", overview.sources.len());
+        return view! { <div class="faint small"><a href="/intake/sources">{text}</a></div> }
+            .into_any();
+    }
+    let open = RwSignal::new(false);
+    let (who, what) = &problems[0];
+    let first = format!("{who}: {}", headline(what));
+    let more = (problems.len() > 1).then(|| format!("and {} more", problems.len() - 1));
+    let details = problems
+        .into_iter()
+        .map(|(who, what)| {
+            view! {
+                <li><strong>{who}</strong><pre class="source-problem-message">{what}</pre></li>
+            }
+        })
+        .collect_view();
+    view! {
+        <div class="callout red small source-problems">
+            <div class="source-problems-line">
+                <span class="source-problems-first" title=first.clone()>"\u{26a0} "{first.clone()}</span>
+                {more.map(|m| view! { <span class="faint">" \u{b7} "{m}</span> })}
+                " \u{b7} "
+                <button class="link" on:click=move |_| open.update(|o| *o = !*o)>
+                    {move || if open.get() { "hide" } else { "see more" }}
+                </button>
+                " \u{b7} "
+                <a href="/intake/sources">"sources \u{2192}"</a>
+            </div>
+            <ul class="source-problems-detail" style:display=move || if open.get() { "" } else { "none" }>
+                {details}
+            </ul>
+        </div>
+    }
+    .into_any()
 }
 
 /// Where requests come from: one card per source, and how to add one.
@@ -700,7 +736,7 @@ mod source_summary_tests {
     }
 
     #[test]
-    fn counts_only_live_trouble_and_file_trouble() {
+    fn lists_only_live_trouble_with_file_trouble_first() {
         let mut o = IntakeOverview {
             on: true,
             file: "f".into(),
@@ -711,9 +747,17 @@ mod source_summary_tests {
                 card(false, Some("y")),
             ],
         };
-        assert_eq!(source_summary(&o), (3, 1));
+        assert_eq!(source_problems(&o), vec![("s".into(), "x".into())]);
         o.trouble = Some("bad toml".into());
-        assert_eq!(source_summary(&o), (3, 2));
+        let p = source_problems(&o);
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0], ("f".into(), "bad toml".into()));
+    }
+
+    #[test]
+    fn headline_is_first_non_blank_line() {
+        assert_eq!(headline("\n  rate limited  \nretry later"), "rate limited");
+        assert_eq!(headline(""), "");
     }
 }
 
