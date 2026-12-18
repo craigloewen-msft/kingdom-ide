@@ -199,6 +199,13 @@ pub fn Shell() -> impl IntoView {
         }
     };
     let (chooser_open, set_chooser_open) = signal(false);
+    // "Deselect all" only unticks the open menu: an empty filter means every
+    // project, so the applied filter changes on the next tick, not before.
+    let cleared = RwSignal::new(false);
+    Effect::new(move |_| {
+        chooser_open.track();
+        cleared.set(false);
+    });
     let chooser_label = move || {
         let filter = state.project.get();
         match filter.0.len() {
@@ -337,6 +344,9 @@ pub fn Shell() -> impl IntoView {
                                 >
                                     "Select all"
                                 </button>
+                                <button class="small" on:click=move |_| cleared.set(true)>
+                                    "Deselect all"
+                                </button>
                             </div>
                             {
                                 let choose = choose_project.clone();
@@ -346,7 +356,7 @@ pub fn Shell() -> impl IntoView {
                                         .map(|(id, name)| {
                                             let checked = {
                                                 let id = id.clone();
-                                                move || state.project.with(|f| f.includes(&id))
+                                                move || !cleared.get() && state.project.with(|f| f.includes(&id))
                                             };
                                             let choose = choose.clone();
                                             view! {
@@ -355,17 +365,16 @@ pub fn Shell() -> impl IntoView {
                                                         type="checkbox"
                                                         prop:checked=checked
                                                         on:change=move |_| {
-                                                            let mut f = state.project.get_untracked();
-                                                            if f.is_all() {
-                                                                f = state.kingdom.with_untracked(|k| {
-                                                                    ProjectFilter(k.cities.iter().map(|c| c.id.clone()).collect())
-                                                                });
-                                                            }
-                                                            f.toggle(&id);
-                                                            let every = state.kingdom.with_untracked(|k| k.cities.len());
-                                                            if f.0.len() == every {
-                                                                f = ProjectFilter::all();
-                                                            }
+                                                            let every: Vec<CityId> = state.kingdom.with_untracked(|k| {
+                                                                k.cities.iter().map(|c| c.id.clone()).collect()
+                                                            });
+                                                            let f = ticked(
+                                                                &state.project.get_untracked(),
+                                                                cleared.get_untracked(),
+                                                                &id,
+                                                                &every,
+                                                            );
+                                                            cleared.set(false);
                                                             choose(f)
                                                         }
                                                     />
@@ -452,10 +461,47 @@ pub fn Shell() -> impl IntoView {
     }
 }
 
+/// The filter a tick on `id` produces. After "Deselect all" (`cleared`) the
+/// tick picks that project alone; otherwise it toggles it, and a filter naming
+/// every project collapses back to "all".
+fn ticked(current: &ProjectFilter, cleared: bool, id: &CityId, every: &[CityId]) -> ProjectFilter {
+    if cleared {
+        return ProjectFilter([id.clone()].into_iter().collect());
+    }
+    let mut f = current.clone();
+    if f.is_all() {
+        f = ProjectFilter(every.iter().cloned().collect());
+    }
+    f.toggle(id);
+    if f.0.len() == every.len() {
+        f = ProjectFilter::all();
+    }
+    f
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use kingdom_core::{Isolation, ModelChoice, PlanId, Workspace};
+
+    fn ids(names: &[&str]) -> Vec<CityId> {
+        names.iter().map(|n| CityId::from(*n)).collect()
+    }
+
+    #[test]
+    fn a_tick_after_deselect_all_picks_that_project_alone() {
+        let every = ids(&["a", "b", "c"]);
+        let f = ticked(&ProjectFilter::all(), true, &every[1], &every);
+        assert_eq!(f, ProjectFilter(ids(&["b"]).into_iter().collect()));
+    }
+
+    #[test]
+    fn unticking_from_all_keeps_the_rest_and_the_last_tick_restores_all() {
+        let every = ids(&["a", "b", "c"]);
+        let f = ticked(&ProjectFilter::all(), false, &every[0], &every);
+        assert_eq!(f, ProjectFilter(ids(&["b", "c"]).into_iter().collect()));
+        assert_eq!(ticked(&f, false, &every[0], &every), ProjectFilter::all());
+    }
 
     fn plan(id: &str, status: PlanStatus) -> Plan {
         let mut plan = Plan::opened(
