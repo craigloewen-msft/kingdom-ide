@@ -716,16 +716,21 @@ fn Trail(item: Memo<Option<WorkItem>>) -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    /// The activity column must stay bounded and scroll inside, not grow the page.
+    /// On a screen with room to spare, the header stays pinned and the
+    /// activity rail is bounded and scrolls inside; smaller screens scroll
+    /// as one page (see `tests/item_page_small_screens.rs`).
     #[test]
     fn history_rail_is_bounded_and_scrolls() {
         let css = include_str!("../../../../../style/factory/_floor.scss");
-        let rail = &css[css.find(".item-rail {").expect("rail rule")..];
-        let rail = &rail[..rail.find("\n}").unwrap()];
+        let big = &css[css
+            .find("@media (min-width: 1101px) and (min-height: 900px)")
+            .expect("large-screen rule")..];
+        let big = &big[..big.find("\n}").unwrap()];
+        let rail = &big[big.find(".item-rail {").expect("rail rule")..];
         assert!(rail.contains("max-height"), "rail has no height cap");
         assert!(rail.contains("overflow-y: auto"), "rail does not scroll");
-        let top = &css[css.find(".item-top {").expect("top rule")..];
-        assert!(top[..top.find("\n}").unwrap()].contains("position: sticky"));
+        let top = &big[big.find(".item-top {").expect("top rule")..];
+        assert!(top[..top.find("\n  }").unwrap()].contains("position: sticky"));
     }
 
     /// The packet's action rows wrap inside the narrower main column.
