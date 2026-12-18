@@ -47,6 +47,10 @@ toml = { version = "0.9", default-features = false, features = ["parse", "serde"
 debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
+# Dependencies are built once and cached, so optimising them costs little and
+# makes the tests that lean on them (diffing in `similar`, say) fast.
+[profile.dev.package.similar]
+opt-level = 3
 
 # Release profile for the wasm bundle: optimise for size, since this ships to a browser.
 [profile.wasm-release]

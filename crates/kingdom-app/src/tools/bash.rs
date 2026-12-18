@@ -567,7 +567,10 @@ impl Job {
                 let _ = reader.join();
             }
             let status = child.wait();
-            let _ = reaper.end.send(Some(Ending {
+            // `send_replace`, not `send`: `send` drops the value when no one is
+            // subscribed yet, so a command that ends before `settle` subscribes
+            // would never be seen to end and the call would wait out its limit.
+            reaper.end.send_replace(Some(Ending {
                 code: status.as_ref().ok().and_then(|s| s.code()),
                 signal: status.as_ref().ok().and_then(|s| s.signal()),
                 at: Instant::now(),
@@ -1036,6 +1039,18 @@ mod tests {
             said.contains(&format!("home={}", dir.path().display())),
             "the command kept its records outside the workspace: {said}"
         );
+    }
+
+    /// A command that ends before anyone waits on it is still seen to end.
+    /// `watch::Sender::send` drops its value with no receiver, which once made
+    /// a quick `echo` sit out its whole wait now and then.
+    #[tokio::test]
+    async fn a_command_that_ended_before_the_wait_is_seen_to_end() {
+        let job = Job::spawn("true", std::env::temp_dir(), vec![], vec![]).unwrap();
+        // Give `true` ample time to exit and be reaped with no one waiting.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let ended = job.settle(Duration::from_secs(5)).await;
+        assert!(ended.is_some(), "a finished command was not seen to finish");
     }
 
     /// A command with no `op` runs, rather than costing a round to be told off.

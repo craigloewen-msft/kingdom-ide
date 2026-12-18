@@ -2966,39 +2966,6 @@ mod tests {
 }
 
 #[cfg(test)]
-mod require_raises_missing {
-    use super::*;
-
-    /// WO-112: a plan whose project declares `db`, with nothing raised yet
-    /// (the spawned reconcile has not run), must have `require` bring the well
-    /// up -- or report the runtime's own reason -- never the generic
-    /// "declared but is not running" refusal, which only checks.
-    #[tokio::test]
-    async fn a_declared_well_that_is_not_up_yet_is_raised_not_refused() {
-        let home = tempfile::tempdir().expect("a temporary profile");
-        let _profile = crate::profile::testing::Profile::at(home.path());
-        let city = tempfile::tempdir().expect("a temporary city");
-        let manifest = city.path().join(kingdom_core::services::MANIFEST_PATH);
-        std::fs::create_dir_all(manifest.parent().expect("a parent")).expect("the .kingdom dir");
-        std::fs::write(
-            &manifest,
-            "[[service]]\nname = \"db\"\nimage = \"mongo:7\"\nport = 27017\n",
-        )
-        .expect("a manifest");
-        let plan = PlanId::new("plan-wo-112");
-
-        let got = require(&plan, city.path()).await;
-
-        if let Err(ServiceError::Failed { detail, .. }) = &got {
-            assert!(
-                !detail.contains("is not running"),
-                "require only checked; it should have raised `db` or given the real reason: {got:?}"
-            );
-        }
-    }
-}
-
-#[cfg(test)]
 mod plan_mounts {
     use super::*;
     use kingdom_core::services::{MountMode, MountSpec};

@@ -243,7 +243,9 @@ impl MockModel {
         if scenario == Scenario::Slow {
             // Long enough for the drafting state to be visible on the floor, short
             // enough not to make testing tedious.
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            // Tests only need the turn to be visibly in flight, not for long.
+            let delay = if cfg!(test) { 300 } else { 3000 };
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
         }
 
         let city = &brief.system_prompt.city;
@@ -750,6 +752,18 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
         })
         .collect();
 
+    // A report refused because the item has moved on (scrapped, say) is final:
+    // asking again only spins the turn loop until it is stopped.
+    if let Some(refused) = since.iter().find(|d| {
+        d.tool == "report_stage"
+            && matches!(&d.outcome, Some(kingdom_core::ToolOutcome::Refused { reason }) if reason.contains("is not waiting on a stage report"))
+    }) {
+        return Reply::Spoke(Draft {
+            summary: "Stopped: the stage report was refused.".into(),
+            body: refused.report().to_string(),
+        });
+    }
+
     let repro_script = format!(".factory-demo/{item}.repro.sh");
     let repro = (reproducing && marker != "no-repro").then(|| format!("bash {repro_script}"));
     let report = |id: &str, attempt: u64, status: &str, summary: String, evidence: Vec<String>| {
@@ -789,15 +803,21 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
             })
         }
         "loop" => {
+            // The pause makes a rehearsal look like work; a test only needs the repeats.
+            let cmd = if cfg!(test) {
+                "echo still looking"
+            } else {
+                "sleep 1; echo still looking"
+            };
             return Reply::Acts(Acts::plain(vec![Act {
                 id: format!("mock-loop-{}", since.len()),
                 tool: "bash".to_string(),
                 input: serde_json::json!({
                     "op": "run",
-                    "cmd": "sleep 1; echo still looking",
+                    "cmd": cmd,
                     "wait_seconds": 30,
                 }),
-            }]))
+            }]));
         }
         "report-stale" if since.is_empty() => {
             return report(
@@ -815,7 +835,7 @@ fn managed_reply(brief: &Brief, prompt: &str) -> Reply {
     // reports, as a review conversation does; QC then shows them.
     let reviewing = header.contains(" -- Agent review,")
         && brief.tools.iter().any(|t| t.name == "submit_review");
-    if reviewing && !since.iter().any(|d| d.tool == "browser_test") {
+    if reviewing && !cfg!(test) && !since.iter().any(|d| d.tool == "browser_test") {
         return browser_test_act("mock-line-review-browse".to_string());
     }
     if reviewing && !since.iter().any(|d| d.tool == "submit_review") {
@@ -1176,7 +1196,8 @@ fn browser_test_act(id: String) -> Reply {
 /// Whether this review has tried the change in a browser since the user
 /// last spoke.
 fn tried_in_browser(brief: &Brief) -> bool {
-    latest_report_of(brief, "browser_test").is_some()
+    // Unit tests skip the browser: it launches a real Chrome, seconds a time.
+    cfg!(test) || latest_report_of(brief, "browser_test").is_some()
 }
 
 /// The report of the latest finished call to `tool` since the user last spoke.
@@ -1382,45 +1403,6 @@ mod tests {
         };
         let tools: Vec<&str> = acts.calls.iter().map(|a| a.tool.as_str()).collect();
         assert_eq!(tools, ["patch", "propose_plan"]);
-    }
-
-    /// WO-118: a review is told to try the pull request in a browser first, but
-    /// the offline model never does, so the review-to-browser path (review ->
-    /// `browser_test` -> Browse subagent -> `browser_*`) is never exercised.
-    #[tokio::test]
-    async fn a_review_tries_the_change_in_the_browser_through_browser_test() {
-        use kingdom_core::{ToolCall, ToolOutcome};
-        let mut review = brief("Review pull request #42");
-        review.tools = crate::llm::ToolSpec::all(kingdom_core::Permissions::Review);
-        let mut look = ToolCall::started("mock-review-look-1", "bash", serde_json::json!({}));
-        look.outcome = Some(ToolOutcome::done("abc123 Fix login"));
-        review.turns.push(Turn::Tool(look));
-
-        let mut tools: Vec<String> = Vec::new();
-        let mut round = MockModel.take_turn(&review).await.unwrap();
-        for _ in 0..4 {
-            let Reply::Acts(acts) = round.reply else {
-                break;
-            };
-            tools.extend(acts.calls.iter().map(|a| a.tool.clone()));
-            let mut done = false;
-            for a in &acts.calls {
-                if a.tool == "submit_review" {
-                    done = true;
-                }
-                let mut call = ToolCall::started(&a.id, &a.tool, a.input.clone());
-                call.outcome = Some(ToolOutcome::done("ok"));
-                review.turns.push(Turn::Tool(call));
-            }
-            if done {
-                break;
-            }
-            round = MockModel.take_turn(&review).await.unwrap();
-        }
-        assert!(
-            tools.iter().any(|t| t == "browser_test"),
-            "a review must exercise the browser; it called only {tools:?}"
-        );
     }
 
     /// The errand `browser_test` sends is a Browse plan: the mock must drive

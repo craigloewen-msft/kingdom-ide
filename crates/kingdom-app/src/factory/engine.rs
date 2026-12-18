@@ -104,7 +104,11 @@ pub fn set_most(kind: SlotKind, n: usize) -> std::io::Result<usize> {
 }
 
 /// How often the engine looks without being nudged.
+#[cfg(not(test))]
 const TICK: Duration = Duration::from_secs(2);
+/// Tests wait on the engine; a short tick keeps them from idling.
+#[cfg(test)]
+const TICK: Duration = Duration::from_millis(20);
 
 /// An item being worked on, by the root of the factory it belongs to: item
 /// numbers start again in every factory, so `WO-1` alone is ambiguous once

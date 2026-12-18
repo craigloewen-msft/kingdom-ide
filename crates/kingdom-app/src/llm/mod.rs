@@ -588,6 +588,12 @@ pub struct ProviderCatalogue {
 /// can take in at a glance. Order decides the picker's order within equal
 /// recommendation, so the mock sits last.
 pub fn providers() -> Vec<Box<dyn Provider>> {
+    // A unit test must never reach a real backend: asking Copilot for its
+    // catalogue runs `agency auth github` and a network call, which cost the
+    // factory tests seconds each and made them depend on the machine.
+    if cfg!(test) {
+        return vec![Box::new(mock::MockProvider)];
+    }
     vec![
         Box::new(copilot::CopilotProvider),
         Box::new(mock::MockProvider),

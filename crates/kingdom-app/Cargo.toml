@@ -9,6 +9,13 @@ description = "Kingdom IDE: Axum SSR server and Leptos browser UI."
 # cdylib for the wasm bundle, rlib for the native server binary.
 crate-type = ["cdylib", "rlib"]
 
+# The seeding tool has no tests; skipping its harness saves a link of the
+# whole crate on every `cargo test`.
+[[bin]]
+name = "kingdom-seed"
+path = "src/bin/kingdom-seed.rs"
+test = false
+
 [dependencies]
 kingdom-core.workspace = true
 kingdom-browser = { workspace = true, optional = true }
