@@ -322,6 +322,10 @@ pub struct Settings {
     /// The most agent-free effects in flight at once. Absent means the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub general_slots: Option<usize>,
+    /// Per project, by name: text added to that project's agents' system
+    /// prompt. A project with no entry gets none.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub prompt_notes: std::collections::BTreeMap<String, String>,
 }
 
 fn settings_path() -> PathBuf {

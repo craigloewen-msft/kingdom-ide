@@ -222,34 +222,32 @@ impl SystemPrompt {
     }
 }
 
-/// The user's notes for project `name`, from `prompt.toml` in his profile.
-/// A missing file says nothing; a broken one says nothing and logs why.
+/// The user's notes for project `name`: its `prompt_notes` entry in his
+/// settings, or nothing.
 fn notes_block(name: &str) -> String {
-    let path = crate::profile::home().join(kingdom_core::prompt_notes::FILE);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return String::new();
-    };
-    match kingdom_core::prompt_notes::parse(&text) {
-        Ok(notes) => render_notes(&kingdom_core::prompt_notes::for_project(&notes, name)),
-        Err(e) => {
-            eprintln!("{} is not valid and was skipped: {e}", path.display());
-            String::new()
-        }
-    }
+    let settings = crate::profile::settings();
+    render_notes(settings.prompt_notes.get(name).map_or("", String::as_str))
 }
 
-fn render_notes(notes: &[&str]) -> String {
+/// The most of them given to one prompt, so a runaway note cannot crowd out
+/// the rest of it.
+const MOST_NOTE_BYTES: usize = 4 * 1024;
+
+fn render_notes(notes: &str) -> String {
+    let mut notes = notes.trim();
     if notes.is_empty() {
         return String::new();
     }
-    let mut out = String::from(
-        "<user_notes>\nThe user's own instructions for work on this project. Follow them.\n",
-    );
-    for n in notes {
-        let _ = writeln!(out, "- {n}");
+    if notes.len() > MOST_NOTE_BYTES {
+        let mut end = MOST_NOTE_BYTES;
+        while !notes.is_char_boundary(end) {
+            end -= 1;
+        }
+        notes = &notes[..end];
     }
-    out.push_str("</user_notes>");
-    out
+    format!(
+        "<user_notes>\nThe user's own instructions for work on this project. Follow them.\n{notes}\n</user_notes>"
+    )
 }
 
 /// Phoenix's base prompt, with its opening saying where the agent works and
@@ -961,14 +959,33 @@ mod tests {
     #[test]
     fn the_users_notes_come_before_the_remit() {
         let mut p = prompt_with(Permissions::Full, true, kingdom_core::Isolation::Shared);
-        p.notes = render_notes(&["Send product bugs to org/app."]);
+        p.notes = render_notes("Send product bugs to org/app.");
         let out = p.render();
         let notes = out
             .find("Send product bugs to org/app.")
             .expect("notes are rendered");
         let remit = out.find(p.permissions.trim_start()).unwrap();
         assert!(notes < remit, "the remit stays last");
-        assert!(render_notes(&[]).is_empty());
+        assert!(render_notes("").is_empty());
+        assert!(render_notes("  \n ").is_empty());
+    }
+
+    #[test]
+    fn a_runaway_note_is_capped_on_a_char_boundary() {
+        let out = render_notes(&"é".repeat(MOST_NOTE_BYTES));
+        assert!(out.len() < MOST_NOTE_BYTES + 200);
+        assert!(out.ends_with("</user_notes>"));
+    }
+
+    #[test]
+    fn prompt_notes_are_optional_per_project_in_settings() {
+        let s: crate::profile::Settings = serde_json::from_str("{}").unwrap();
+        assert!(s.prompt_notes.is_empty());
+        assert!(!serde_json::to_string(&s).unwrap().contains("prompt_notes"));
+        let s: crate::profile::Settings =
+            serde_json::from_str(r#"{"prompt_notes":{"docs":"Use org/app."}}"#).unwrap();
+        assert_eq!(s.prompt_notes.get("docs").unwrap(), "Use org/app.");
+        assert!(!s.prompt_notes.contains_key("web"));
     }
 
     /// The case the content-hash dedup exists for, and the reason it is a
