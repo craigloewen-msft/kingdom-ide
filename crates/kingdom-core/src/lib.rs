@@ -21,6 +21,7 @@
 
 pub mod charter;
 pub mod discussion;
+pub mod feedback;
 pub mod flow;
 pub mod gate;
 pub mod guards;
@@ -50,6 +51,7 @@ pub mod work;
 pub use discussion::{
     discussion_brief, Discussion, DiscussionDelta, ReviewThread, SubmittedReview, ThreadComment,
 };
+pub use feedback::{CommentPlan, Feedback, FeedbackAction, OpenComment};
 pub use gate::ReviewReason;
 pub use ids::*;
 pub use intake::{

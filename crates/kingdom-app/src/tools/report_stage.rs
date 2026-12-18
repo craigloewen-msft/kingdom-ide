@@ -34,6 +34,10 @@ impl Tool for ReportStage {
          sent back to be fixed and reviewed again before the user sees the work. At a \
          Design stage for a GitHub issue, also pass `issue`: whether to `fix` it or \
          `comment` on it, why, the comment to its author, and whether to close it. \
+         At a Design stage for feedback on the user's own pull request, also pass \
+         `feedback`: one entry per open comment, with its `id`, an `action` (`reply`, \
+         `resolve` or `fix`), the `reply` to post, the `fix` to make, and whether to \
+         `resolve` the thread. \
          If you tested in a browser, also pass `screenshots`: the two to five that best show \
          what changed, each a `.kingdom/artifacts/` path from a screenshot or `browser_test` \
          result with a one-line caption; they are shown at the end of your report. This must \
@@ -74,6 +78,21 @@ impl Tool for ReportStage {
                     "type": "string",
                     "description": "Reproduce only: the command that runs your failing test, from the workspace root."
                 },
+                "feedback": {
+                    "type": "array",
+                    "description": "Design, for feedback on the user's own pull request: one entry per open comment.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string", "description": "The open comment's id, as given." },
+                            "action": { "type": "string", "enum": ["reply", "resolve", "fix"] },
+                            "reply": { "type": "string", "description": "What to post back, as the user. Empty only for a plain resolve." },
+                            "fix": { "type": "string", "description": "For a fix: the code change to make." },
+                            "resolve": { "type": "boolean", "description": "Resolve the thread once answered." }
+                        },
+                        "required": ["id", "action"]
+                    }
+                },
                 "issue": {
                     "type": "object",
                     "description": "Design, for a GitHub issue only: fix it or answer it. Draft the comment either way.",
@@ -112,7 +131,49 @@ pub struct Report {
     pub repro: Option<String>,
     pub fixes: Vec<String>,
     pub issue: Option<kingdom_core::IssueVerdict>,
+    pub feedback: Vec<kingdom_core::CommentPlan>,
     pub screenshots: Vec<Screenshot>,
+}
+
+/// The `feedback` plan, one entry per open comment.
+fn feedback(value: Option<&Value>) -> Result<Vec<kingdom_core::CommentPlan>, String> {
+    let items = match value {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err("`feedback` must be a list of objects".into()),
+    };
+    let text = |v: &Value, key: &str| {
+        v.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    items
+        .iter()
+        .map(|v| {
+            let id = text(v, "id");
+            if id.is_empty() {
+                return Err(
+                    "each `feedback` entry needs the `id` of the comment it answers".into(),
+                );
+            }
+            let action = v
+                .get("action")
+                .and_then(Value::as_str)
+                .and_then(kingdom_core::FeedbackAction::from_key)
+                .ok_or("each `feedback.action` must be `reply`, `resolve` or `fix`")?;
+            Ok(kingdom_core::CommentPlan {
+                id,
+                action,
+                reply: text(v, "reply"),
+                fix: text(v, "fix"),
+                resolve: v.get("resolve").and_then(Value::as_bool).unwrap_or(false)
+                    || action == kingdom_core::FeedbackAction::Resolve,
+                post: true,
+            })
+        })
+        .collect()
 }
 
 fn read(input: &Value) -> Result<Report, Refusal> {
@@ -188,8 +249,10 @@ fn read(input: &Value) -> Result<Report, Refusal> {
             })
         }
     };
+    let feedback = feedback(input.get("feedback")).map_err(|d| bad(&d))?;
     let screenshots = screenshots(input.get("screenshots")).map_err(|d| bad(&d))?;
     Ok(Report {
+        feedback,
         attempt,
         status,
         summary,
@@ -256,6 +319,26 @@ mod tests {
         assert!(
             read(&json!({"attempt": 1, "status": "done", "summary": "x", "fixes": "no"})).is_err()
         );
+    }
+
+    #[test]
+    fn a_feedback_plan_reads_each_answer() {
+        let ok = read(&json!({
+            "attempt": 1, "status": "done", "summary": "s",
+            "feedback": [
+                {"id": "T1", "action": "fix", "reply": "Fixed.", "fix": "rename"},
+                {"id": "R1", "action": "resolve"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(ok.feedback.len(), 2);
+        assert_eq!(ok.feedback[0].action, kingdom_core::FeedbackAction::Fix);
+        assert!(ok.feedback[1].resolve, "a resolve resolves");
+        let bad = read(&json!({
+            "attempt": 1, "status": "done", "summary": "s",
+            "feedback": [{"id": "T1", "action": "ignore"}]
+        }));
+        assert!(bad.is_err());
     }
 
     #[test]

@@ -252,7 +252,8 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
             // An issue's decision is made from its card at the packet's foot.
             let waiting = matches!(i.state, ItemState::Waiting(_))
                 && !in_packet
-                && !i.awaits_issue_decision();
+                && !i.awaits_issue_decision()
+                && !feedback_at_gate(&i);
             let id_now = i.id.to_string();
             let for_remedy = StoredValue::new(i.clone());
             view! {
@@ -899,6 +900,10 @@ fn Packet(item: WorkItem) -> impl IntoView {
         })
         .flatten();
     let id_signal = Signal::derive(move || id.clone());
+    let feedback = feedback_at_gate(&item)
+        .then(|| item.feedback.clone())
+        .flatten()
+        .map(|f| (f, item.line.spec_before_gate(item.stage).is_some()));
     // Tracked, not read once: the item can arrive before its plan does (a
     // fresh load), and the card must appear when the findings land -- the
     // verdict bar above already hides on them (WO-152). A bool, so the card is
@@ -1065,6 +1070,7 @@ fn Packet(item: WorkItem) -> impl IntoView {
                 </dd>
             </dl>
             {decision.map(|(verdict, url)| view! { <IssueDecision item=id_signal verdict=verdict url=url/> })}
+            {feedback.map(|(feedback, design)| view! { <FeedbackDecision item=id_signal feedback=feedback design=design/> })}
         </div>
     }
 }
@@ -1185,6 +1191,160 @@ fn IssueDecision(
     }
 }
 
+/// Whether `item` waits at a QC gate with a plan for the feedback on the
+/// user's own pull request, which its feedback card decides.
+pub(crate) fn feedback_at_gate(item: &WorkItem) -> bool {
+    item.feedback.as_ref().is_some_and(|f| !f.plan.is_empty())
+        && matches!(&item.state, ItemState::Waiting(g) if !g.before)
+        && item.stage_kind() == Some(kingdom_core::StageKind::Qc)
+}
+
+/// The feedback on the user's own pull request, at a gate: one card per open
+/// comment with what is proposed for it, its reply editable and ticked to go
+/// out. The item's whole verdict, like [`IssueDecision`].
+///
+/// - After Design with nothing to build: post the replies; the order is done.
+/// - After Design with fixes: approve; the fixes are built and reviewed.
+/// - Before Ship: ship; the fixes are pushed and the replies posted.
+#[component]
+fn FeedbackDecision(
+    item: Signal<String>,
+    feedback: kingdom_core::Feedback,
+    design: bool,
+) -> impl IntoView {
+    use kingdom_core::FeedbackAction;
+    let state = expect_context::<KingdomState>();
+    let plan = RwSignal::new(feedback.plan.clone());
+    let needs_build =
+        Memo::new(move |_| plan.with(|p| p.iter().any(|c| c.action == FeedbackAction::Fix)));
+    let note = RwSignal::new(String::new());
+    let finish = Action::new(move |_: &()| {
+        let (id, plan) = (item.get_untracked(), plan.get_untracked());
+        async move {
+            match crate::factory_api::answer_feedback(id, plan).await {
+                Ok(i) => {
+                    state.error.set(None);
+                    absorb(state, i);
+                }
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+        }
+    });
+    let judge = Action::new(move |v: &Verdict| {
+        let (id, v, plan) = (item.get_untracked(), v.clone(), plan.get_untracked());
+        async move {
+            let saved = crate::factory_api::edit_feedback(id.clone(), plan).await;
+            match saved.map(|_| ()) {
+                Ok(()) => {}
+                Err(e) => return state.error.set(Some(e.to_string())),
+            }
+            match crate::factory_api::qc_verdict(id, v).await {
+                Ok(i) => {
+                    state.error.set(None);
+                    absorb(state, i);
+                }
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+        }
+    });
+    let busy = move || finish.pending().get() || judge.pending().get();
+    let cards = feedback
+        .plan
+        .iter()
+        .enumerate()
+        .map(|(n, p)| {
+            let open = feedback.comment(&p.id).cloned();
+            let (location, author, said) = open
+                .map(|c| (c.location, c.author, c.said))
+                .unwrap_or_default();
+            let action = p.action;
+            let fix = p.fix.clone();
+            view! {
+                <li class="feedback-comment">
+                    <div class="row">
+                        <label class="small">
+                            <input
+                                type="checkbox"
+                                prop:checked=move || plan.with(|p| p[n].post)
+                                on:change=move |ev| plan.update(|p| p[n].post = event_target_checked(&ev))
+                            />
+                            " Send"
+                        </label>
+                        <b>{location}</b>
+                        <span class="muted small">"by " {author}</span>
+                        <span class="right"></span>
+                        <span class=format!("report-verdict feedback-{}", action.key())>{action.label()}</span>
+                    </div>
+                    <blockquote class="feedback-said small">{said}</blockquote>
+                    {(!fix.is_empty()).then(|| view! { <p class="small"><b>"Change: "</b>{fix}</p> })}
+                    {(action != FeedbackAction::Resolve).then(|| view! {
+                        <textarea
+                            class="feedback-reply"
+                            rows="3"
+                            prop:value=move || plan.with(|p| p[n].reply.clone())
+                            on:input=move |ev| plan.update(|p| p[n].reply = event_target_value(&ev))
+                        ></textarea>
+                    })}
+                    <label class="small">
+                        <input
+                            type="checkbox"
+                            prop:checked=move || plan.with(|p| p[n].resolve)
+                            on:change=move |ev| plan.update(|p| p[n].resolve = event_target_checked(&ev))
+                        />
+                        " Resolve the thread"
+                    </label>
+                </li>
+            }
+        })
+        .collect_view();
+    view! {
+        <section class="feedback-decision">
+            <h3>{if design { "Answer the feedback" } else { "Check the answers before they go out" }}</h3>
+            <p class="muted small">
+                "Ticked answers are posted on the pull request as you, with your GitHub login. It is never approved or merged."
+            </p>
+            <ul class="feedback-list">{cards}</ul>
+            <div class="row">
+                <span class="right"></span>
+                {move || if !design {
+                    view! {
+                        <button class="btn primary" disabled=busy on:click=move |_| { judge.dispatch(Verdict::Accept); }>
+                            "Ship: push the fixes and post the answers"
+                        </button>
+                    }.into_any()
+                } else if needs_build.get() {
+                    view! {
+                        <button class="btn primary" disabled=busy on:click=move |_| { judge.dispatch(Verdict::Accept); }>
+                            "Approve: build the fixes"
+                        </button>
+                    }.into_any()
+                } else {
+                    view! {
+                        <button class="btn primary" disabled=busy on:click=move |_| { finish.dispatch(()); }>
+                            "Post the answers and finish"
+                        </button>
+                    }.into_any()
+                }}
+            </div>
+            <div class="row issue-rework">
+                <input
+                    class="grow"
+                    placeholder="What should change?"
+                    prop:value=move || note.get()
+                    on:input=move |ev| note.set(event_target_value(&ev))
+                />
+                <button
+                    class="btn"
+                    disabled=move || busy() || note.with(|n| n.trim().is_empty())
+                    on:click=move |_| { judge.dispatch(Verdict::Rework { note: note.get_untracked() }); }
+                >
+                    "Request changes"
+                </button>
+            </div>
+        </section>
+    }
+}
+
 /// A pull-request review waiting at QC: the findings, and the four things
 /// the user can do with them. This is the item's whole verdict -- no
 /// Accept/Send back bar stands beside it (see [`is_pull_request_review`]).
@@ -1278,7 +1438,7 @@ fn ReviewPacket(item: Signal<String>, run: PlanId) -> impl IntoView {
 /// whose findings packet carries its verdict -- so the generic verdict bar
 /// must not stand beside it.
 pub(crate) fn is_pull_request_review(item: &WorkItem) -> bool {
-    item.line.needs_pull_request()
+    item.line.reviews_pull_request()
         && matches!(&item.state, ItemState::Waiting(g) if !g.before)
         && item.stage_kind() == Some(kingdom_core::StageKind::Qc)
 }

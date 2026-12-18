@@ -145,6 +145,7 @@ pub fn review_items(cities: &[City], plans: &[Plan]) -> Vec<WorkItem> {
         summary: "Review complete. Two correctness findings are ready.".into(),
         fixes: Vec::new(),
         issue: None,
+        feedback: Vec::new(),
         screenshots: Vec::new(),
         evidence: vec!["Focused cache tests passed; rename fixture exposed stale entries".into()],
         repro: None,

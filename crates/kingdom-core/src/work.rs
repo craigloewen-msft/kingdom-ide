@@ -305,6 +305,10 @@ pub struct StageReport {
     /// answer it, and the comment drafted either way.
     #[serde(default)]
     pub issue: Option<IssueVerdict>,
+    /// From Design, for feedback on the user's own pull request: what to do
+    /// about each open comment.
+    #[serde(default)]
+    pub feedback: Vec<crate::feedback::CommentPlan>,
     /// The few screenshots the agent picked as showing the change, so the
     /// user sees them at the end of the report without opening the log.
     #[serde(default)]
@@ -689,6 +693,10 @@ pub struct WorkItem {
     /// pull request's branch, and Ship pushes there and merges it on GitHub.
     #[serde(default)]
     pub fixes: Option<crate::intake::External>,
+    /// For the user's own pull request: the comments on it to answer, and
+    /// Design's plan for each.
+    #[serde(default)]
+    pub feedback: Option<crate::feedback::Feedback>,
     /// For a pull request reviewed before: the head it was reviewed at, so
     /// this review reads only what changed since.
     #[serde(default)]
@@ -755,6 +763,15 @@ pub struct WorkItem {
 }
 
 impl WorkItem {
+    /// What it was taken in from on GitHub: its `external`, or -- for
+    /// feedback on the user's own pull request -- the pull request it answers.
+    /// Sync and duplicate checks look items up by this.
+    pub fn intake_key(&self) -> Option<&crate::intake::External> {
+        self.external
+            .as_ref()
+            .or(self.fixes.as_ref().filter(|_| self.feedback.is_some()))
+    }
+
     /// The pull request this item is attached to: the one it fixes, or the
     /// one it was taken in from. An issue is not one.
     pub fn pull_request_number(&self) -> Option<u64> {
@@ -777,6 +794,14 @@ impl WorkItem {
     pub fn awaits_issue_decision(&self) -> bool {
         self.issue_verdict.is_some()
             && self.issue_number().is_some()
+            && matches!(self.state, ItemState::Waiting(_))
+            && self.line.spec_before_gate(self.stage).is_some()
+    }
+
+    /// Whether it waits at the gate after Design with a plan for the
+    /// feedback on the user's own pull request.
+    pub fn awaits_feedback_decision(&self) -> bool {
+        self.feedback.as_ref().is_some_and(|f| !f.plan.is_empty())
             && matches!(self.state, ItemState::Waiting(_))
             && self.line.spec_before_gate(self.stage).is_some()
     }
@@ -819,6 +844,7 @@ impl WorkItem {
             external: None,
             issue_verdict: None,
             fixes: None,
+            feedback: None,
             since: None,
             reviewed: None,
             risk_reasons: Vec::new(),
@@ -1077,6 +1103,26 @@ mod tests {
     }
 
     #[test]
+    fn feedback_on_my_own_pull_request_is_found_by_its_pull_request() {
+        let mut item = at_qc(1, Risk::Low, 0);
+        item.fixes = Some(crate::intake::External {
+            key: "pr:o/r#41".into(),
+            number: 41,
+            url: String::new(),
+        });
+        assert_eq!(item.intake_key(), None, "a fix is not taken in from it");
+        item.feedback = Some(crate::Feedback::default());
+        assert_eq!(item.intake_key().map(|e| e.number), Some(41));
+        let project = item.project.clone();
+        let items = [item];
+        assert!(
+            crate::sync::Local::of(&items, &project, "pr:o/r#41").is_none(),
+            "it is not a review, so a poll never marks or closes it as one"
+        );
+        assert_eq!(crate::intake::open_external(&[], &items, &project), 1);
+    }
+
+    #[test]
     fn a_waiting_item_records_which_queue_it_is_in() {
         let mut item = at_qc(1, Risk::Low, 0);
         let at = |item: &mut WorkItem, kind: StageKind| {
@@ -1220,6 +1266,7 @@ mod tests {
             repro: None,
             fixes: vec![],
             issue: None,
+            feedback: Vec::new(),
             screenshots: Vec::new(),
         });
         item.checks.push(CheckResult {

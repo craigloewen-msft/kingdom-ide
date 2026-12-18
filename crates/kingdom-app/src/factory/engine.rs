@@ -911,6 +911,18 @@ pub fn accept_report(
         );
     }
     if item.line.stages.get(stage).map(|s| s.kind) == Some(StageKind::Spec)
+        && matches!(report.status, kingdom_core::ReportStatus::Done)
+    {
+        if let Some(feedback) = &item.feedback {
+            feedback.check(&report.feedback).map_err(|why| {
+                format!(
+                    "This is feedback on the user's own pull request. Pass `feedback` with \
+                     an action for every open comment, then report again. {why}"
+                )
+            })?;
+        }
+    }
+    if item.line.stages.get(stage).map(|s| s.kind) == Some(StageKind::Spec)
         && item.issue_number().is_some()
         && matches!(report.status, kingdom_core::ReportStatus::Done)
         && report.issue.is_none()
@@ -937,6 +949,7 @@ pub fn accept_report(
         repro: report.repro,
         fixes: report.fixes,
         issue: report.issue,
+        feedback: report.feedback,
         screenshots: report.screenshots,
     });
     let saved = item.clone();
@@ -971,6 +984,90 @@ pub async fn answer_issue(id: &WorkItemId, comment: &str, close: bool) -> Result
         format!("Commented on issue #{number}: {url}")
     };
     apply(id, Event::Answered { note })
+}
+
+/// The user's edits to `id`'s feedback plan: every open comment still
+/// answered, and only at a gate where he can see it.
+pub fn edit_feedback(
+    id: &WorkItemId,
+    plan: Vec<kingdom_core::CommentPlan>,
+) -> Result<WorkItem, String> {
+    let mut refused = None;
+    let saved = amend(id, |i| {
+        let at_gate = matches!(i.state, kingdom_core::ItemState::Waiting(_));
+        let Some(feedback) = i.feedback.as_ref().filter(|_| at_gate) else {
+            refused = Some(format!("{id} is not waiting with feedback to answer."));
+            return None;
+        };
+        if let Err(why) = feedback.check(&plan) {
+            refused = Some(why);
+            return None;
+        }
+        let mut next = i.clone();
+        if let Some(f) = next.feedback.as_mut() {
+            f.plan = plan.clone();
+        }
+        Some(next)
+    })?;
+    match (saved, refused) {
+        (Some(item), _) => Ok(item),
+        (None, why) => Err(why.unwrap_or_else(|| format!("{id} could not be changed."))),
+    }
+}
+
+/// Posts the answers to the feedback on `id`'s pull request with the user's
+/// own `gh`. Returns what went out, in words for the trail.
+async fn post_feedback(item: &WorkItem) -> Result<String, String> {
+    let feedback = item
+        .feedback
+        .as_ref()
+        .ok_or("There is no feedback to answer.")?;
+    let number = item
+        .pull_request_number()
+        .ok_or("It is not about a pull request.")?;
+    let root =
+        project_root(&item.project).ok_or_else(|| format!("{}'s project is gone.", item.id))?;
+    let posts = crate::github::feedback_posts(feedback);
+    let id = item.id.clone();
+    let sent = crate::github::post_feedback(&root, number, &posts, |key| {
+        // Recorded as each lands: a retry after GitHub refuses one later
+        // must not post this one twice.
+        let _ = amend(&id, |i| {
+            let mut next = i.clone();
+            next.feedback.as_mut()?.posted.push(key.clone());
+            Some(next)
+        });
+    })
+    .await?;
+    Ok(format!(
+        "Posted {sent} answer(s) to the feedback on #{number}."
+    ))
+}
+
+/// The gate after Design, on feedback that needs no code: the replies go
+/// out as the user edited them and the order is done. Refused when any
+/// answer is a fix -- that one is approved and built.
+pub async fn answer_feedback(
+    id: &WorkItemId,
+    plan: Vec<kingdom_core::CommentPlan>,
+) -> Result<WorkItem, String> {
+    let item = edit_feedback(id, plan)?;
+    if !item.awaits_feedback_decision() {
+        return Err(format!(
+            "{id} is not waiting for a decision on its feedback."
+        ));
+    }
+    if item.feedback.as_ref().is_some_and(|f| f.needs_build()) {
+        return Err("Some answers are fixes to the code; approve it to have them built.".into());
+    }
+    let note = post_feedback(&item).await?;
+    apply(id, Event::Answered { note })
+}
+
+/// Ship's last step for feedback whose fixes have been pushed: the answers
+/// go out. Ship never approves or merges the user's own pull request.
+pub(crate) async fn post_feedback_at_ship(item: &WorkItem) -> Result<String, String> {
+    post_feedback(item).await
 }
 
 /// Records which run an item's stages happen in.

@@ -110,6 +110,37 @@ pub async fn review_pull_request(project: String, number: u64) -> Result<WorkIte
         .map_err(fail)
 }
 
+/// "Address feedback": the user's own pull request, by its address, becomes
+/// a work order that answers every open comment on it. Returns it.
+#[server(AddressPullRequest, "/api")]
+pub async fn address_pull_request(url: String) -> Result<WorkItem, ServerFnError> {
+    crate::factory::intake::address_pull_request(&url)
+        .await
+        .map_err(fail)
+}
+
+/// The gate after Design on feedback with nothing to build: post the
+/// answers -- as edited, ticked or not -- and finish the order.
+#[server(AnswerFeedback, "/api")]
+pub async fn answer_feedback(
+    id: String,
+    plan: Vec<kingdom_core::CommentPlan>,
+) -> Result<WorkItem, ServerFnError> {
+    crate::factory::engine::answer_feedback(&kingdom_core::WorkItemId::new(id), plan)
+        .await
+        .map_err(fail)
+}
+
+/// Saves the user's edits to a feedback plan -- replies, ticks -- before he
+/// approves it to be built or shipped.
+#[server(EditFeedback, "/api")]
+pub async fn edit_feedback(
+    id: String,
+    plan: Vec<kingdom_core::CommentPlan>,
+) -> Result<WorkItem, ServerFnError> {
+    crate::factory::engine::edit_feedback(&kingdom_core::WorkItemId::new(id), plan).map_err(fail)
+}
+
 /// "Fix these changes" on a pull request's review: the SAME order leaves
 /// the PR review line for the one triage picks from the findings (a bug
 /// fix, a change, a feature) and starts that line's work on the pull

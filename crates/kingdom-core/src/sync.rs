@@ -176,8 +176,9 @@ pub fn about(base: &str, key: &str) -> bool {
 }
 
 impl Local {
-    /// The newest item in `project` about `base` (`pr:o/r#4`), counting its
-    /// re-reviews (`base@...`) and reopenings (`base~...`).
+    /// The newest item in `project` about `base` (`pr:o/r#4`) taken in from
+    /// GitHub -- feedback on the user's own pull request is not a review and
+    /// is not reconciled here -- counting its re-reviews (`base@...`) and reopenings (`base~...`).
     pub fn of<'a>(
         items: &'a [WorkItem],
         project: &CityId,

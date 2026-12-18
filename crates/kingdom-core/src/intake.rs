@@ -202,7 +202,7 @@ pub fn open_external(
     }
     for i in items {
         if &i.project == project && !i.state.is_settled() {
-            if let Some(e) = &i.external {
+            if let Some(e) = i.intake_key() {
                 keys.insert(e.key.split('@').next().unwrap_or(&e.key));
             }
         }

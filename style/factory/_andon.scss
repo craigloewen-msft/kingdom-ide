@@ -66,3 +66,33 @@
   .issue-comment { width: 100%; font: inherit; }
   .issue-rework .grow { flex: 1; }
 }
+
+// Feedback on the user's own pull request, at a gate: one card per open comment.
+.feedback-decision {
+  margin-top: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+
+  .feedback-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.5rem; }
+  .feedback-comment {
+    border: 1px solid rgba(127, 127, 127, 0.3);
+    border-radius: 6px;
+    padding: 0.5rem 0.75rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+  }
+  .feedback-said { margin: 0; padding-left: 0.6rem; border-left: 3px solid rgba(127, 127, 127, 0.4); white-space: pre-wrap; }
+  .feedback-reply { width: 100%; font: inherit; }
+  .issue-rework .grow { flex: 1; }
+}
+
+.feedback-intake-box { margin: 0 0 1rem; }
+.feedback-refused { margin: 0.35rem 0 0; color: var(--red); }
+.feedback-intake {
+  margin: 0;
+  gap: 0.5rem;
+  align-items: center;
+  .grow { flex: 1; }
+}

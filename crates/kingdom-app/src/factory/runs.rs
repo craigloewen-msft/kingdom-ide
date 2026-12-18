@@ -235,6 +235,15 @@ pub fn stage_prompt(
             out.push_str(&format!("\n\n{}", issue_brief(n)));
         }
     }
+    if let Some(feedback) = &item.feedback {
+        if s.kind.builds() && feedback.needs_build() {
+            out.push_str(&format!(
+                "\n\nThis is the user's own pull request, and you are on its branch. Make \
+                 these changes, which answer its reviewers, and nothing else:\n{}",
+                feedback.fix_list()
+            ));
+        }
+    }
     if let Some(note) = &item.rework {
         out.push_str(&format!("\n\nThis was sent back to you:\n{note}"));
     }

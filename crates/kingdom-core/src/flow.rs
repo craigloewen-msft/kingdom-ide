@@ -257,6 +257,14 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
                     if item.stage_kind() == Some(StageKind::Spec) && item.issue_number().is_some() {
                         next.issue_verdict = report.issue.clone();
                     }
+                    if item.stage_kind() == Some(StageKind::Spec) {
+                        if let Some(feedback) = next.feedback.as_mut() {
+                            feedback.check(&report.feedback).map_err(|why| {
+                                Refused(format!("The feedback plan is not complete. {why}"))
+                            })?;
+                            feedback.plan = report.feedback.clone();
+                        }
+                    }
                     let reproducing = item.stage_kind() == Some(StageKind::Reproduce)
                         && !item.waives(stop::WAIVE_REPRO);
                     let repro = report
@@ -1201,6 +1209,7 @@ mod tests {
             repro: None,
             fixes: vec![],
             issue: None,
+            feedback: Vec::new(),
             screenshots: Vec::new(),
         })
     }
@@ -1291,6 +1300,56 @@ mod tests {
         assert_eq!(i.stage_kind(), Some(StageKind::Qc));
         assert!(matches!(i.state, ItemState::Waiting(_)));
         i
+    }
+
+    /// Feedback on the user's own pull request: Design must plan an answer
+    /// to every open comment, and the plan waits at the gate after it.
+    #[test]
+    fn a_feedback_plan_must_be_whole_and_waits_for_the_user() {
+        use crate::feedback::{CommentPlan, Feedback, FeedbackAction, OpenComment};
+        let mut i = WorkItem::new(
+            WorkItemId::numbered(71),
+            CityId::new("web"),
+            "t",
+            Pipeline::pr_feedback(),
+            AT,
+        );
+        i.feedback = Some(Feedback {
+            open: vec![OpenComment {
+                id: "T1".into(),
+                thread: true,
+                location: "a.rs:1".into(),
+                author: "bob".into(),
+                said: "rename".into(),
+            }],
+            plan: vec![],
+            posted: vec![],
+        });
+        enter(&mut i, 0, AT);
+        assert_eq!(i.stage_kind(), Some(StageKind::Spec));
+        let i = go(&i, Event::Dispatched);
+        assert!(advance(&i, report(&i, ReportStatus::Done), AT).is_err());
+        let Event::Reported(mut r) = report(&i, ReportStatus::Done) else {
+            unreachable!()
+        };
+        r.feedback = vec![CommentPlan {
+            id: "T1".into(),
+            action: FeedbackAction::Reply,
+            reply: "Done.".into(),
+            fix: String::new(),
+            resolve: true,
+            post: true,
+        }];
+        let i = go(&i, Event::Reported(r));
+        assert!(i.awaits_feedback_decision());
+        assert!(!i.feedback.as_ref().unwrap().needs_build());
+        let i = go(
+            &i,
+            Event::Answered {
+                note: "posted".into(),
+            },
+        );
+        assert!(matches!(i.state, ItemState::Done { .. }));
     }
 
     #[test]
@@ -1677,6 +1736,7 @@ mod tests {
             repro: None,
             fixes: vec![],
             issue: None,
+            feedback: Vec::new(),
             screenshots: Vec::new(),
         });
         assert!(advance(&i, stale, AT).is_err());

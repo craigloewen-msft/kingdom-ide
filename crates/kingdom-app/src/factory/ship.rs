@@ -307,6 +307,26 @@ async fn ship_pull_request(item: &WorkItem, number: u64) -> Event {
         }
     }
 
+    // The user's own pull request, answering its feedback: the fixes are on
+    // its branch, so the answers go out and it is done here. It is never
+    // approved or merged -- it waits on its reviewers, not on the factory.
+    if item.feedback.is_some() {
+        doing(format!("posting the answers to the feedback on #{number}"));
+        super::engine::note_command_started(id, "ship: answer the feedback", "gh api graphql");
+        let posted = super::engine::post_feedback_at_ship(item).await;
+        super::engine::note_command_finished(id, Some(i32::from(posted.is_err())));
+        let posted = match posted {
+            Ok(note) => note,
+            Err(why) => return Event::ShipRefused { why },
+        };
+        note(id, posted);
+        let (commit, into) = match crate::github::view(&city_root, number).await {
+            Ok((pull, _)) => (pull.head_sha, pull.head),
+            Err(_) => (String::new(), format!("#{number}")),
+        };
+        return Event::Shipped { commit, into };
+    }
+
     // 2. Approve it and ask GitHub to merge it.
     doing(format!("approving #{number} and asking GitHub to merge it"));
     super::engine::note_command_started(

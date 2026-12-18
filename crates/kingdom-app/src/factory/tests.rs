@@ -249,6 +249,7 @@ async fn an_orphaned_effect_is_picked_up_after_a_restart() {
             repro: None,
             fixes: vec![],
             issue: None,
+            feedback: Vec::new(),
             screenshots: Vec::new(),
         });
     }
@@ -1408,6 +1409,7 @@ async fn a_pull_request_review_cannot_report_done_without_findings() {
         repro: None,
         fixes: vec![],
         issue: None,
+        feedback: Vec::new(),
         screenshots: Vec::new(),
     };
     let refused = engine::accept_report(&run, report());
@@ -1810,6 +1812,7 @@ async fn designs_report_on_an_issue_needs_a_recommendation() {
         repro: None,
         fixes: vec![],
         issue: None,
+        feedback: Vec::new(),
         screenshots: Vec::new(),
     };
     let refused = engine::accept_report(&run, report);

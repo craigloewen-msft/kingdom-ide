@@ -383,10 +383,44 @@ impl Pipeline {
         )
     }
 
+    /// The line feedback on the user's own pull request takes. Design plans
+    /// an answer to every open comment; when none needs code the gate after
+    /// it posts the replies and the order is done. Otherwise the fixes are
+    /// built on the pull request's branch, reviewed, and Ship pushes them and
+    /// posts the replies -- it never approves or merges the user's own work.
+    pub fn pr_feedback() -> Self {
+        Self::built_in(
+            "pr-feedback",
+            "PR feedback",
+            &["own-pr"],
+            vec![
+                Stage::of(StageKind::Triage),
+                Stage::of(StageKind::Spec),
+                Stage::of(StageKind::Qc).gated(GatePolicy::Always),
+                Stage::of(StageKind::Build),
+                Stage::of(StageKind::Review),
+                Stage::of(StageKind::Qc).gated(GatePolicy::Always),
+                Stage::of(StageKind::Ship),
+            ],
+        )
+    }
+
+    /// Whether the line reviews someone else's pull request.
+    pub fn reviews_pull_request(&self) -> bool {
+        self.accepts.iter().any(|a| a == "pr")
+    }
+
+    /// Whether the line answers feedback on the user's own pull request.
+    pub fn answers_feedback(&self) -> bool {
+        self.accepts.iter().any(|a| a == "own-pr")
+    }
+
     /// The brief for `kind` on this line. A pull request's review differs
     /// from a feature's: its findings go to the user, not back to a builder.
     pub fn brief(&self, kind: StageKind) -> &'static str {
-        if kind == StageKind::Review && self.needs_pull_request() {
+        if kind == StageKind::Spec && self.answers_feedback() {
+            FEEDBACK_BRIEF
+        } else if kind == StageKind::Review && self.reviews_pull_request() {
             PR_REVIEW_BRIEF
         } else {
             kind.brief()
@@ -399,13 +433,14 @@ impl Pipeline {
             Self::change(),
             Self::feature(),
             Self::pr_review(),
+            Self::pr_feedback(),
         ]
     }
 
     /// Whether the line works on a pull request rather than a plain request,
     /// and so can only be fed from the pull requests screen or intake.
     pub fn needs_pull_request(&self) -> bool {
-        self.accepts.iter().any(|a| a == "pr")
+        self.accepts.iter().any(|a| a == "pr" || a == "own-pr")
     }
 
     /// Whether any of its agents change the work, as opposed to only reading
@@ -835,6 +870,18 @@ pub fn layered(layers: Vec<Vec<Pipeline>>) -> Vec<Pipeline> {
 
 /// The Review brief on a pull-request line: the user's three steps, in the
 /// order the review remit asks for them, ending in a report for QC.
+/// What Design does on a line that answers feedback on the user's own pull
+/// request.
+pub const FEEDBACK_BRIEF: &str =
+    "This is the user's own pull request, and others have commented on it. \
+Read the open comments below and the code they point at, and decide what to do about EACH one: \
+`reply` (answer it with no code change), `resolve` (close it with nothing to say: already done \
+or not applicable) or `fix` (the code must change; say what, and draft the reply to post once \
+it is pushed). Do not change any code yet. Pass `feedback` to report_stage: one entry per open \
+comment, `{id, action, reply, fix, resolve}`. Replies are posted as the user, only once he \
+approves them: write them in his voice, short and specific, and promise nothing he has not \
+decided.";
+
 pub const PR_REVIEW_BRIEF: &str =
     "Review this pull request. First say what it claims to do. Then test \
      that claim: build and run it, and if anything a browser can show changed, walk that \
@@ -1068,6 +1115,22 @@ signals = ["issue_reopened"]
     }
 
     #[test]
+    fn feedback_on_my_own_pull_request_is_planned_then_built_on_its_branch() {
+        let line = Pipeline::pr_feedback();
+        assert!(line.needs_pull_request() && line.answers_feedback());
+        assert!(!line.reviews_pull_request());
+        assert_eq!(line.brief(StageKind::Spec), FEEDBACK_BRIEF);
+        assert_eq!(line.spec_before_gate(2), Some(1));
+        let kinds: Vec<_> = line.stages.iter().map(|s| s.kind).collect();
+        assert!(kinds.contains(&StageKind::Build) && kinds.contains(&StageKind::Review));
+        assert!(line
+            .stages
+            .iter()
+            .filter(|s| s.kind == StageKind::Qc)
+            .all(|s| s.gate == GatePolicy::Always));
+    }
+
+    #[test]
     fn a_small_change_is_specified_before_it_builds() {
         let line = Pipeline::change();
         let spec = line.stages.iter().position(|s| s.kind == StageKind::Spec);
@@ -1080,7 +1143,7 @@ signals = ["issue_reopened"]
     fn a_pull_request_has_one_line_and_it_ships_through_github() {
         let lines: Vec<_> = Pipeline::built_ins()
             .into_iter()
-            .filter(|l| l.needs_pull_request())
+            .filter(|l| l.reviews_pull_request())
             .collect();
         assert_eq!(lines.len(), 1, "one route for a pull request");
         let pr = &lines[0];

@@ -371,6 +371,86 @@ pub async fn review_pull_request(project: &CityId, number: u64) -> Result<WorkIt
     confirm(&received.id, Some("pr-review")).inspect(|_| engine::nudge())
 }
 
+/// The user asked to address the feedback on his own pull request, given by
+/// its address (`https://github.com/o/r/pull/12` or `o/r#12`). The project
+/// is the one whose GitHub repository it is; the pull request must be his,
+/// since answering it posts as him and pushes to its branch. Returns the work
+/// order -- the one already answering it, if there is one.
+pub async fn address_pull_request(url: &str) -> Result<WorkItem, String> {
+    let (wanted, number) = github::parse_pull_request_url(url).ok_or(
+        "That is not a pull request's address. Paste one like \
+         https://github.com/owner/repo/pull/12.",
+    )?;
+    let projects: Vec<(CityId, PathBuf)> = {
+        let k = lock().map_err(|e| e.to_string())?;
+        k.cities
+            .iter()
+            .map(|c| (c.id.clone(), Path::new(&k.root).join(&c.path)))
+            .collect()
+    };
+    let mut found = None;
+    for (id, root) in projects {
+        if github::repository(&root)
+            .await
+            .is_ok_and(|r| r.to_lowercase() == wanted)
+        {
+            found = Some((id, root));
+            break;
+        }
+    }
+    let (project, root) = found.ok_or_else(|| {
+        format!("No project on this floor is a clone of {wanted}. Open the folder that holds it.")
+    })?;
+    let (pull, _) = github::view(&root, number).await?;
+    let me = github::viewer(&root).await?;
+    if !pull.author.eq_ignore_ascii_case(&me) {
+        return Err(format!(
+            "#{number} is by {}, not you ({me}). To look over someone else's pull request, \
+             use Review instead.",
+            pull.author
+        ));
+    }
+    let base = format!("pr:{wanted}#{number}");
+    let live = {
+        let k = lock().map_err(|e| e.to_string())?;
+        k.items
+            .iter()
+            .filter(|i| i.project == project && !i.state.is_settled())
+            .find(|i| {
+                i.intake_key()
+                    .is_some_and(|e| kingdom_core::sync::about(&base, &e.key))
+            })
+            .cloned()
+    };
+    if let Some(item) = live {
+        return Ok(item);
+    }
+    let discussion = github::discussion(&root, number).await?;
+    let feedback = kingdom_core::Feedback::from_discussion(&discussion, &pull.author);
+    if feedback.open.is_empty() {
+        return Err(format!(
+            "#{number} has no open comments from anyone else, so there is nothing to answer."
+        ));
+    }
+    let line = lines::find(&root, "pr-feedback")?;
+    let pr = External {
+        key: base,
+        number,
+        url: pull.url.clone(),
+    };
+    let request = format!(
+        "Address the feedback on my pull request #{number}: {}\n\n{}",
+        pull.title.trim(),
+        feedback.brief()
+    );
+    engine::create_with(&project, &request, line, |item| {
+        item.title = format!("Feedback on #{number}: {}", pull.title.trim());
+        item.fixes = Some(pr);
+        item.feedback = Some(feedback);
+    })
+    .inspect(|_| engine::nudge())
+}
+
 /// The line that fixes what a review found on pull request `pr`: triage
 /// reads the findings as it reads any request and picks among the lines
 /// that build. A bug fix when it cannot be asked or picks none of them.

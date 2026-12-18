@@ -289,6 +289,157 @@ pub async fn comment_issue(city_root: &Path, number: u64, body: &str) -> Result<
         .unwrap_or_else(|| format!("issue #{number}")))
 }
 
+/// One thing to send GitHub for feedback on the user's own pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedbackPost {
+    /// A reply in place, on an inline review thread.
+    ThreadReply { thread: String, body: String },
+    /// Mark an inline review thread resolved.
+    Resolve { thread: String },
+    /// A comment on the pull request's conversation, quoting what it answers.
+    Comment { comment: String, body: String },
+}
+
+impl FeedbackPost {
+    /// Names this post in [`kingdom_core::Feedback::posted`], so a retry
+    /// skips it once it has gone out. A reply's key carries a digest of its
+    /// words: one the user edits after a partial failure is new, and goes.
+    pub fn key(&self) -> String {
+        match self {
+            FeedbackPost::ThreadReply { thread, body } => {
+                format!("reply:{thread}:{:016x}", digest(body))
+            }
+            FeedbackPost::Resolve { thread } => format!("resolve:{thread}"),
+            FeedbackPost::Comment { comment, body } => {
+                format!("comment:{comment}:{:016x}", digest(body))
+            }
+        }
+    }
+}
+
+/// FNV-1a: stable across builds and runs, unlike `DefaultHasher`, so a key
+/// saved before a restart still matches after it.
+fn digest(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// What answering `feedback` sends, in order: the replies and resolutions
+/// the user left ticked, less any that already went out.
+pub fn feedback_posts(feedback: &kingdom_core::Feedback) -> Vec<FeedbackPost> {
+    let mut out = Vec::new();
+    let all = feedback_posts_all(feedback);
+    for p in all {
+        if !feedback.posted.contains(&p.key()) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn feedback_posts_all(feedback: &kingdom_core::Feedback) -> Vec<FeedbackPost> {
+    let mut out = Vec::new();
+    for p in feedback.plan.iter().filter(|p| p.post) {
+        let Some(c) = feedback.comment(&p.id) else {
+            continue;
+        };
+        let reply = p.reply.trim();
+        if c.thread {
+            if !reply.is_empty() {
+                out.push(FeedbackPost::ThreadReply {
+                    thread: c.id.clone(),
+                    body: reply.to_string(),
+                });
+            }
+            if p.resolve {
+                out.push(FeedbackPost::Resolve {
+                    thread: c.id.clone(),
+                });
+            }
+        } else if !reply.is_empty() {
+            let quoted: String = c.said.lines().take(3).map(|l| format!("> {l}\n")).collect();
+            out.push(FeedbackPost::Comment {
+                comment: c.id.clone(),
+                body: format!("@{} wrote:\n{quoted}\n{reply}", c.author),
+            });
+        }
+    }
+    out
+}
+
+/// Sends `posts` for pull request `number` with the user's own `gh`.
+/// Calls `sent` with each post's key as soon as GitHub takes it, so the
+/// caller can record it before the next is tried. Returns how many went out.
+pub async fn post_feedback(
+    city_root: &Path,
+    number: u64,
+    posts: &[FeedbackPost],
+    mut sent_one: impl FnMut(String),
+) -> Result<usize, String> {
+    for (done, post) in posts.iter().enumerate() {
+        let sent = match post {
+            FeedbackPost::ThreadReply { thread, body } => gh(
+                city_root,
+                &[
+                    "api",
+                    "graphql",
+                    "-f",
+                    "query=mutation($t:ID!,$b:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$t,body:$b}){comment{id}}}",
+                    "-f",
+                    &format!("t={thread}"),
+                    "-f",
+                    &format!("b={body}"),
+                ],
+            )
+            .await
+            .map(|_| ()),
+            FeedbackPost::Resolve { thread } => gh(
+                city_root,
+                &[
+                    "api",
+                    "graphql",
+                    "-f",
+                    "query=mutation($t:ID!){resolveReviewThread(input:{threadId:$t}){thread{id}}}",
+                    "-f",
+                    &format!("t={thread}"),
+                ],
+            )
+            .await
+            .map(|_| ()),
+            FeedbackPost::Comment { body, .. } => comment_issue(city_root, number, body).await.map(|_| ()),
+        };
+        sent.map_err(|e| {
+            format!(
+                "{done} of {} answers went out to #{number}; then GitHub refused one: {e}",
+                posts.len()
+            )
+        })?;
+        sent_one(post.key());
+    }
+    Ok(posts.len())
+}
+
+/// Reads a pull request's address: `https://github.com/o/r/pull/12`
+/// (with anything after it) or `o/r#12`. Returns `("o/r", 12)`, lowercased.
+pub fn parse_pull_request_url(text: &str) -> Option<(String, u64)> {
+    let text = text.trim();
+    if let Some((repo, n)) = text.split_once('#') {
+        if !repo.contains("://") && repo.matches('/').count() == 1 {
+            return Some((repo.to_lowercase(), n.trim().parse().ok()?));
+        }
+    }
+    let path = text.split_once("github.com/")?.1;
+    let mut parts = path.split(['/', '?', '#']);
+    let owner = parts.next().filter(|s| !s.is_empty())?;
+    let name = parts.next().filter(|s| !s.is_empty())?;
+    if parts.next()? != "pull" {
+        return None;
+    }
+    let n = parts.next()?.parse().ok()?;
+    Some((format!("{owner}/{name}").to_lowercase(), n))
+}
+
 /// Closes issue `number` with the user's own `gh`.
 pub async fn close_issue(city_root: &Path, number: u64) -> Result<(), String> {
     let n = number.to_string();
@@ -1116,6 +1267,97 @@ fn slug_of(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pull_requests_address_is_read_either_way() {
+        let want = Some(("microsoft/mxc".to_string(), 1954));
+        assert_eq!(
+            parse_pull_request_url("https://github.com/microsoft/mxc/pull/1954"),
+            want
+        );
+        assert_eq!(
+            parse_pull_request_url("https://github.com/Microsoft/mxc/pull/1954/files#r1"),
+            want
+        );
+        assert_eq!(parse_pull_request_url("microsoft/mxc#1954"), want);
+        assert_eq!(
+            parse_pull_request_url("https://github.com/microsoft/mxc/issues/1954"),
+            None
+        );
+        assert_eq!(parse_pull_request_url("nonsense"), None);
+    }
+
+    #[test]
+    fn only_ticked_answers_go_out_and_threads_are_answered_in_place() {
+        use kingdom_core::{CommentPlan, Feedback, FeedbackAction, OpenComment};
+        let open = |id: &str, thread| OpenComment {
+            id: id.into(),
+            thread,
+            location: String::new(),
+            author: "bob".into(),
+            said: "please".into(),
+        };
+        let plan = |id: &str, action, resolve, post| CommentPlan {
+            id: id.into(),
+            action,
+            reply: if action == FeedbackAction::Resolve {
+                String::new()
+            } else {
+                "ok".into()
+            },
+            fix: String::new(),
+            resolve,
+            post,
+        };
+        let f = Feedback {
+            open: vec![
+                open("T1", true),
+                open("T2", true),
+                open("R1", false),
+                open("C1", false),
+            ],
+            plan: vec![
+                plan("T1", FeedbackAction::Fix, true, true),
+                plan("T2", FeedbackAction::Resolve, true, true),
+                plan("R1", FeedbackAction::Reply, false, true),
+                plan("C1", FeedbackAction::Reply, false, false),
+            ],
+            posted: vec![],
+        };
+        let posts = feedback_posts(&f);
+        assert_eq!(
+            posts,
+            [
+                FeedbackPost::ThreadReply {
+                    thread: "T1".into(),
+                    body: "ok".into()
+                },
+                FeedbackPost::Resolve {
+                    thread: "T1".into()
+                },
+                FeedbackPost::Resolve {
+                    thread: "T2".into()
+                },
+                FeedbackPost::Comment {
+                    comment: "R1".into(),
+                    body: "@bob wrote:\n> please\n\nok".into()
+                },
+            ]
+        );
+        // A retry after GitHub took the first two sends only the rest.
+        let mut retry = f.clone();
+        retry.posted = posts[..2].iter().map(FeedbackPost::key).collect();
+        assert_eq!(feedback_posts(&retry), posts[2..]);
+        // ...but a reply the user rewrote after it went out goes again.
+        let mut edited = retry.clone();
+        let first = edited
+            .plan
+            .iter_mut()
+            .find(|p| matches!(&posts[0], FeedbackPost::ThreadReply { thread, .. } if *thread == p.id) || matches!(&posts[0], FeedbackPost::Comment { comment, .. } if *comment == p.id))
+            .unwrap();
+        first.reply.push_str(" (edited)");
+        assert_eq!(feedback_posts(&edited).len(), posts.len() - 1);
+    }
 
     const LISTING: &str = r#"[
       {"number": 12, "title": "Add the login page", "author": {"login": "ada"},
