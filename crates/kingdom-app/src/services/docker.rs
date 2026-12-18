@@ -173,6 +173,11 @@ pub(super) async fn stop(service: &RunningService) {
     wslc::stop(&service.handle);
 }
 
+/// Whether a container Kingdom raised is still running.
+pub(super) async fn standing(service: &RunningService) -> bool {
+    container_state(&service.handle).await == ContainerState::Running
+}
+
 /// Why nothing can be running, or `None` if the daemon answered.
 pub(super) async fn trouble() -> Option<String> {
     if let Err(e) = check_runtime() {
@@ -1429,6 +1434,60 @@ mod real_docker {
             let _ = docker(&["network", "rm", &network_name(&plan_key(&root, plan))]).await;
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A container that stops while the server still records it is started
+    /// again by the next turn's `require` (WO-220).
+    ///
+    /// The registry outlives the container: it still lists the service, so
+    /// `require` used to see nothing missing, never ran `docker start`, and left
+    /// the agent pointed at a database that did not answer.
+    #[tokio::test]
+    #[ignore = "needs a running Docker daemon"]
+    async fn a_container_that_stopped_under_a_live_plan_is_started_again() {
+        let _serial = ONE_AT_A_TIME.lock().await;
+        let root = std::env::temp_dir().join("kingdom-services-stopped-test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".kingdom")).expect("make the city");
+        std::fs::write(
+            root.join(kingdom_core::services::MANIFEST_PATH),
+            r#"
+            [[service]]
+            name  = "cache"
+            image = "redis:7-alpine"
+            port  = 6379
+            "#,
+        )
+        .expect("write the manifest");
+
+        let plan = PlanId::new("stopped-alice");
+        crate::services::require(&plan, &root)
+            .await
+            .expect("first raise");
+        let service = running_in(&plan, &root)[0].clone();
+
+        // The container exits on its own; the server's registry is untouched.
+        let _ = docker(&["stop", &service.handle]).await;
+        assert_ne!(
+            container_state(&service.handle).await,
+            ContainerState::Running
+        );
+
+        // The next turn begins.
+        let again = crate::services::require(&plan, &root).await;
+        let state = container_state(&service.handle).await;
+
+        reconcile(Vec::new()).await;
+        let _ = docker(&["rm", "-f", &service.handle]).await;
+        let _ = docker(&["network", "rm", &network_name(&plan_key(&root, &plan))]).await;
+        let _ = std::fs::remove_dir_all(&root);
+
+        again.expect("require must succeed");
+        assert_eq!(
+            state,
+            ContainerState::Running,
+            "a stopped container must be started again before the turn"
+        );
     }
 
     /// Two reconciles at once raise one container, not two.

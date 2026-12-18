@@ -748,18 +748,33 @@ pub async fn require(plan: &PlanId, city_root: &Path) -> Result<(), ServiceError
         let key = scope.key();
         let mut drawers: HashSet<PlanId> = HashSet::new();
         let mut missing = false;
+        // Containers we raised that are still listed: the listing outlives a
+        // container that exits, so each is asked whether it is still running.
+        let mut listed: Vec<RunningService> = Vec::new();
         {
             let registry = registry();
             for spec in &manifest.services {
                 let id = (key.clone(), spec.name.clone());
-                if !registry.running.contains_key(&id) {
-                    missing = true;
+                match registry.running.get(&id) {
+                    None => missing = true,
+                    Some(service) if service.ours && service.kind == "docker" => {
+                        listed.push(service.clone());
+                    }
+                    Some(_) => {}
                 }
                 // `raise` replaces the drawers, so keep everyone already in.
                 if let Some(users) = registry.users.get(&id) {
                     drawers.extend(users.iter().cloned());
                 }
             }
+        }
+        for service in &listed {
+            if missing {
+                break;
+            }
+            // A stopped container is raised again, which starts it with its
+            // volume intact (WO-220).
+            missing = !docker::standing(service).await;
         }
         if missing {
             drawers.insert(plan.clone());
@@ -2271,6 +2286,76 @@ mod tests {
     fn a_citys_key_is_stable() {
         let path = Path::new("/home/king/work/shopfront");
         assert_eq!(city_key(path), city_key(path));
+    }
+
+    /// A registered service whose container is no longer running is not
+    /// taken as standing (WO-220).
+    ///
+    /// The registry lives in the server, the container does not: a database
+    /// that exits after it was raised stays listed, and `require` used to
+    /// answer `Ok` from the listing alone -- never `docker start`ing it, and
+    /// leaving the agent pointed at a port nothing answers. The fixture's
+    /// handle names no container at all, so it cannot be running anywhere.
+    ///
+    /// Needs no daemon: with none, raising again is an `Err`; with one, the
+    /// registry is re-pointed at a container actually started. Both are
+    /// honest. Only `Ok` with the dead entry left in place is the bug.
+    #[tokio::test]
+    async fn a_registered_service_whose_container_stopped_is_not_taken_as_up() {
+        let root = std::env::temp_dir().join("kingdom-services-dead-well-test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".kingdom")).expect("make the city");
+        std::fs::write(
+            root.join(kingdom_core::services::MANIFEST_PATH),
+            "[[service]]\nname = \"db\"\nimage = \"postgres:16\"\nport = 5432\n",
+        )
+        .expect("write the manifest");
+        let plan = PlanId::new("dead-well-plan");
+        let key = plan_key(&root, &plan);
+        let id = (key.clone(), "db".to_string());
+        let dead = "kingdom-dead-well-test-no-such-container".to_string();
+        {
+            let mut registry = registry();
+            registry.running.insert(
+                id.clone(),
+                RunningService {
+                    name: "db".to_string(),
+                    what: "postgres:16".to_string(),
+                    host: "172.31.250.10".to_string(),
+                    port: 5432,
+                    endpoint: None,
+                    handle: dead.clone(),
+                    kind: "docker",
+                    scope: ServiceScope::City,
+                    key: key.clone(),
+                    ours: true,
+                },
+            );
+            registry
+                .users
+                .insert(id.clone(), [plan.clone()].into_iter().collect());
+        }
+
+        let answer = require(&plan, &root).await;
+        let still_dead = registry()
+            .running
+            .get(&id)
+            .is_some_and(|service| service.handle == dead);
+
+        let removed = {
+            let mut registry = registry();
+            registry.users.remove(&id);
+            registry.running.remove(&id)
+        };
+        if let Some(service) = removed.filter(|service| service.handle != dead) {
+            docker::stop(&service).await;
+        }
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(
+            !(answer.is_ok() && still_dead),
+            "require answered Ok for a database whose container is not running"
+        );
     }
 
     /// A plan closed twice must not decrement the count twice.
