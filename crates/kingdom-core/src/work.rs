@@ -305,6 +305,19 @@ pub struct StageReport {
     /// answer it, and the comment drafted either way.
     #[serde(default)]
     pub issue: Option<IssueVerdict>,
+    /// The few screenshots the agent picked as showing the change, so the
+    /// user sees them at the end of the report without opening the log.
+    #[serde(default)]
+    pub screenshots: Vec<Screenshot>,
+}
+
+/// One screenshot a stage report points at: a workspace-relative image path
+/// and a line saying what it shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Screenshot {
+    pub path: String,
+    #[serde(default)]
+    pub caption: String,
 }
 
 /// What Design recommends for a GitHub issue: build a fix, or answer it.
@@ -1035,6 +1048,15 @@ impl ItemPulse {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_stored_report_without_screenshots_still_loads() {
+        let r: StageReport =
+            serde_json::from_str(r#"{"stage":0,"attempt":1,"status":"Done","summary":"s"}"#)
+                .unwrap();
+        assert!(r.screenshots.is_empty());
+    }
+
     use super::*;
 
     #[test]
@@ -1198,6 +1220,7 @@ mod tests {
             repro: None,
             fixes: vec![],
             issue: None,
+            screenshots: Vec::new(),
         });
         item.checks.push(CheckResult {
             name: "tests".into(),

@@ -148,6 +148,7 @@ impl Story {
             summary: summary.into(),
             fixes: Vec::new(),
             issue: None,
+            screenshots: Vec::new(),
             evidence: evidence.iter().map(|e| e.to_string()).collect(),
             repro: self.item.repro.clone(),
         });

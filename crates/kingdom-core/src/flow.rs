@@ -1201,6 +1201,7 @@ mod tests {
             repro: None,
             fixes: vec![],
             issue: None,
+            screenshots: Vec::new(),
         })
     }
 
@@ -1676,6 +1677,7 @@ mod tests {
             repro: None,
             fixes: vec![],
             issue: None,
+            screenshots: Vec::new(),
         });
         assert!(advance(&i, stale, AT).is_err());
         let done = report(&i, ReportStatus::Done);

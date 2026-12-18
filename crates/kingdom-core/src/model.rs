@@ -171,8 +171,49 @@ impl Kingdom {
         let Some(plan) = self.plan(parent) else {
             return Vec::new();
         };
+        self.browser_tests_in(parent, &plan.transcript)
+    }
+
+    /// The screenshots from the browser tests that belong to the plan's latest
+    /// piece of work, and not to an earlier attempt at it.
+    ///
+    /// With `reported`, that is the tests run between the last two
+    /// `report_stage` calls -- the ones behind the report the user is reading.
+    /// Without it, the tests since the user last spoke, which is what a plain
+    /// conversation's final answer rests on.
+    pub fn latest_browser_shots(&self, parent: &PlanId, reported: bool) -> Vec<String> {
+        let Some(plan) = self.plan(parent) else {
+            return Vec::new();
+        };
+        let t = &plan.transcript;
+        let (start, end) = if reported {
+            let reports: Vec<usize> = t
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| matches!(e, Entry::Tool(c) if c.tool == "report_stage"))
+                .map(|(i, _)| i)
+                .collect();
+            match reports.as_slice() {
+                [] => (0, t.len()),
+                [only] => (0, *only),
+                [.., before, last] => (*before + 1, *last),
+            }
+        } else {
+            let start = t
+                .iter()
+                .rposition(|e| matches!(e, Entry::Message(m) if m.speaker == Speaker::User))
+                .map_or(0, |i| i + 1);
+            (start, t.len())
+        };
+        self.browser_tests_in(parent, &t[start..end])
+            .into_iter()
+            .flat_map(|run| run.screenshots)
+            .collect()
+    }
+
+    fn browser_tests_in(&self, parent: &PlanId, entries: &[Entry]) -> Vec<BrowserTestRun> {
         let mut out = Vec::new();
-        for entry in &plan.transcript {
+        for entry in entries {
             let Entry::Tool(call) = entry else { continue };
             if call.tool != "browser_test" {
                 continue;
@@ -5998,5 +6039,58 @@ mod browser_test_tests {
         assert_eq!(runs[0].task, "Click save");
         assert_eq!(runs[0].screenshots, vec![".kingdom/artifacts/shot-1.png"]);
         assert_eq!(runs[0].report.as_deref(), Some("PASS: saved"));
+    }
+
+    /// Only the browser tests behind the latest report (or since the user
+    /// last spoke) count, so a rework does not show an earlier attempt's UI.
+    #[test]
+    fn latest_browser_shots_skip_earlier_attempts() {
+        let mut parent = Plan::opened(
+            PlanId::new("p"),
+            CityId::new("c1"),
+            "Fix",
+            &ModelChoice::new("mock", None),
+            Workspace::in_place("/dev/testburg"),
+            Isolation::Shared,
+        );
+        let call = |p: &mut Plan, id: &str, tool: &str| {
+            p.begin_tool_call(ToolCall::started(id, tool, serde_json::json!({})))
+        };
+        call(&mut parent, "t1", "browser_test");
+        call(&mut parent, "r1", "report_stage");
+        parent
+            .transcript
+            .push(Entry::Message(Message::new(Speaker::User, "again")));
+        call(&mut parent, "t2", "browser_test");
+        let tester = |id: &str, on: &str, shot: &str, parent: &Plan| {
+            let mut t = Plan::spawned(PlanId::new(id), parent, on, "look");
+            t.begin_tool_call(ToolCall::started(
+                "s",
+                "browser_screenshot",
+                serde_json::json!({}),
+            ));
+            t.settle_tool_call(
+                "s",
+                ToolOutcome::produced(
+                    "shot",
+                    vec![ToolArtifact {
+                        path: shot.into(),
+                        media_type: "image/png".into(),
+                    }],
+                ),
+            );
+            t
+        };
+        let old = tester("a", "t1", "old.png", &parent);
+        let new = tester("b", "t2", "new.png", &parent);
+        let mut kingdom = Kingdom::unopened();
+        kingdom.plans = vec![parent.clone(), old.clone(), new.clone()];
+        let id = PlanId::new("p");
+        assert_eq!(kingdom.latest_browser_shots(&id, false), vec!["new.png"]);
+        // Before the second report the "latest report" is the first one.
+        assert_eq!(kingdom.latest_browser_shots(&id, true), vec!["old.png"]);
+        call(&mut parent, "r2", "report_stage");
+        kingdom.plans = vec![parent, old, new];
+        assert_eq!(kingdom.latest_browser_shots(&id, true), vec!["new.png"]);
     }
 }

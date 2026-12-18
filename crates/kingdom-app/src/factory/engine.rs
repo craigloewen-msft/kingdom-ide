@@ -933,6 +933,7 @@ pub fn accept_report(
         repro: report.repro,
         fixes: report.fixes,
         issue: report.issue,
+        screenshots: report.screenshots,
     });
     let saved = item.clone();
     store::save(&root, &saved).map_err(|e| format!("Could not keep the report: {e}"))?;

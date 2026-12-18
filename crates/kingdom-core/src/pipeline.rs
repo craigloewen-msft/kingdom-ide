@@ -125,7 +125,9 @@ impl StageKind {
             }
             StageKind::Build => {
                 "Make the change. Keep it as small as the request allows, add or update tests \
-                 for it, and run the project's tests before you report."
+                 for it, and run the project's tests before you report. If you tested it in a \
+                 browser, pass the few screenshots that best show what changed in \
+                 `screenshots` when you report, so the user sees them with your report."
             }
             StageKind::Integrate => {
                 "Bring the work together on the latest base branch, resolve any conflicts, \
@@ -146,7 +148,8 @@ impl StageKind {
                  are sent back to be fixed, tested and reviewed again before the user sees \
                  the work. Anything larger than a nit is blocking or should-fix and goes back to \
                  Build; a pass, or nits only, goes on with `fixes` empty. Nits stay in your \
-                 report only."
+                 report only. Pass the few screenshots that best show the change in \
+                 `screenshots`."
             }
             _ => "",
         }

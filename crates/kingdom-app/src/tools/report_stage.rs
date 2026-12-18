@@ -9,7 +9,7 @@
 //! second report in one turn, cannot move the work on twice.
 
 use super::{Refusal, Sandbox, Tool};
-use kingdom_core::{ReportStatus, ToolOutcome};
+use kingdom_core::{ReportStatus, Screenshot, ToolOutcome};
 use serde_json::{json, Value};
 
 pub const REPORTED: &str = "Report received. Your turn ends here; the factory moves the work on.";
@@ -33,7 +33,11 @@ impl Tool for ReportStage {
          should-fix finding, one per entry with its `path:line` (leave out nits); they are \
          sent back to be fixed and reviewed again before the user sees the work. At a \
          Design stage for a GitHub issue, also pass `issue`: whether to `fix` it or \
-         `comment` on it, why, the comment to its author, and whether to close it. This must be the only tool call in the response."
+         `comment` on it, why, the comment to its author, and whether to close it. \
+         If you tested in a browser, also pass `screenshots`: the two to five that best show \
+         what changed, each a `.kingdom/artifacts/` path from a screenshot or `browser_test` \
+         result with a one-line caption; they are shown at the end of your report. This must \
+         be the only tool call in the response."
             .to_string()
     }
 
@@ -53,6 +57,18 @@ impl Tool for ReportStage {
                     "type": "array",
                     "items": { "type": "string" },
                     "description": "Review only: each blocking or should-fix finding, with its path:line. Leave out nits."
+                },
+                "screenshots": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Workspace-relative path of the image." },
+                            "caption": { "type": "string", "description": "What it shows, in one line." }
+                        },
+                        "required": ["path"]
+                    },
+                    "description": "If you tested in a browser: the key screenshots of the change."
                 },
                 "repro": {
                     "type": "string",
@@ -96,6 +112,7 @@ pub struct Report {
     pub repro: Option<String>,
     pub fixes: Vec<String>,
     pub issue: Option<kingdom_core::IssueVerdict>,
+    pub screenshots: Vec<Screenshot>,
 }
 
 fn read(input: &Value) -> Result<Report, Refusal> {
@@ -171,6 +188,7 @@ fn read(input: &Value) -> Result<Report, Refusal> {
             })
         }
     };
+    let screenshots = screenshots(input.get("screenshots")).map_err(|d| bad(&d))?;
     Ok(Report {
         attempt,
         status,
@@ -179,7 +197,50 @@ fn read(input: &Value) -> Result<Report, Refusal> {
         repro,
         fixes,
         issue,
+        screenshots,
     })
+}
+
+/// The screenshots a report points at. A path must stay inside the workspace
+/// and name an image, because the page serves it from there as a picture.
+fn screenshots(value: Option<&Value>) -> Result<Vec<Screenshot>, String> {
+    let items = match value {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err("`screenshots` must be a list of {path, caption}".into()),
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let (path, caption) = match item {
+            Value::String(p) => (p.as_str(), ""),
+            Value::Object(o) => (
+                o.get("path").and_then(Value::as_str).unwrap_or(""),
+                o.get("caption").and_then(Value::as_str).unwrap_or(""),
+            ),
+            _ => return Err("each screenshot must be {path, caption}".into()),
+        };
+        let path = path.trim().trim_start_matches("./");
+        if path.is_empty() {
+            continue;
+        }
+        let image = [".png", ".jpg", ".jpeg", ".webp", ".gif"]
+            .iter()
+            .any(|ext| path.to_ascii_lowercase().ends_with(ext));
+        let inside = !path.starts_with('/')
+            && !std::path::Path::new(path)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir));
+        if !image || !inside {
+            return Err(format!(
+                "`{path}` is not an image inside the workspace; pass the workspace-relative path"
+            ));
+        }
+        out.push(Screenshot {
+            path: path.to_string(),
+            caption: caption.trim().to_string(),
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -212,6 +273,24 @@ mod tests {
         assert!(read(&json!({"attempt": 1, "status": "done", "summary": "x",
             "issue": {"recommendation": "fix", "comment": " "}}))
         .is_err());
+    }
+
+    #[test]
+    fn screenshots_are_read_and_checked() {
+        let r = read(&json!({"attempt": 1, "status": "done", "summary": "x",
+            "screenshots": [{"path": "./.kingdom/artifacts/a.png", "caption": " after "},
+                            ".kingdom/artifacts/b.jpg"]}))
+        .unwrap();
+        assert_eq!(r.screenshots.len(), 2);
+        assert_eq!(r.screenshots[0].path, ".kingdom/artifacts/a.png");
+        assert_eq!(r.screenshots[0].caption, "after");
+        let none = read(&json!({"attempt": 1, "status": "done", "summary": "x"})).unwrap();
+        assert!(none.screenshots.is_empty());
+        for bad in ["/etc/a.png", "../a.png", ".kingdom/notes.txt"] {
+            assert!(read(&json!({"attempt": 1, "status": "done", "summary": "x",
+                "screenshots": [{"path": bad}]}))
+            .is_err());
+        }
     }
 
     #[test]

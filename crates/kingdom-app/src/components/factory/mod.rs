@@ -13,7 +13,7 @@ mod items;
 mod ledger;
 mod lines;
 mod metrics;
-mod order;
+pub(crate) mod order;
 mod plant;
 mod qc;
 mod queue;

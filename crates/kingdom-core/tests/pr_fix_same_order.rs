@@ -24,6 +24,7 @@ fn done(item: &WorkItem) -> Event {
         repro: Some("cargo test x".into()),
         fixes: vec![],
         issue: None,
+        screenshots: Vec::new(),
     })
 }
 

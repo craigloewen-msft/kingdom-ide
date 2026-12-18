@@ -80,7 +80,13 @@
       "Focused cache tests passed; rename fixture exposed stale entries"
     ],
     "repro": null,
-    "fixes": []
+    "fixes": [],
+    "screenshots": [
+      {
+        "path": ".kingdom/artifacts/browser-screenshot-1797547586317074263.png",
+        "caption": "Report screenshot selection"
+      }
+    ]
   },
   "spec": null,
   "spec_approved": null,

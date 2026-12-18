@@ -2055,6 +2055,21 @@ fn Transcript(live: Memo<Option<Plan>>, follow: Follow) -> impl IntoView {
                 }
             }
         </For>
+        // A finished turn that tested in the browser ends with its pictures,
+        // so a manual change reaches the user with screenshots of what it did.
+        {move || {
+            let id = plan_id.get()?;
+            let idle = live.with(|p| p.as_ref().is_some_and(|p| !p.is_busy()));
+            idle.then(|| {
+                view! {
+                    <crate::components::factory::order::ReportShots
+                        run=id
+                        picked=Vec::new()
+                        reported=false
+                    />
+                }
+            })
+        }}
     }
 }
 

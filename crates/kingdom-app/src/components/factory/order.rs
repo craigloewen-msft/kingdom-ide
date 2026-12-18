@@ -510,6 +510,81 @@ pub(crate) fn VerdictBar(
     }
 }
 
+/// The screenshots at the end of a report: the ones the agent picked, or, if
+/// it picked none, the last few its browser tests took -- so a change tested
+/// in a browser always reaches QC with pictures of what it did.
+#[component]
+pub(crate) fn ReportShots(
+    run: kingdom_core::PlanId,
+    picked: Vec<kingdom_core::Screenshot>,
+    /// Whether this sits under a stage report (scope the fallback to the tests
+    /// behind that report) or at the end of a plain conversation (the tests
+    /// since the user last spoke).
+    #[prop(default = true)]
+    reported: bool,
+) -> impl IntoView {
+    let state = expect_context::<KingdomState>();
+    let from_tests = picked.is_empty();
+    let parent = run.clone();
+    let shots = Memo::new(move |_| {
+        if !from_tests {
+            return picked.clone();
+        }
+        let taken = state
+            .kingdom
+            .with(|k| k.latest_browser_shots(&parent, reported));
+        let skip = taken.len().saturating_sub(MAX_FALLBACK_SHOTS);
+        taken
+            .into_iter()
+            .skip(skip)
+            .map(|path| kingdom_core::Screenshot {
+                path,
+                caption: String::new(),
+            })
+            .collect()
+    });
+    move || {
+        let shots = shots.get();
+        (!shots.is_empty()).then(|| {
+            let head = if from_tests {
+                "Screenshots from the browser tests"
+            } else {
+                "Screenshots"
+            };
+            let items = shots
+                .into_iter()
+                .map(|s| {
+                    let link = crate::artifact::url(&run, &s.path);
+                    let image = link.clone();
+                    let alt = if s.caption.is_empty() {
+                        "A screenshot of the change".to_string()
+                    } else {
+                        s.caption.clone()
+                    };
+                    view! {
+                        <figure class="report-shot">
+                            <a class="deed-sight" href=link target="_blank" rel="noreferrer">
+                                <img src=image alt=alt/>
+                            </a>
+                            <figcaption class="small muted">{s.caption}</figcaption>
+                        </figure>
+                    }
+                })
+                .collect_view();
+            view! {
+                <div class="report-shots">
+                    <div class="small muted">{head}</div>
+                    <div class="report-browser-shots">{items}</div>
+                </div>
+            }
+        })
+    }
+}
+
+/// How many of the browser tests' own screenshots to show when the agent
+/// picked none.
+const MAX_FALLBACK_SHOTS: usize = 4;
+
 /// What travels with the item: its request, the last report, its checks.
 #[component]
 fn Traveler(item: Memo<Option<WorkItem>>) -> impl IntoView {
@@ -519,6 +594,7 @@ fn Traveler(item: Memo<Option<WorkItem>>) -> impl IntoView {
             {move || {
                 item.get()
                     .map(|i| {
+                        let run = i.run.clone();
                         let report = i.report.clone().map(|r| {
                             let stage = i
                                 .line
@@ -540,6 +616,7 @@ fn Traveler(item: Memo<Option<WorkItem>>) -> impl IntoView {
                                             .map(|e| view! { <li class="mono">{e.clone()}</li> })
                                             .collect_view()}
                                     </ul>
+                                    {run.map(|run| view! { <ReportShots run=run picked=r.screenshots.clone()/> })}
                                 </dd>
                             }
                         });

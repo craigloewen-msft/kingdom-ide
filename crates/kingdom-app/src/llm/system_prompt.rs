@@ -761,7 +761,9 @@ const FULL: &str = "You are in Work mode: you have full tool access and are work
      it rather than by assuming. To check a page, start it and hand the clicking to \
      `browser_test` -- say what to test and where, and a cheaper agent does it and reports \
      back. When the work is complete, let the user know what you did and \
-     what it means for them, concisely and without repeating output they can already see.";
+     what it means for them, concisely and without repeating output they can already see. The \
+     screenshots your last `browser_test` took are shown under your answer, so ask it to \
+     screenshot the parts of the page your change touched.";
 
 const CARRYING_OUT: &str = "You are carrying out a plan the user approved. It is above, in \
      the record of your own `propose_plan` call. Follow it; if you find it was wrong, say so \
