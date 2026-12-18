@@ -89,6 +89,9 @@ pub struct SystemPrompt {
     /// now right, and this says so; for a plan on the machine's network it is
     /// still wrong, and this still warns.
     pub services: String,
+    /// The user's own notes for this project, from his profile's
+    /// `prompt.toml`, or empty. See [`notes_block`].
+    pub notes: String,
 }
 
 /// One guidance file, and where it came from.
@@ -138,6 +141,7 @@ impl SystemPrompt {
             skills: crate::skills::discover(root),
             shared_machine: shared_machine_block(isolation),
             services: services_block(plan, city_root),
+            notes: notes_block(&city.name),
         }
     }
 
@@ -191,6 +195,14 @@ impl SystemPrompt {
             out.push_str("</available_skills>");
         }
 
+        // After the project's guidance and skills, because they are the
+        // user's word on top of the project's; before the remit, which must
+        // stay last.
+        if !self.notes.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(&self.notes);
+        }
+
         if !self.workspace.is_empty() {
             out.push_str("\n\n");
             out.push_str(&self.workspace);
@@ -208,6 +220,36 @@ impl SystemPrompt {
 
         out
     }
+}
+
+/// The user's notes for project `name`, from `prompt.toml` in his profile.
+/// A missing file says nothing; a broken one says nothing and logs why.
+fn notes_block(name: &str) -> String {
+    let path = crate::profile::home().join(kingdom_core::prompt_notes::FILE);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return String::new();
+    };
+    match kingdom_core::prompt_notes::parse(&text) {
+        Ok(notes) => render_notes(&kingdom_core::prompt_notes::for_project(&notes, name)),
+        Err(e) => {
+            eprintln!("{} is not valid and was skipped: {e}", path.display());
+            String::new()
+        }
+    }
+}
+
+fn render_notes(notes: &[&str]) -> String {
+    if notes.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "<user_notes>\nThe user's own instructions for work on this project. Follow them.\n",
+    );
+    for n in notes {
+        let _ = writeln!(out, "- {n}");
+    }
+    out.push_str("</user_notes>");
+    out
 }
 
 /// Phoenix's base prompt, with its opening saying where the agent works and
@@ -910,7 +952,21 @@ mod tests {
             skills: Vec::new(),
             shared_machine: shared_machine_block(isolation),
             services: String::new(),
+            notes: String::new(),
         }
+    }
+
+    #[test]
+    fn the_users_notes_come_before_the_remit() {
+        let mut p = prompt_with(Permissions::Full, true, kingdom_core::Isolation::Shared);
+        p.notes = render_notes(&["Send product bugs to org/app."]);
+        let out = p.render();
+        let notes = out
+            .find("Send product bugs to org/app.")
+            .expect("notes are rendered");
+        let remit = out.find(p.permissions.trim_start()).unwrap();
+        assert!(notes < remit, "the remit stays last");
+        assert!(render_notes(&[]).is_empty());
     }
 
     /// The case the content-hash dedup exists for, and the reason it is a

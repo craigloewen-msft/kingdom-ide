@@ -48,3 +48,21 @@
   table.leases tr.contested td:first-child { color: var(--red); }
   td.red { color: var(--red); }
 }
+
+// An issue's decision at the gate after Design: Fix, or Comment.
+.issue-decision {
+  margin-top: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+
+  .issue-choice {
+    border: 1px solid rgba(127, 127, 127, 0.3);
+    border-radius: 6px;
+    padding: 0.5rem 0.75rem;
+    summary { cursor: pointer; }
+  }
+
+  .issue-comment { width: 100%; font: inherit; }
+  .issue-rework .grow { flex: 1; }
+}

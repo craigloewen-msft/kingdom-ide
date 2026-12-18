@@ -249,7 +249,10 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
             });
             let in_packet = is_pull_request_review(&i) && has_findings;
             let seeable = seeable_at_gate && !in_packet;
-            let waiting = matches!(i.state, ItemState::Waiting(_)) && !in_packet;
+            // An issue's decision is made from its card at the packet's foot.
+            let waiting = matches!(i.state, ItemState::Waiting(_))
+                && !in_packet
+                && !i.awaits_issue_decision();
             let id_now = i.id.to_string();
             let for_remedy = StoredValue::new(i.clone());
             view! {
@@ -805,6 +808,14 @@ fn Packet(item: WorkItem) -> impl IntoView {
     });
     let reasons = item.risk_reasons.clone();
     let external = item.external.clone();
+    let decision = item
+        .awaits_issue_decision()
+        .then(|| {
+            item.issue_verdict
+                .clone()
+                .zip(external.as_ref().map(|e| e.url.clone()))
+        })
+        .flatten();
     let id_signal = Signal::derive(move || id.clone());
     // Tracked, not read once: the item can arrive before its plan does (a
     // fresh load), and the card must appear when the findings land -- the
@@ -971,7 +982,124 @@ fn Packet(item: WorkItem) -> impl IntoView {
                     </Suspense>
                 </dd>
             </dl>
+            {decision.map(|(verdict, url)| view! { <IssueDecision item=id_signal verdict=verdict url=url/> })}
         </div>
+    }
+}
+
+/// An issue waiting at the gate after Design: the two ways to settle it,
+/// with the one the agent recommends marked and open first. The sibling of
+/// [`ReviewPacket`] for an issue, and like it the item's whole verdict.
+///
+/// - Fix: approve the proposal; the line builds and ships it.
+/// - Comment: post the reply -- as edited here -- on the issue, closing it
+///   or not; the order finishes without a build.
+/// - Request changes: the proposal goes back to Design with a note.
+#[component]
+fn IssueDecision(
+    item: Signal<String>,
+    verdict: kingdom_core::IssueVerdict,
+    url: String,
+) -> impl IntoView {
+    use kingdom_core::IssueRecommendation as Rec;
+    let state = expect_context::<KingdomState>();
+    let recommended = verdict.recommendation;
+    let comment = RwSignal::new(verdict.comment.clone());
+    let close = RwSignal::new(verdict.close);
+    let note = RwSignal::new(String::new());
+    let post = Action::new(move |_: &()| {
+        let (id, body, close) = (
+            item.get_untracked(),
+            comment.get_untracked(),
+            close.get_untracked(),
+        );
+        async move {
+            match crate::factory_api::answer_issue(id, body, close).await {
+                Ok(i) => {
+                    state.error.set(None);
+                    absorb(state, i);
+                }
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+        }
+    });
+    let judge = Action::new(move |v: &Verdict| {
+        let (id, v) = (item.get_untracked(), v.clone());
+        async move {
+            match crate::factory_api::qc_verdict(id, v).await {
+                Ok(i) => {
+                    state.error.set(None);
+                    absorb(state, i);
+                }
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+        }
+    });
+    let busy = move || post.pending().get() || judge.pending().get();
+    let pill = move |r: Rec| {
+        (r == recommended)
+            .then(|| view! { <span class="report-verdict verdict-merge">"Recommended"</span> })
+    };
+    view! {
+        <section class="issue-decision">
+            <h3>"Decide this issue"</h3>
+            {(!verdict.reason.is_empty()).then(|| view! { <p class="small">{verdict.reason.clone()}</p> })}
+            <details class="issue-choice" open=recommended == Rec::Fix>
+                <summary><b>"1. Fix"</b>" " {pill(Rec::Fix)}</summary>
+                <p class="muted small">"Approve the proposal above; the line builds the fix and ships it."</p>
+                <button
+                    class="btn primary"
+                    disabled=busy
+                    on:click=move |_| { judge.dispatch(Verdict::Accept); }
+                >
+                    "Approve fix"
+                </button>
+            </details>
+            <details class="issue-choice" open=recommended == Rec::Comment>
+                <summary><b>"2. Comment"</b>" " {pill(Rec::Comment)}</summary>
+                <p class="muted small">"Posted on the issue as you, with your GitHub login. Nothing is built."</p>
+                <textarea
+                    class="issue-comment"
+                    rows="6"
+                    prop:value=move || comment.get()
+                    on:input=move |ev| comment.set(event_target_value(&ev))
+                ></textarea>
+                <div class="row">
+                    <label class="small">
+                        <input
+                            type="checkbox"
+                            prop:checked=move || close.get()
+                            on:change=move |ev| close.set(event_target_checked(&ev))
+                        />
+                        " Close the issue"
+                    </label>
+                    <span class="right"></span>
+                    <a class="btn" href=url target="_blank" rel="noopener">"Open on GitHub"</a>
+                    <button
+                        class="btn primary"
+                        disabled=move || busy() || comment.with(|c| c.trim().is_empty())
+                        on:click=move |_| { post.dispatch(()); }
+                    >
+                        {move || if close.get() { "Post comment and close" } else { "Post comment" }}
+                    </button>
+                </div>
+            </details>
+            <div class="row issue-rework">
+                <input
+                    class="grow"
+                    placeholder="What should the proposal change?"
+                    prop:value=move || note.get()
+                    on:input=move |ev| note.set(event_target_value(&ev))
+                />
+                <button
+                    class="btn"
+                    disabled=move || busy() || note.with(|n| n.trim().is_empty())
+                    on:click=move |_| { judge.dispatch(Verdict::Rework { note: note.get_untracked() }); }
+                >
+                    "Request changes"
+                </button>
+            </div>
+        </section>
     }
 }
 

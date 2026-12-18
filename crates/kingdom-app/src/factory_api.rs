@@ -87,6 +87,20 @@ pub async fn qc_verdict(id: String, verdict: Verdict) -> Result<WorkItem, Server
     .map_err(fail)
 }
 
+/// "Post comment" on an issue's decision at the gate after Design: posts the
+/// comment (as the user edited it) on the issue, closes it if `close`, and
+/// finishes the order without building. Returns the order.
+#[server(AnswerIssue, "/api")]
+pub async fn answer_issue(
+    id: String,
+    comment: String,
+    close: bool,
+) -> Result<WorkItem, ServerFnError> {
+    crate::factory::engine::answer_issue(&kingdom_core::WorkItemId::new(id), &comment, close)
+        .await
+        .map_err(fail)
+}
+
 /// "Review" on the Pull requests screen: the pull request becomes a work
 /// order on the PR review line. Returns it.
 #[server(ReviewPullRequest, "/api")]

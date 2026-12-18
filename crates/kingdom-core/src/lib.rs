@@ -35,6 +35,7 @@ pub mod naming;
 pub mod permissions;
 pub mod pipeline;
 pub mod plant;
+pub mod prompt_notes;
 pub mod proposal;
 pub mod pull_request;
 pub mod queue;

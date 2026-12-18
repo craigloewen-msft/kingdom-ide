@@ -301,6 +301,53 @@ pub struct StageReport {
     /// line that builds, they are sent back to be fixed before QC.
     #[serde(default)]
     pub fixes: Vec<String>,
+    /// From Design, for an item about a GitHub issue: whether to fix it or
+    /// answer it, and the comment drafted either way.
+    #[serde(default)]
+    pub issue: Option<IssueVerdict>,
+}
+
+/// What Design recommends for a GitHub issue: build a fix, or answer it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueRecommendation {
+    #[serde(alias = "Fix")]
+    Fix,
+    #[serde(alias = "Comment")]
+    Comment,
+}
+
+impl IssueRecommendation {
+    pub fn key(&self) -> &'static str {
+        match self {
+            IssueRecommendation::Fix => "fix",
+            IssueRecommendation::Comment => "comment",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim() {
+            "fix" => Some(IssueRecommendation::Fix),
+            "comment" => Some(IssueRecommendation::Comment),
+            _ => None,
+        }
+    }
+}
+
+/// Design's verdict on a GitHub issue, which the user decides at the gate
+/// after it: approve the fix, or post the comment (edited if he likes) and
+/// close the issue or not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueVerdict {
+    pub recommendation: IssueRecommendation,
+    /// Why, in a sentence or two, for the user.
+    #[serde(default)]
+    pub reason: String,
+    /// The reply to the person who filed the issue.
+    pub comment: String,
+    /// Whether the agent suggests closing the issue with the comment.
+    #[serde(default)]
+    pub close: bool,
 }
 
 /// One check run before shipping.
@@ -622,6 +669,9 @@ pub struct WorkItem {
     /// The issue or pull request it is about, if any.
     #[serde(default)]
     pub external: Option<crate::intake::External>,
+    /// Design's recommendation for the GitHub issue the item is about.
+    #[serde(default)]
+    pub issue_verdict: Option<IssueVerdict>,
     /// The pull request this item's work is a fix for. Its run is cut on the
     /// pull request's branch, and Ship pushes there and merges it on GitHub.
     #[serde(default)]
@@ -701,6 +751,23 @@ impl WorkItem {
             .map(|e| e.number)
     }
 
+    /// The GitHub issue it is about, if it is about one.
+    pub fn issue_number(&self) -> Option<u64> {
+        self.external
+            .as_ref()
+            .filter(|e| e.key.starts_with("issue:"))
+            .map(|e| e.number)
+    }
+
+    /// Whether it waits at the gate after Design with a choice to make about
+    /// a GitHub issue: fix it, or answer it with a comment.
+    pub fn awaits_issue_decision(&self) -> bool {
+        self.issue_verdict.is_some()
+            && self.issue_number().is_some()
+            && matches!(self.state, ItemState::Waiting(_))
+            && self.line.spec_before_gate(self.stage).is_some()
+    }
+
     /// A new item at the first stage of `line`.
     pub fn new(
         id: WorkItemId,
@@ -737,6 +804,7 @@ impl WorkItem {
             spend: Vec::new(),
             from_request: None,
             external: None,
+            issue_verdict: None,
             fixes: None,
             since: None,
             reviewed: None,
@@ -1129,6 +1197,7 @@ mod tests {
             evidence: vec!["test output".into()],
             repro: None,
             fixes: vec![],
+            issue: None,
         });
         item.checks.push(CheckResult {
             name: "tests".into(),
@@ -1182,6 +1251,23 @@ impl CommandRun {
 #[cfg(test)]
 mod command_tests {
     use super::*;
+
+    #[test]
+    fn an_issue_recommendation_reads_either_spelling_and_writes_lowercase() {
+        for (text, want) in [
+            ("\"fix\"", IssueRecommendation::Fix),
+            ("\"Fix\"", IssueRecommendation::Fix),
+            ("\"comment\"", IssueRecommendation::Comment),
+            ("\"Comment\"", IssueRecommendation::Comment),
+        ] {
+            let got: IssueRecommendation = serde_json::from_str(text).unwrap();
+            assert_eq!(got, want);
+        }
+        assert_eq!(
+            serde_json::to_string(&IssueRecommendation::Comment).unwrap(),
+            "\"comment\""
+        );
+    }
 
     fn item() -> WorkItem {
         let mut v = serde_json::to_value(WorkItem::new(

@@ -147,6 +147,7 @@ impl Story {
             status,
             summary: summary.into(),
             fixes: Vec::new(),
+            issue: None,
             evidence: evidence.iter().map(|e| e.to_string()).collect(),
             repro: self.item.repro.clone(),
         });

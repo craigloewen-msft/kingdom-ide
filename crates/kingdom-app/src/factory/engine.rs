@@ -906,6 +906,18 @@ pub fn accept_report(
                 .into(),
         );
     }
+    if item.line.stages.get(stage).map(|s| s.kind) == Some(StageKind::Spec)
+        && item.issue_number().is_some()
+        && matches!(report.status, kingdom_core::ReportStatus::Done)
+        && report.issue.is_none()
+    {
+        return Err(
+            "This work is about a GitHub issue. Pass `issue` with your recommendation (`fix` \
+             or `comment`), why, the comment to its author and whether to close it, then \
+             report again."
+                .into(),
+        );
+    }
     if item.line.stages.get(stage).map(|s| s.kind) == Some(StageKind::Spec) {
         let written = draft
             .and_then(|d| std::fs::read_to_string(d).ok())
@@ -920,10 +932,40 @@ pub fn accept_report(
         evidence: report.evidence,
         repro: report.repro,
         fixes: report.fixes,
+        issue: report.issue,
     });
     let saved = item.clone();
     store::save(&root, &saved).map_err(|e| format!("Could not keep the report: {e}"))?;
     Ok(())
+}
+
+/// "Post comment" on an issue's decision: posts `comment` on the issue with
+/// the user's own `gh`, closes it if `close`, and finishes the item without
+/// building anything. Only while it waits at the gate after Design with a
+/// recommendation; the agent never posts.
+pub async fn answer_issue(id: &WorkItemId, comment: &str, close: bool) -> Result<WorkItem, String> {
+    let comment = comment.trim();
+    if comment.is_empty() {
+        return Err("Write the comment to post, or choose Fix.".into());
+    }
+    let item = item(id).ok_or_else(|| format!("{id} is no longer in the factory."))?;
+    if !item.awaits_issue_decision() {
+        return Err(format!("{id} is not waiting for a decision on its issue."));
+    }
+    let number = item.issue_number().unwrap_or_default();
+    let root = project_root(&item.project).ok_or_else(|| format!("{id}'s project is gone."))?;
+    let url = crate::github::comment_issue(&root, number, comment).await?;
+    let note = if close {
+        crate::github::close_issue(&root, number)
+            .await
+            .map_err(|e| {
+                format!("The comment is posted ({url}), but closing issue #{number} failed: {e}")
+            })?;
+        format!("Commented on issue #{number} and closed it: {url}")
+    } else {
+        format!("Commented on issue #{number}: {url}")
+    };
+    apply(id, Event::Answered { note })
 }
 
 /// Records which run an item's stages happen in.

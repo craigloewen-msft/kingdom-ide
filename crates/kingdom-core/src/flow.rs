@@ -254,6 +254,9 @@ pub fn advance(item: &WorkItem, event: Event, at: Option<Timestamp>) -> Result<W
             match report.status {
                 ReportStatus::Done => {
                     next.log(at, TrailKind::Reported, report.summary.clone());
+                    if item.stage_kind() == Some(StageKind::Spec) && item.issue_number().is_some() {
+                        next.issue_verdict = report.issue.clone();
+                    }
                     let reproducing = item.stage_kind() == Some(StageKind::Reproduce)
                         && !item.waives(stop::WAIVE_REPRO);
                     let repro = report
@@ -661,7 +664,12 @@ pub fn enter(item: &mut WorkItem, s: usize, at: Option<Timestamp>) {
                 item.stage += 1;
             }
             Executor::Gate => {
-                if stage.gate == GatePolicy::Always {
+                // Answering an issue posts to GitHub, which only the user may
+                // say yes to: that choice stops even on a `never` gate.
+                let issue_choice = item.issue_verdict.is_some()
+                    && item.issue_number().is_some()
+                    && item.line.spec_before_gate(item.stage).is_some();
+                if stage.gate == GatePolicy::Always || issue_choice {
                     let reasons: Vec<String> = gate::review_reasons(item)
                         .iter()
                         .map(ReviewReason::describe)
@@ -1084,6 +1092,7 @@ mod tests {
     use super::*;
     use crate::pipeline::{GatePolicy, Pipeline};
     use crate::work::WorkItemId;
+    use crate::work::{IssueRecommendation, IssueVerdict};
     use crate::{CityId, Isolation};
 
     const AT: Option<Timestamp> = Some(Timestamp(1));
@@ -1191,6 +1200,7 @@ mod tests {
             evidence: vec![],
             repro: None,
             fixes: vec![],
+            issue: None,
         })
     }
 
@@ -1307,6 +1317,78 @@ mod tests {
             );
             assert!(v.stage.is_some());
         }
+    }
+
+    fn issue_item(line: Pipeline) -> WorkItem {
+        let mut i = WorkItem::new(WorkItemId::numbered(71), CityId::new("docs"), "t", line, AT);
+        i.external = Some(crate::intake::External {
+            key: "issue:o/docs#9".into(),
+            number: 9,
+            url: "https://github.com/o/docs/issues/9".into(),
+        });
+        enter(&mut i, 0, AT);
+        go(&i, Event::Dispatched)
+    }
+
+    fn answer(recommendation: IssueRecommendation) -> IssueVerdict {
+        IssueVerdict {
+            recommendation,
+            reason: "Wrong repo.".into(),
+            comment: "Please file this at o/tech.".into(),
+            close: true,
+        }
+    }
+
+    #[test]
+    fn designs_issue_verdict_waits_for_the_user_even_at_a_never_gate() {
+        let mut line = Pipeline::change();
+        line.stages[2].gate = GatePolicy::Never;
+        let i = issue_item(line);
+        let verdict = answer(IssueRecommendation::Comment);
+        let i = go(
+            &i,
+            Event::Reported(StageReport {
+                issue: Some(verdict.clone()),
+                ..report_of(&i)
+            }),
+        );
+        assert!(matches!(i.state, ItemState::Waiting(_)), "{:?}", i.state);
+        assert_eq!(i.issue_verdict, Some(verdict));
+        assert!(i.awaits_issue_decision());
+
+        // Comment: answered and finished, nothing built.
+        let done = go(
+            &i,
+            Event::Answered {
+                note: "Commented on issue #9.".into(),
+            },
+        );
+        assert!(matches!(done.state, ItemState::Done { .. }));
+        // Fix: the ordinary approval, on to Build.
+        let fix = go(&i, Event::Verdict(Verdict::Accept));
+        assert_eq!(fix.stage_kind(), Some(StageKind::Build));
+    }
+
+    #[test]
+    fn an_issue_verdict_is_ignored_off_an_issue() {
+        let mut line = Pipeline::change();
+        line.stages[2].gate = GatePolicy::Never;
+        let mut i = WorkItem::new(WorkItemId::numbered(72), CityId::new("web"), "t", line, AT);
+        enter(&mut i, 0, AT);
+        let i = go(&i, Event::Dispatched);
+        let i = go(
+            &i,
+            Event::Reported(StageReport {
+                issue: Some(answer(IssueRecommendation::Fix)),
+                ..report_of(&i)
+            }),
+        );
+        assert!(i.issue_verdict.is_none());
+        assert_eq!(
+            i.stage_kind(),
+            Some(StageKind::Build),
+            "the never gate is walked"
+        );
     }
 
     #[test]
@@ -1593,6 +1675,7 @@ mod tests {
             evidence: vec![],
             repro: None,
             fixes: vec![],
+            issue: None,
         });
         assert!(advance(&i, stale, AT).is_err());
         let done = report(&i, ReportStatus::Done);
@@ -1830,6 +1913,7 @@ mod tests {
             i,
             Event::Reported(StageReport {
                 fixes: fixes.iter().map(|f| f.to_string()).collect(),
+                issue: None,
                 ..report_of(i)
             }),
         )

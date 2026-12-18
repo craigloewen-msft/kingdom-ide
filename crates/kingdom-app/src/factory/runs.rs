@@ -230,6 +230,11 @@ pub fn stage_prompt(
             ));
         }
     }
+    if s.kind == kingdom_core::StageKind::Spec {
+        if let Some(n) = item.issue_number() {
+            out.push_str(&format!("\n\n{}", issue_brief(n)));
+        }
+    }
     if let Some(note) = &item.rework {
         out.push_str(&format!("\n\nThis was sent back to you:\n{note}"));
     }
@@ -252,6 +257,22 @@ pub fn stage_prompt(
          call report_stage with status \"blocked\" and say what is in the way."
     ));
     out
+}
+
+/// What Design is told about an item that came from GitHub issue `number`:
+/// a fix is one answer, a reply is the other, and the user picks.
+pub fn issue_brief(number: u64) -> String {
+    format!(
+        "This came from GitHub issue #{number}. Fixing it in code is one answer; a reply is \
+         the other. Recommend a reply when the issue is in the wrong place, asks for \
+         something out of scope, needs more information before anyone can act, repeats \
+         another issue, or is already fixed. Either way, pass `issue` to report_stage: \
+         `recommendation` (`fix` or `comment`), `reason` (a sentence for the user), \
+         `comment` (the reply to the issue's author -- draft one even when you recommend \
+         a fix, so the user can choose it) and `close` (whether to close the issue with \
+         it). Nothing is posted until the user approves it; do not promise anything in \
+         the comment the project has not decided."
+    )
 }
 
 /// The line a stage prompt opens with: `[WO-12 Title -- Build, attempt 2]`.

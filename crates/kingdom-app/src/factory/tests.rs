@@ -248,6 +248,7 @@ async fn an_orphaned_effect_is_picked_up_after_a_restart() {
             evidence: vec![],
             repro: None,
             fixes: vec![],
+            issue: None,
         });
     }
 
@@ -1405,6 +1406,7 @@ async fn a_pull_request_review_cannot_report_done_without_findings() {
         evidence: vec![],
         repro: None,
         fixes: vec![],
+        issue: None,
     };
     let refused = engine::accept_report(&run, report());
     assert!(
@@ -1634,4 +1636,184 @@ async fn marking_seen_finds_the_project_under_the_opened_folder() {
     .expect("a git project's pull request can be marked seen");
     assert_eq!(mark.head, "h1");
     assert!(mark.seen_only);
+}
+
+/// "Post comment" on an issue's decision posts through the user's `gh`,
+/// closes the issue only when ticked, and finishes the order unbuilt.
+#[tokio::test]
+async fn answering_an_issue_posts_the_comment_and_closes_only_when_asked() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let gh = floor.project.parent().unwrap().join("gh-fake");
+    std::fs::create_dir_all(&gh).unwrap();
+    let script = gh.join("gh");
+    let calls = gh.join("calls");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> {c}\ncase \"$1 $2\" in\n\
+             \"issue comment\") cat > {c}.body; echo https://github.com/acme/testburg/issues/9#issuecomment-1 ;;\n\
+             \"issue close\") ;;\n\
+             *) echo \"fake gh does not know $*\" >&2; exit 1 ;;\nesac\n",
+            c = calls.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    *crate::github::testing::GH.lock().unwrap() = Some(script.display().to_string());
+    struct Unset;
+    impl Drop for Unset {
+        fn drop(&mut self) {
+            *crate::github::testing::GH
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+    let _unset = Unset;
+
+    let at_decision = |close: bool| {
+        let mut item = WorkItem::new(
+            WorkItemId::new(format!("WO-{}", if close { 91 } else { 92 })),
+            CityId::new("c1"),
+            "Where are the API docs?",
+            Pipeline::change(),
+            None,
+        );
+        item.external = Some(kingdom_core::External {
+            key: "issue:acme/testburg#9".into(),
+            number: 9,
+            url: "https://github.com/acme/testburg/issues/9".into(),
+        });
+        item.issue_verdict = Some(kingdom_core::IssueVerdict {
+            recommendation: kingdom_core::IssueRecommendation::Comment,
+            reason: "Wrong repo.".into(),
+            comment: "draft".into(),
+            close,
+        });
+        item.stage = 2;
+        item.state = ItemState::Waiting(Default::default());
+        lock().unwrap().items.push(item.clone());
+        item.id
+    };
+
+    // Not at a decision: refused, nothing posted.
+    let plain = engine::create(&CityId::new("c1"), "Add a greeting", line()).unwrap();
+    assert!(engine::answer_issue(&plain.id, "hi", false).await.is_err());
+    assert!(!calls.exists(), "nothing reached gh");
+
+    let open = at_decision(false);
+    let done = engine::answer_issue(&open, " Please file this at acme/app. ", false)
+        .await
+        .unwrap();
+    assert!(
+        matches!(done.state, ItemState::Done { .. }),
+        "{:?}",
+        done.state
+    );
+    let log = std::fs::read_to_string(&calls).unwrap();
+    assert!(log.contains("issue comment 9 --body-file -"), "{log}");
+    assert!(
+        !log.contains("issue close"),
+        "left open when unticked: {log}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(format!("{}.body", calls.display())).unwrap(),
+        "Please file this at acme/app.",
+        "the user's edit is what is posted"
+    );
+
+    let shut = at_decision(true);
+    let done = engine::answer_issue(&shut, "Closing: wrong repo.", true)
+        .await
+        .unwrap();
+    assert!(matches!(done.state, ItemState::Done { ref note } if note.contains("closed")));
+    assert!(std::fs::read_to_string(&calls)
+        .unwrap()
+        .contains("issue close 9"));
+}
+
+#[test]
+fn designs_prompt_offers_a_comment_only_for_an_issue() {
+    let mut item = WorkItem::new(
+        WorkItemId::new("WO-1"),
+        CityId::new("c1"),
+        "title",
+        Pipeline::change(),
+        None,
+    );
+    let design = item
+        .line
+        .stages
+        .iter()
+        .position(|s| s.kind == StageKind::Spec)
+        .unwrap();
+    assert!(!super::runs::stage_prompt(&item, design, 1, None, true).contains("`issue`"));
+    item.external = Some(kingdom_core::External {
+        key: "issue:o/r#4".into(),
+        number: 4,
+        url: "u".into(),
+    });
+    let p = super::runs::stage_prompt(&item, design, 1, None, true);
+    assert!(
+        p.contains("GitHub issue #4") && p.contains("`comment`"),
+        "{p}"
+    );
+}
+
+/// Design on an issue must say Fix or Comment: a report without the choice
+/// is refused, so the user is never skipped past the decision.
+#[tokio::test]
+async fn designs_report_on_an_issue_needs_a_recommendation() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let run = kingdom_core::PlanId::new("plan-issue-design");
+    let mut item = WorkItem::new(
+        WorkItemId::numbered(139),
+        CityId::new("c1"),
+        "Where are the API docs?",
+        Pipeline::change(),
+        None,
+    );
+    item.external = Some(kingdom_core::External {
+        key: "issue:acme/testburg#9".into(),
+        number: 9,
+        url: "https://github.com/acme/testburg/issues/9".into(),
+    });
+    item.stage = 1;
+    item.run = Some(run.clone());
+    item.pending_effect = Some(kingdom_core::Effect::StartRun {
+        stage: 1,
+        attempt: 1,
+    });
+    let mut plan = kingdom_core::Plan::opened(
+        run.clone(),
+        CityId::new("c1"),
+        "Design",
+        &kingdom_core::ModelChoice::new("mock", None),
+        kingdom_core::Workspace::in_place(floor.project.to_string_lossy()),
+        kingdom_core::Isolation::Shared,
+    );
+    plan.managed_by = Some(item.id.clone());
+    {
+        let mut k = lock().unwrap();
+        k.items.push(item.clone());
+        k.insert(plan);
+    }
+    let report = crate::tools::report_stage::Report {
+        attempt: 1,
+        status: ReportStatus::Done,
+        summary: "Point them at the docs".into(),
+        evidence: vec![],
+        repro: None,
+        fixes: vec![],
+        issue: None,
+    };
+    let refused = engine::accept_report(&run, report);
+    assert!(
+        refused.as_ref().is_err_and(|e| e.contains("`issue`")),
+        "{refused:?}"
+    );
+    let still = engine::item(&item.id).unwrap();
+    assert!(still.report.is_none(), "nothing recorded");
 }

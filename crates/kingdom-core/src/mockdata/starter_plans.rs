@@ -144,6 +144,7 @@ pub fn review_items(cities: &[City], plans: &[Plan]) -> Vec<WorkItem> {
         status: crate::ReportStatus::Done,
         summary: "Review complete. Two correctness findings are ready.".into(),
         fixes: Vec::new(),
+        issue: None,
         evidence: vec!["Focused cache tests passed; rename fixture exposed stale entries".into()],
         repro: None,
     });

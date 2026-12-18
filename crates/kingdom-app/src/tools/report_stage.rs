@@ -31,7 +31,9 @@ impl Tool for ReportStage {
          the one command that runs the test you wrote, which must fail now and pass once \
          the problem is fixed. At a Review stage, also pass `fixes`: each blocking or \
          should-fix finding, one per entry with its `path:line` (leave out nits); they are \
-         sent back to be fixed and reviewed again before the user sees the work. This must be the only tool call in the response."
+         sent back to be fixed and reviewed again before the user sees the work. At a \
+         Design stage for a GitHub issue, also pass `issue`: whether to `fix` it or \
+         `comment` on it, why, the comment to its author, and whether to close it. This must be the only tool call in the response."
             .to_string()
     }
 
@@ -55,6 +57,17 @@ impl Tool for ReportStage {
                 "repro": {
                     "type": "string",
                     "description": "Reproduce only: the command that runs your failing test, from the workspace root."
+                },
+                "issue": {
+                    "type": "object",
+                    "description": "Design, for a GitHub issue only: fix it or answer it. Draft the comment either way.",
+                    "properties": {
+                        "recommendation": { "type": "string", "enum": ["fix", "comment"] },
+                        "reason": { "type": "string", "description": "Why, in a sentence or two, for the user." },
+                        "comment": { "type": "string", "description": "The reply to the person who filed the issue, in markdown." },
+                        "close": { "type": "boolean", "description": "Whether to close the issue with the comment." }
+                    },
+                    "required": ["recommendation", "comment"]
                 }
             },
             "required": ["attempt", "status", "summary"]
@@ -82,6 +95,7 @@ pub struct Report {
     pub evidence: Vec<String>,
     pub repro: Option<String>,
     pub fixes: Vec<String>,
+    pub issue: Option<kingdom_core::IssueVerdict>,
 }
 
 fn read(input: &Value) -> Result<Report, Refusal> {
@@ -126,6 +140,37 @@ fn read(input: &Value) -> Result<Report, Refusal> {
         Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
         Some(_) => return Err(bad("`repro` must be a command, as a string")),
     };
+    let issue = match input.get("issue") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let recommendation = v
+                .get("recommendation")
+                .and_then(Value::as_str)
+                .and_then(kingdom_core::IssueRecommendation::from_key)
+                .ok_or_else(|| bad("`issue.recommendation` must be `fix` or `comment`"))?;
+            let comment = v
+                .get("comment")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if comment.is_empty() {
+                return Err(bad(
+                    "`issue.comment` must be the reply to the issue's author, drafted even when you recommend a fix",
+                ));
+            }
+            Some(kingdom_core::IssueVerdict {
+                recommendation,
+                reason: v
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                comment: comment.to_string(),
+                close: v.get("close").and_then(Value::as_bool).unwrap_or(false),
+            })
+        }
+    };
     Ok(Report {
         attempt,
         status,
@@ -133,6 +178,7 @@ fn read(input: &Value) -> Result<Report, Refusal> {
         evidence,
         repro,
         fixes,
+        issue,
     })
 }
 
@@ -149,6 +195,23 @@ mod tests {
         assert!(
             read(&json!({"attempt": 1, "status": "done", "summary": "x", "fixes": "no"})).is_err()
         );
+    }
+
+    #[test]
+    fn an_issue_verdict_needs_a_choice_and_a_comment() {
+        let r = read(&json!({"attempt": 1, "status": "done", "summary": "x",
+            "issue": {"recommendation": "comment", "comment": " Wrong repo. ", "close": true}}))
+        .unwrap();
+        let v = r.issue.unwrap();
+        assert_eq!(v.recommendation, kingdom_core::IssueRecommendation::Comment);
+        assert_eq!(v.comment, "Wrong repo.");
+        assert!(v.close);
+        assert!(read(&json!({"attempt": 1, "status": "done", "summary": "x",
+            "issue": {"recommendation": "close", "comment": "x"}}))
+        .is_err());
+        assert!(read(&json!({"attempt": 1, "status": "done", "summary": "x",
+            "issue": {"recommendation": "fix", "comment": " "}}))
+        .is_err());
     }
 
     #[test]

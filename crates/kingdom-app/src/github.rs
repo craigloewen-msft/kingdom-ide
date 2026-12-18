@@ -269,6 +269,34 @@ pub async fn post_review(
     Ok(url)
 }
 
+/// Posts `body` as a comment on issue `number` with the user's own `gh`.
+/// Returns the comment's address.
+pub async fn comment_issue(city_root: &Path, number: u64, body: &str) -> Result<String, String> {
+    let n = number.to_string();
+    let out = gh_with(
+        city_root,
+        &["issue", "comment", n.as_str(), "--body-file", "-"],
+        Some(body.as_bytes()),
+    )
+    .await?;
+    let url = out
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with("http"));
+    Ok(url
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("issue #{number}")))
+}
+
+/// Closes issue `number` with the user's own `gh`.
+pub async fn close_issue(city_root: &Path, number: u64) -> Result<(), String> {
+    let n = number.to_string();
+    gh(city_root, &["issue", "close", n.as_str()])
+        .await
+        .map(|_| ())
+}
+
 /// Whether `gh api` failed because GitHub would not process the request --
 /// for a review, almost always a comment on a line outside the diff.
 fn is_unprocessable(error: &str) -> bool {
