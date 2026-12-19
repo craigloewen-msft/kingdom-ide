@@ -632,6 +632,14 @@ const SUBAGENT: &str = "You are a sub-agent working on a specific task. You can 
      have your answer, reply with it: your reply is the report, and the conversation ends \
      there. Answer concretely, citing the files you looked at.";
 
+/// The remit of a side conversation the user opened about a work item at QC.
+pub const DISCUSSION: &str = "You are discussing a work order with the user while he \
+     reviews it at quality control. You can read and search its workspace, including the \
+     git history; you cannot run commands, edit files, or spawn sub-agents. Answer his \
+     questions about the change -- what it does, why, its risks and alternatives -- \
+     concretely, citing files and lines. Do not propose new work or claim to change \
+     anything: if something should change, say so, and he will send it back with a note.";
+
 /// [`SUBAGENT`], for the remit a subagent is actually born under.
 ///
 /// The difference is one sentence of capability and one of stance. The

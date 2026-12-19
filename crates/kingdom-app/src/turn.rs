@@ -369,33 +369,39 @@ pub(crate) async fn converse(
             // is handed the base64 with it. See `Sandbox::sighted`.
             .seen_by_a_sighted_model(model.can_see());
 
-        let brief = Brief {
-            system_prompt: SystemPrompt::assemble(
-                &plan_id,
-                &city,
-                &workspace,
-                permissions,
-                approved,
-                &kingdom_root,
-                // The project, not the worktree. A plan with no resolvable city
-                // has no shared resources either, so the workspace is a
-                // harmless fallback -- `services_block` finds nothing under it
-                // and says nothing, which is the truth for such a plan.
-                city_root
-                    .as_deref()
-                    .unwrap_or_else(|| std::path::Path::new(&workspace.path)),
-                // What the model is allowed to see. A sealed plan is told so,
-                // because a filesystem that is not the user's reads as a broken
-                // machine to a model that was not told.
-                isolation,
-                // And which folders, so a sealed plan knows where its fence is
-                // rather than only that it has one. The plan's own choice, so
-                // what it is told matches what it was actually given.
-                crate::services::mounts_for_plan(
-                    city_root.as_deref(),
-                    snapshot(&plan_id).and_then(|p| p.mounts).as_deref(),
-                ),
+        let mut system_prompt = SystemPrompt::assemble(
+            &plan_id,
+            &city,
+            &workspace,
+            permissions,
+            approved,
+            &kingdom_root,
+            // The project, not the worktree. A plan with no resolvable city
+            // has no shared resources either, so the workspace is a
+            // harmless fallback -- `services_block` finds nothing under it
+            // and says nothing, which is the truth for such a plan.
+            city_root
+                .as_deref()
+                .unwrap_or_else(|| std::path::Path::new(&workspace.path)),
+            // What the model is allowed to see. A sealed plan is told so,
+            // because a filesystem that is not the user's reads as a broken
+            // machine to a model that was not told.
+            isolation,
+            // And which folders, so a sealed plan knows where its fence is
+            // rather than only that it has one. The plan's own choice, so
+            // what it is told matches what it was actually given.
+            crate::services::mounts_for_plan(
+                city_root.as_deref(),
+                snapshot(&plan_id).and_then(|p| p.mounts).as_deref(),
             ),
+        );
+        // A discussion at QC is told it answers questions and changes nothing,
+        // rather than that it is a sub-agent reporting to another model.
+        if snapshot(&plan_id).is_some_and(|p| p.is_discussion()) {
+            system_prompt.permissions = crate::llm::system_prompt::DISCUSSION.to_string();
+        }
+        let brief = Brief {
+            system_prompt,
             turns,
             // Set only on the first round of a turn that follows a silent one.
             // Later rounds have a reply behind them and nothing to explain.
@@ -1063,6 +1069,11 @@ fn settle(
 
     let updated = update(&mut kingdom, &plan_id, |plan| {
         plan.working_on = None;
+        // Closed while this turn was in flight (a discussion whose work order
+        // left QC): it stays closed, and a late reply is dropped.
+        if plan.status.is_settled() {
+            return;
+        }
         match &outcome {
             Ok(draft) => {
                 // The title is deliberately *not* touched here. It was written
@@ -1139,7 +1150,11 @@ fn halted(plan: &mut Plan, in_flight: Option<&str>) {
     use kingdom_core::{NoteKind, PlanStatus, ToolOutcome};
 
     plan.working_on = None;
-    plan.status = PlanStatus::AwaitingReview;
+    // A plan closed under its turn stays closed: the halt is what closing it
+    // asked for, not a reason to reopen it.
+    if !plan.status.is_settled() {
+        plan.status = PlanStatus::AwaitingReview;
+    }
 
     if let Some(id) = in_flight {
         plan.settle_tool_call(id, ToolOutcome::interrupted("The King called a halt"));
@@ -1449,6 +1464,20 @@ mod tests {
     /// A halt between deeds has no call to close, and must still park the plan
     /// rather than falling through to a no-op. This is the path taken when Stop
     /// lands while the model is thinking.
+    /// A discussion closed while its turn was in flight is archived first and
+    /// halted after; the halt must not reopen it.
+    #[test]
+    fn a_halt_leaves_a_closed_plan_closed() {
+        let mut plan = a_plan();
+        plan.working_on = Some("thinking".into());
+        plan.status = kingdom_core::PlanStatus::Archived;
+
+        halted(&mut plan, None);
+
+        assert_eq!(plan.status, kingdom_core::PlanStatus::Archived);
+        assert!(!plan.is_busy());
+    }
+
     #[test]
     fn a_halt_with_no_deed_in_flight_still_parks_the_plan() {
         let mut plan = a_plan();

@@ -100,7 +100,7 @@ pub fn Floor() -> impl IntoView {
             let mut plans: Vec<Plan> = k
                 .plans
                 .iter()
-                .filter(|p| !p.is_subagent() && p.managed_by.is_none())
+                .filter(|p| !p.is_subagent() && p.managed_by.is_none() && !p.is_discussion())
                 .filter(|p| project.includes(&p.city))
                 .cloned()
                 .collect();

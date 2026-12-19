@@ -547,7 +547,7 @@ pub(crate) fn agents_drawing(kingdom: &Kingdom) -> Vec<(PlanId, std::path::PathB
     kingdom
         .plans
         .iter()
-        .filter(|plan| plan.is_live() && !plan.is_subagent())
+        .filter(|plan| plan.is_live() && !plan.is_subagent() && !plan.is_discussion())
         .filter_map(|plan| Some((plan.id.clone(), city_root_in(kingdom, &plan.id)?)))
         .collect()
 }
@@ -2259,6 +2259,14 @@ pub async fn finish_plan(plan: String, how: Disposition) -> Result<Plan, ServerF
                 "This is a sub-task, and it works in the worktree of the work order \
                  that started it -- it has nothing of its own to merge or archive. \
                  Finish the work order that started it instead.",
+            ));
+        }
+
+        // A discussion reads the run's worktree; finishing it would merge or
+        // archive work it does not own. It is closed instead.
+        if existing.is_discussion() {
+            return Err(ServerFnError::new(
+                "This is a discussion about a work order; close it instead.",
             ));
         }
 

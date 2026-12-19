@@ -813,3 +813,138 @@ pub async fn agent_recipe(project: String) -> Result<Recipe, ServerFnError> {
         .collect(),
     })
 }
+
+/// "Discuss" on a work item: the side conversation about it, opened on first
+/// press and resumed after. Returns its plan id.
+///
+/// The conversation reads the item's run worktree and can change nothing --
+/// see [`kingdom_core::Plan::discussing`]. `question` is the user's first
+/// words; it is only used when no live conversation exists yet.
+#[server(StartDiscussion, "/api")]
+pub async fn start_discussion(id: String, question: String) -> Result<String, ServerFnError> {
+    let item_id = kingdom_core::WorkItemId::new(id);
+    // What the run changed, read before the lock: it is a git call.
+    let workspace = {
+        let kingdom = crate::api::lock()?;
+        if let Some(open) = live_discussion(&kingdom, &item_id) {
+            return Ok(open.to_string());
+        }
+        kingdom
+            .item(&item_id)
+            .and_then(|i| i.run.as_ref())
+            .and_then(|r| kingdom.plan(r))
+            .map(|p| {
+                let mut w = p.workspace.clone();
+                w.path = std::path::Path::new(&kingdom.root)
+                    .join(&w.path)
+                    .to_string_lossy()
+                    .into_owned();
+                w
+            })
+    };
+    let changed = match workspace {
+        Some(w) => crate::review::changes(&w)
+            .await
+            .files
+            .into_iter()
+            .map(|f| f.path)
+            .collect(),
+        None => Vec::new(),
+    };
+    let mut kingdom = crate::api::lock()?;
+    if let Some(open) = live_discussion(&kingdom, &item_id) {
+        return Ok(open.to_string());
+    }
+    let question = question.trim();
+    if question.is_empty() {
+        return Err(fail("Ask something to start the discussion."));
+    }
+    let item = kingdom
+        .item(&item_id)
+        .cloned()
+        .ok_or_else(|| fail("That work order is not in this factory."))?;
+    let run = item
+        .run
+        .as_ref()
+        .and_then(|r| kingdom.plan(r))
+        .cloned()
+        .ok_or_else(|| fail("No agent has worked on this yet, so there is nothing to discuss."))?;
+    let plan_id = kingdom_core::PlanId::new(format!("plan-{}", crate::api::next_plan_number()));
+    let mut plan = kingdom_core::Plan::discussing(
+        plan_id.clone(),
+        &run,
+        &item_id,
+        &item.title,
+        discussion_brief(&item, &changed, question),
+    );
+    let root = std::path::PathBuf::from(&kingdom.root);
+    crate::api::remember(&root, &mut plan);
+    crate::events::pulse(&plan);
+    kingdom.plans.push(plan);
+    drop(kingdom);
+    // The first answer: the same entry point the conversation view uses for
+    // an unstarted plan, run in the background so Ask returns at once.
+    let first = plan_id.to_string();
+    tokio::spawn(async move {
+        if let Err(e) = crate::api::draft_plan(first).await {
+            leptos::logging::warn!("discussion did not start: {e}");
+        }
+    });
+    Ok(plan_id.to_string())
+}
+
+/// "Close" on a discussion: it is filed as history and the item is untouched.
+#[server(CloseDiscussion, "/api")]
+pub async fn close_discussion(plan: String) -> Result<(), ServerFnError> {
+    let plan_id = kingdom_core::PlanId::new(plan);
+    let mut kingdom = crate::api::lock()?;
+    if !kingdom.plan(&plan_id).is_some_and(|p| p.is_discussion()) {
+        return Err(fail("That is not a discussion."));
+    }
+    let item = kingdom.plan(&plan_id).and_then(|p| p.discusses.clone());
+    if let Some(item) = item {
+        crate::factory::engine::close_discussions(&mut kingdom, &item);
+    }
+    Ok(())
+}
+
+/// The live discussion about `item`, if one is open.
+#[cfg(feature = "ssr")]
+pub(crate) fn live_discussion(
+    kingdom: &kingdom_core::Kingdom,
+    item: &kingdom_core::WorkItemId,
+) -> Option<kingdom_core::PlanId> {
+    kingdom
+        .plans
+        .iter()
+        .find(|p| p.discusses.as_ref() == Some(item) && p.is_live())
+        .map(|p| p.id.clone())
+}
+
+/// The first message of a discussion: what the work order is, where it
+/// stands, and the user's question. The model reads the worktree for the rest.
+#[cfg(feature = "ssr")]
+pub(crate) fn discussion_brief(item: &WorkItem, changed: &[String], question: &str) -> String {
+    let mut brief = format!(
+        "I am reviewing work order {} at quality control and want to discuss it \
+         before I decide. Nothing you say here changes the work order.\n\n\
+         The request was:\n\n{}\n",
+        item.id, item.request
+    );
+    if let Some(r) = &item.report {
+        brief.push_str(&format!("\nThe last stage reported:\n\n{}\n", r.summary));
+        for e in &r.evidence {
+            brief.push_str(&format!("- {e}\n"));
+        }
+    }
+    if !changed.is_empty() {
+        brief.push_str("\nThe files it changed:\n");
+        for f in changed {
+            brief.push_str(&format!("- {f}\n"));
+        }
+    }
+    brief.push_str(&format!(
+        "\nThe work is in this workspace; read those files to answer.\n\nMy question: {question}"
+    ));
+    brief
+}

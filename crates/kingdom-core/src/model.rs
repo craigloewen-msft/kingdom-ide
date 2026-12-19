@@ -137,7 +137,7 @@ impl Kingdom {
     pub fn plans_in<'a>(&'a self, id: &'a CityId) -> impl Iterator<Item = &'a Plan> + 'a {
         self.plans
             .iter()
-            .filter(move |p| &p.city == id && !p.is_subagent())
+            .filter(move |p| &p.city == id && !p.is_subagent() && !p.is_discussion())
     }
 
     /// The subagents one call sent, in the order they were sent.
@@ -329,9 +329,9 @@ impl Kingdom {
     /// Never a subagent: a subagent reports to the model that sent it, and
     /// nothing about it is ever waiting on the user.
     pub fn pending_plans(&self) -> impl Iterator<Item = &Plan> {
-        self.plans
-            .iter()
-            .filter(|p| p.status == PlanStatus::AwaitingReview && !p.is_subagent())
+        self.plans.iter().filter(|p| {
+            p.status == PlanStatus::AwaitingReview && !p.is_subagent() && !p.is_discussion()
+        })
     }
 }
 
@@ -1038,6 +1038,10 @@ pub struct Plan {
     /// at QC and the engine ships it.
     #[serde(default)]
     pub managed_by: Option<crate::work::WorkItemId>,
+    /// The work item this plan is a side conversation about, when the user
+    /// opened one at QC to ask questions. See [`Plan::discussing`].
+    #[serde(default)]
+    pub discusses: Option<crate::work::WorkItemId>,
     /// What this plan is allowed to do to the world, right now.
     ///
     /// The one field on a plan the user changes directly, and they change it
@@ -1440,6 +1444,7 @@ impl Plan {
             queued: Vec::new(),
             spawned_by: None,
             managed_by: None,
+            discusses: None,
             // A prompt opens under Propose: the model draws up a plan and puts
             // it to the user before it touches anything. This one line is what
             // inverts the product's stance -- the user reviews a proposal
@@ -1620,6 +1625,7 @@ impl Plan {
             // composer, so nobody can queue anything against it.
             queued: Vec::new(),
             managed_by: None,
+            discusses: None,
             spawned_by: Some(SpawnedBy {
                 parent: parent.id.clone(),
                 tool_call: tool_call.to_string(),
@@ -1642,6 +1648,38 @@ impl Plan {
             pr_discussion: None,
             pr_discussion_new: Vec::new(),
         }
+    }
+
+    /// A side conversation about work item `item`, whose run is `run`.
+    ///
+    /// It reads the run's worktree and can change nothing: read-only
+    /// permissions, no network of its own, and never a proposal. It is not a
+    /// subagent -- the user talks to it -- and not a run -- the line never
+    /// drives it -- so the item's state is untouched by anything said here.
+    pub fn discussing(
+        id: PlanId,
+        run: &Plan,
+        item: &crate::work::WorkItemId,
+        title: &str,
+        question: impl Into<String>,
+    ) -> Self {
+        let mut plan = Self::opened(
+            id,
+            run.city.clone(),
+            question,
+            &run.choice(),
+            run.workspace.clone(),
+            Isolation::Shared,
+        );
+        plan.title = format!("Discussing {item}: {title}");
+        plan.permissions = Permissions::ReadOnly;
+        plan.discusses = Some(item.clone());
+        plan
+    }
+
+    /// True for a side conversation the user opened about a work item.
+    pub fn is_discussion(&self) -> bool {
+        self.discusses.is_some()
     }
 
     /// Sends this plan to a different model than it inherited.
@@ -4872,6 +4910,33 @@ mod transcript_tests {
             Workspace::in_place("/dev/testburg"),
             Isolation::Shared,
         )
+    }
+
+    /// A discussion reads its run's worktree, can change nothing, and is kept
+    /// off the map and out of the review queue: it is not work.
+    #[test]
+    fn a_discussion_is_read_only_and_is_not_work() {
+        let run = working();
+        let item = crate::work::WorkItemId::numbered(3);
+        let talk = Plan::discussing(PlanId::new("plan-2"), &run, &item, "Fix it", "Why?");
+        assert_eq!(talk.permissions, Permissions::ReadOnly);
+        assert_eq!(talk.workspace, run.workspace);
+        assert!(talk.is_discussion() && !talk.is_subagent());
+        assert_eq!(talk.managed_by, None);
+
+        let mut waiting = talk.clone();
+        waiting.status = PlanStatus::AwaitingReview;
+        let kingdom = Kingdom {
+            name: "Testburg".into(),
+            root: "/dev".into(),
+            cities: Vec::new(),
+            plans: vec![waiting],
+            sandbox: false,
+            items: Vec::new(),
+            requests: Vec::new(),
+        };
+        assert_eq!(kingdom.plans_in(&run.city).count(), 0);
+        assert_eq!(kingdom.pending_plans().count(), 0);
     }
 
     /// Queued words are heard oldest-first, and only when asked for.

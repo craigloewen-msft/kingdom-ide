@@ -129,7 +129,7 @@ pub(crate) fn tally(
     // Plans a line manages are counted through their item, above.
     for plan in plans
         .iter()
-        .filter(|p| !p.is_subagent() && p.managed_by.is_none())
+        .filter(|p| !p.is_subagent() && p.managed_by.is_none() && !p.is_discussion())
     {
         if !project.includes(&plan.city) {
             continue;

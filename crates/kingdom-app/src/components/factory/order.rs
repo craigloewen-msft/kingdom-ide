@@ -295,6 +295,9 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
                     <Show when=move || waiting>
                         <VerdictBar id=Signal::derive(id) before=before spec=spec/>
                     </Show>
+                    <Show when=move || waiting && !before && !spec>
+                        <Discuss item=Signal::derive(id)/>
+                    </Show>
                 </div>
             }
         })
@@ -507,6 +510,120 @@ pub(crate) fn VerdictBar(
                     "Scrap"
                 </button>
             </div>
+        </div>
+    }
+}
+
+/// A side conversation about the item, for questions before judging it.
+///
+/// Read-only and separate from the run: nothing said here moves the item.
+/// Closed by the user, and filed as history.
+#[component]
+fn Discuss(item: Signal<String>) -> impl IntoView {
+    let state = expect_context::<KingdomState>();
+    let (open, set_open) = signal(false);
+    let (question, set_question) = signal(String::new());
+    let live = Memo::new(move |_| {
+        let id = WorkItemId::new(item.get());
+        state.kingdom.with(|k| {
+            k.plans
+                .iter()
+                .find(|p| p.discusses.as_ref() == Some(&id) && p.is_live())
+                .map(|p| p.id.clone())
+        })
+    });
+    let refresh = move || async move {
+        if let Ok(k) = crate::api::get_kingdom().await {
+            state.kingdom.set(k);
+        }
+    };
+    let start = Action::new(move |q: &String| {
+        let q = q.clone();
+        let id = item.get_untracked();
+        async move {
+            match crate::factory_api::start_discussion(id, q).await {
+                Ok(_) => {
+                    state.error.set(None);
+                    set_question.set(String::new());
+                    refresh().await;
+                }
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+        }
+    });
+    let close = Action::new(move |plan: &kingdom_core::PlanId| {
+        let plan = plan.to_string();
+        async move {
+            match crate::factory_api::close_discussion(plan).await {
+                Ok(()) => {
+                    set_open.set(false);
+                    refresh().await;
+                }
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+        }
+    });
+    view! {
+        <div class="discussion">
+            <Show
+                when=move || open.get() || live.with(|l| l.is_some())
+                fallback=move || view! {
+                    <button
+                        class="btn sm"
+                        title="Ask questions about this work before you judge it"
+                        on:click=move |_| set_open.set(true)
+                    >
+                        "Discuss"
+                    </button>
+                }
+            >
+                <div class="row">
+                    <b>"Discussion"</b>
+                    <span class="small muted">
+                        "Ask about this work order \u{2014} nothing here changes it."
+                    </span>
+                    <span class="right"></span>
+                    <button
+                        class="btn sm"
+                        disabled=move || close.pending().get()
+                        on:click=move |_| match live.get_untracked() {
+                            Some(p) => {
+                                close.dispatch(p);
+                            }
+                            None => set_open.set(false),
+                        }
+                    >
+                        "Close"
+                    </button>
+                </div>
+                <Show
+                    when=move || live.with(|l| l.is_some())
+                    fallback=move || view! {
+                        <div class="row">
+                            <textarea
+                                class="verdict-note"
+                                rows="2"
+                                placeholder="What would you like to know about this change?"
+                                prop:value=move || question.get()
+                                on:input=move |ev| set_question.set(event_target_value(&ev))
+                            ></textarea>
+                            <button
+                                class="btn primary"
+                                disabled=move || start.pending().get() || question.with(|q| q.trim().is_empty())
+                                on:click=move |_| {
+                                    start.dispatch(question.get_untracked());
+                                }
+                            >
+                                "Ask"
+                            </button>
+                        </div>
+                    }
+                >
+                    <div class="discussion-log">
+                        <ConversationOf plan_id=live/>
+                    </div>
+                </Show>
+            </Show>
         </div>
     }
 }

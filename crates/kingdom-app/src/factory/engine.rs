@@ -679,6 +679,14 @@ pub fn apply(id: &WorkItemId, event: Event) -> Result<WorkItem, String> {
                 to_stage: next.stage,
             },
         );
+        // A discussion reads the run's worktree, which a verdict may merge,
+        // set aside or hand back to the line: once the item leaves QC, any
+        // discussion about it is halted and closed.
+        if matches!(before.state, ItemState::Waiting(_))
+            && !matches!(next.state, ItemState::Waiting(_))
+        {
+            close_discussions(&mut k, id);
+        }
         (before, next)
     };
 
@@ -1095,6 +1103,23 @@ pub fn note_usage(run: &PlanId, model: &str, tokens_in: u64, tokens_out: u64) {
         item.note_usage(model, tokens_in, tokens_out);
         let saved = item.clone();
         let _ = store::save(&root, &saved);
+    }
+}
+
+/// Halts and closes every live discussion about `item`.
+pub(crate) fn close_discussions(k: &mut kingdom_core::Kingdom, item: &WorkItemId) {
+    let open: Vec<_> = k
+        .plans
+        .iter()
+        .filter(|p| p.discusses.as_ref() == Some(item) && p.is_live())
+        .map(|p| p.id.clone())
+        .collect();
+    for plan in open {
+        crate::turns::halt(&plan);
+        crate::api::update(k, &plan, |p| {
+            p.status = kingdom_core::PlanStatus::Archived;
+            p.working_on = None;
+        });
     }
 }
 

@@ -460,7 +460,8 @@ fn ConversationBody(
     let (showing_done, set_showing_done) = signal(false);
 
     let id = StoredValue::new(plan.id.clone());
-    let managed = plan.managed_by.is_some();
+    // A discussion is closed from its work order, never finished here.
+    let managed = plan.managed_by.is_some() || plan.is_discussion();
     let workspace_label = plan.workspace.mode.label();
     let workspace_path = plan.workspace.path.clone();
     let workspace_isolated = plan.workspace.is_isolated();

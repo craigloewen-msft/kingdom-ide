@@ -193,6 +193,105 @@ async fn an_order_is_built_reviewed_and_shipped() {
 
 /// A report for another attempt is refused, so a run cannot move an item on
 /// with an answer to a question it was not asked; the right one is taken.
+/// A discussion at QC reads the run's worktree, is resumed rather than
+/// duplicated, answers, and leaves the item exactly where it was.
+#[tokio::test]
+async fn a_discussion_at_qc_leaves_the_item_alone() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+
+    let item = engine::create(&CityId::new("c1"), "Add a greeting", line()).unwrap();
+    let id = item.id.clone();
+    let waiting = until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+
+    let talk = crate::factory_api::start_discussion(id.to_string(), "Why this way?".into())
+        .await
+        .unwrap();
+    let again = crate::factory_api::start_discussion(id.to_string(), String::new())
+        .await
+        .unwrap();
+    assert_eq!(talk, again, "a second press resumes the open discussion");
+
+    let talk = kingdom_core::PlanId::new(talk);
+    let plan = lock().unwrap().plan(&talk).cloned().unwrap();
+    let run = lock()
+        .unwrap()
+        .plan(waiting.run.as_ref().unwrap())
+        .cloned()
+        .unwrap();
+    assert_eq!(plan.permissions, kingdom_core::Permissions::ReadOnly);
+    assert_eq!(plan.workspace, run.workspace);
+    assert!(plan.prompt.contains("Why this way?"));
+    assert!(plan.prompt.contains(&waiting.request));
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !lock().unwrap().plan(&talk).is_some_and(|p| {
+        p.transcript.iter().any(|e| {
+            matches!(e, kingdom_core::Entry::Message(m) if m.speaker == kingdom_core::Speaker::Assistant)
+        })
+    }) {
+        assert!(Instant::now() < deadline, "Ask alone starts the first answer");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while lock().unwrap().plan(&talk).is_some_and(|p| p.is_busy()) {
+        assert!(Instant::now() < deadline, "the discussion answers");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    crate::factory_api::close_discussion(talk.to_string())
+        .await
+        .unwrap();
+    {
+        let k = lock().unwrap();
+        assert!(!k.plan(&talk).unwrap().is_live());
+        assert_eq!(
+            k.item(&id).unwrap().state,
+            waiting.state,
+            "the item never moved"
+        );
+        assert_eq!(crate::factory_api::live_discussion(&k, &id), None);
+    }
+
+    // Closed while its first answer is still in flight: it stays closed
+    // once that turn ends, whichever way the turn ends.
+    let racing = crate::factory_api::start_discussion(id.to_string(), "Quick one?".into())
+        .await
+        .unwrap();
+    crate::factory_api::close_discussion(racing.clone())
+        .await
+        .unwrap();
+    let racing = kingdom_core::PlanId::new(racing);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while crate::turns::is_running(&racing) {
+        assert!(Instant::now() < deadline, "the halted turn ends");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        lock().unwrap().plan(&racing).unwrap().status,
+        kingdom_core::PlanStatus::Archived,
+        "a late turn must not reopen a closed discussion"
+    );
+
+    // A verdict closes a discussion still open, before its worktree goes.
+    let reopened = crate::factory_api::start_discussion(id.to_string(), "And this?".into())
+        .await
+        .unwrap();
+    engine::apply(
+        &id,
+        Event::Verdict(kingdom_core::Verdict::Scrap {
+            reason: "test over".into(),
+        }),
+    )
+    .unwrap();
+    let k = lock().unwrap();
+    assert!(!k
+        .plan(&kingdom_core::PlanId::new(reopened))
+        .unwrap()
+        .is_live());
+}
+
 #[tokio::test]
 async fn a_report_for_another_attempt_is_refused() {
     let _gate = GLOBAL_KINGDOM.lock().await;

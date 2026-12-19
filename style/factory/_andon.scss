@@ -87,3 +87,16 @@
   .feedback-reply { width: 100%; font: inherit; }
   .issue-rework .grow { flex: 1; }
 }
+
+// A side conversation about an item at QC: bounded, so a long exchange
+// scrolls inside the callout rather than pushing the packet off the page.
+.discussion {
+  margin-top: 8px;
+  .row textarea { flex: 1; }
+  .discussion-log {
+    max-height: 60vh;
+    overflow: auto;
+    margin-top: 6px;
+    border-top: 1px solid rgba(127, 127, 127, 0.25);
+  }
+}
