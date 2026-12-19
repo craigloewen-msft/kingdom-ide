@@ -152,7 +152,12 @@ pub async fn ship(item: &WorkItem) -> Event {
     let _ = crate::api::conclude(&run, &workspace, &root, None, finish).await;
 
     match landed {
-        Some((commit, into)) => Event::Shipped { commit, into },
+        Some((commit, into)) => {
+            if let Some(n) = item.issue_number() {
+                publish_issue_fix(item, &city_root, n, &commit).await;
+            }
+            Event::Shipped { commit, into }
+        }
         None if why.is_empty() => Event::ShipRefused {
             why: "The work did not land, and git gave no reason.".into(),
         },
@@ -164,7 +169,61 @@ pub async fn ship(item: &WorkItem) -> Event {
 fn commit_message(item: &WorkItem) -> String {
     let title = item.title.trim();
     let title = if title.is_empty() { "Update" } else { title };
-    format!("{title}\n\nFactory-Order: {}", item.id)
+    match item.issue_number() {
+        Some(n) => format!("{title}\n\nFixes #{n}\nFactory-Order: {}", item.id),
+        None => format!("{title}\n\nFactory-Order: {}", item.id),
+    }
+}
+
+/// Takes a shipped fix for a GitHub issue to GitHub. Only the fix itself is
+/// published, on top of origin's default branch (see
+/// [`crate::worktree::publish_commit`]). If it lands there, the issue is told
+/// and closed. If a direct push is refused, a pull request that `Fixes #n` is
+/// opened, and the issue is left for that merge to close. A failure here does
+/// not undo the ship: the work has already landed locally.
+async fn publish_issue_fix(item: &WorkItem, city_root: &Path, number: u64, commit: &str) {
+    use crate::worktree::Published;
+    let fallback = format!("factory/{}-issue-{number}", item.id.as_str().to_lowercase());
+    match crate::worktree::publish_commit(city_root, commit, &fallback).await {
+        Err(e) => eprintln!("issue #{number}: landed locally, but could not publish: {e}"),
+        Ok(Published::Default { branch, commit }) => {
+            let short: String = commit.chars().take(12).collect();
+            let body = format!("Fixed in {short} on `{branch}`.");
+            if let Err(e) = crate::github::comment_issue(city_root, number, &body).await {
+                eprintln!("issue #{number}: could not comment: {e}");
+            }
+            if let Err(e) = crate::github::close_issue(city_root, number).await {
+                eprintln!("issue #{number}: could not close: {e}");
+            }
+        }
+        Ok(Published::Branch { branch, base }) => {
+            let title = item.title.trim();
+            let body = format!("Fixes #{number}\n\nFactory-Order: {}", item.id);
+            let args = [
+                "pr",
+                "create",
+                "--head",
+                branch.as_str(),
+                "--base",
+                base.as_str(),
+                "--title",
+                title,
+                "--body",
+                body.as_str(),
+            ];
+            match crate::github::gh_text(city_root, &args).await {
+                Ok(url) => {
+                    let note = format!("A fix is up for review: {}", url.trim());
+                    if let Err(e) = crate::github::comment_issue(city_root, number, &note).await {
+                        eprintln!("issue #{number}: could not comment: {e}");
+                    }
+                }
+                Err(e) => eprintln!(
+                    "issue #{number}: pushed `{branch}` but could not open a pull request: {e}"
+                ),
+            }
+        }
+    }
 }
 
 /// Compiles a Rust project rebased onto a moved base. `Some` is why it must go

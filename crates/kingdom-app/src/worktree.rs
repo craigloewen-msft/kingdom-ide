@@ -923,6 +923,100 @@ pub async fn catch_up_pull_request(
     result
 }
 
+/// Where a shipped commit ended up on GitHub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Published {
+    /// On `origin`'s default branch, as this commit.
+    Default { branch: String, commit: String },
+    /// The default branch refused a direct push; the work is on this new
+    /// branch instead, waiting for a pull request.
+    Branch { branch: String, base: String },
+}
+
+/// Publishes one shipped `commit` to `origin`, on top of origin's **default**
+/// branch and never on whatever branch the project happens to have checked
+/// out. Only this commit's change travels: if origin has moved, or the commit
+/// was made on a stale branch, it is cherry-picked onto origin's tip in a
+/// throwaway worktree. The default branch is pushed (never forced). If that is
+/// refused, as on a protected branch, it is pushed to `fallback` instead.
+pub async fn publish_commit(
+    city_root: &Path,
+    commit: &str,
+    fallback: &str,
+) -> Result<Published, String> {
+    let e = |e: WorktreeError| e.to_string();
+    git(city_root, &["fetch", "-q", "origin"])
+        .await
+        .map_err(e)?;
+    let base = default_branch(city_root).await?;
+    let tip = format!("refs/remotes/origin/{base}");
+    let parent = git(city_root, &["rev-parse", &format!("{commit}^")])
+        .await
+        .map_err(e)?;
+    let origin_tip = git(city_root, &["rev-parse", &tip]).await.map_err(e)?;
+    let target = if parent.trim() == origin_tip.trim() {
+        commit.trim().to_string()
+    } else {
+        rebase_one(city_root, commit, &tip).await?
+    };
+    match push(city_root, "origin", &format!("{target}:refs/heads/{base}")).await {
+        Ok(()) => Ok(Published::Default {
+            branch: base,
+            commit: target,
+        }),
+        Err(_) => {
+            push(
+                city_root,
+                "origin",
+                &format!("{target}:refs/heads/{fallback}"),
+            )
+            .await?;
+            Ok(Published::Branch {
+                branch: fallback.to_string(),
+                base,
+            })
+        }
+    }
+}
+
+/// `origin`'s default branch, as the remote itself says.
+async fn default_branch(city_root: &Path) -> Result<String, String> {
+    let out = git(city_root, &["ls-remote", "--symref", "origin", "HEAD"])
+        .await
+        .map_err(|e| e.to_string())?;
+    out.lines()
+        .find_map(|l| l.strip_prefix("ref: refs/heads/"))
+        .and_then(|l| l.split_whitespace().next())
+        .map(str::to_string)
+        .ok_or_else(|| "origin has no default branch".to_string())
+}
+
+/// Cherry-picks `commit` onto `onto` in a throwaway worktree and returns the
+/// new commit. The project's own checkout is not touched.
+async fn rebase_one(city_root: &Path, commit: &str, onto: &str) -> Result<String, String> {
+    let git_dir = git(city_root, &["rev-parse", "--absolute-git-dir"])
+        .await
+        .map_err(|e| e.to_string())?;
+    let tree = Path::new(git_dir.trim()).join(format!("factory-publish-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tree);
+    let tree_s = tree.display().to_string();
+    git(
+        city_root,
+        &["worktree", "add", "-q", "--detach", &tree_s, onto],
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let picked = git(&tree, &["cherry-pick", "--allow-empty", commit]).await;
+    let head = match picked {
+        Ok(_) => git(&tree, &["rev-parse", "HEAD"])
+            .await
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(format!("the fix does not apply to origin's latest: {e}")),
+    };
+    let _ = git(city_root, &["worktree", "remove", "--force", &tree_s]).await;
+    head.map(|h| h.trim().to_string())
+}
+
 /// Runs `git push`, never prompting, within [`PUSH_PATIENCE`]. `Err` carries
 /// what git said.
 async fn push(worktree: &Path, target: &str, refspec: &str) -> Result<(), String> {

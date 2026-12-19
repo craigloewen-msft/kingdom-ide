@@ -1148,6 +1148,199 @@ async fn a_run_going_in_circles_is_stopped() {
 
 // ------------------------------------------------------------------- M4 --
 
+/// WO-269: an item fixing a GitHub issue that ships must reach GitHub. The
+/// commit names the issue, the base is pushed to `origin`, and the issue is
+/// commented on and closed. Before this, it only landed on the local base.
+#[tokio::test]
+async fn shipping_an_issue_fix_pushes_and_closes_the_issue() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let gh = floor._dir.path().join("gh-issue");
+    std::fs::create_dir_all(&gh).unwrap();
+    let _fake = FakeGh::install(&gh);
+    let calls = gh.join("calls");
+    let script = gh.join("gh");
+    let original = std::fs::read_to_string(&script).unwrap();
+    std::fs::write(
+        &script,
+        original.replacen(
+            "case \"$1 $2\" in\n",
+            &format!(
+                "echo \"$*\" >> {c}\ncase \"$1 $2\" in\n\"issue comment\") cat > /dev/null ;;\n\"issue close\") ;;\n",
+                c = calls.display()
+            ),
+            1,
+        ),
+    )
+    .unwrap();
+
+    let origin = floor._dir.path().join("origin-issue.git");
+    git(
+        floor._dir.path(),
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "--initial-branch=main",
+            origin.to_str().unwrap(),
+        ],
+    );
+    git(
+        &floor.project,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&floor.project, &["push", "-q", "origin", "main"]);
+
+    let id = engine::create_with(&CityId::new("c1"), "Add a greeting", line(), |i| {
+        i.external = Some(kingdom_core::External {
+            key: "issue:acme/testburg#9".into(),
+            number: 9,
+            url: "https://github.com/acme/testburg/issues/9".into(),
+        });
+    })
+    .unwrap()
+    .id;
+    until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    engine::apply(&id, Event::Verdict(kingdom_core::Verdict::Accept)).unwrap();
+    let shipped = until(&id, "shipped", |i| i.state.is_settled()).await;
+    let ItemState::Shipped { commit, .. } = &shipped.state else {
+        panic!("{:?}", shipped.state)
+    };
+
+    let message = git(&floor.project, &["log", "-1", "--format=%B", commit]);
+    assert!(
+        message.contains("Fixes #9"),
+        "commit names the issue: {message}"
+    );
+    let remote_main = git(
+        &floor.project,
+        &["--git-dir", origin.to_str().unwrap(), "rev-parse", "main"],
+    );
+    assert_eq!(remote_main.trim(), commit.trim(), "origin/main has the fix");
+    let log = std::fs::read_to_string(&calls).unwrap_or_default();
+    assert!(log.contains("issue comment 9"), "issue commented: {log}");
+    assert!(log.contains("issue close 9"), "issue closed: {log}");
+}
+
+/// WO-269: the project was checked out on an old side branch that origin no
+/// longer has, and origin's main had moved on. Only the fix must be published,
+/// onto origin's main, and the side branch and its history must stay local.
+#[tokio::test]
+async fn an_issue_fix_on_a_stale_branch_publishes_only_the_fix_onto_main() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let gh = floor._dir.path().join("gh-issue");
+    std::fs::create_dir_all(&gh).unwrap();
+    let _fake = FakeGh::install(&gh);
+    let calls = gh.join("calls");
+    let script = gh.join("gh");
+    let original = std::fs::read_to_string(&script).unwrap();
+    std::fs::write(
+        &script,
+        original.replacen(
+            "case \"$1 $2\" in\n",
+            &format!(
+                "echo \"$*\" >> {c}\ncase \"$1 $2\" in\n\"issue comment\") cat > /dev/null ;;\n\"issue close\") ;;\n",
+                c = calls.display()
+            ),
+            1,
+        ),
+    )
+    .unwrap();
+
+    let origin = floor._dir.path().join("origin-issue.git");
+    git(
+        floor._dir.path(),
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "--initial-branch=main",
+            origin.to_str().unwrap(),
+        ],
+    );
+    git(
+        &floor.project,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&floor.project, &["push", "-q", "origin", "main"]);
+    // Someone else moves origin's main on.
+    let other = floor._dir.path().join("other-clone");
+    git(
+        floor._dir.path(),
+        &[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(other.join("UPSTREAM.md"), "upstream\n").unwrap();
+    git(&other, &["add", "."]);
+    git(
+        &other,
+        &[
+            "-c",
+            "user.name=o",
+            "-c",
+            "user.email=o@o",
+            "commit",
+            "-qm",
+            "upstream",
+        ],
+    );
+    git(&other, &["push", "-q", "origin", "main"]);
+    // The project sits on a stale side branch with history of its own.
+    git(&floor.project, &["checkout", "-q", "-b", "old-feature"]);
+    std::fs::write(floor.project.join("OLD.md"), "old\n").unwrap();
+    git(&floor.project, &["add", "."]);
+    git(&floor.project, &["commit", "-qm", "old unrelated work"]);
+
+    let id = engine::create_with(&CityId::new("c1"), "Add a greeting", line(), |i| {
+        i.external = Some(kingdom_core::External {
+            key: "issue:acme/testburg#9".into(),
+            number: 9,
+            url: "https://github.com/acme/testburg/issues/9".into(),
+        });
+    })
+    .unwrap()
+    .id;
+    until(&id, "QC", |i| matches!(i.state, ItemState::Waiting(_))).await;
+    engine::apply(&id, Event::Verdict(kingdom_core::Verdict::Accept)).unwrap();
+    let shipped = until(&id, "shipped", |i| i.state.is_settled()).await;
+    let ItemState::Shipped { commit, .. } = &shipped.state else {
+        panic!("{:?}", shipped.state)
+    };
+
+    let message = git(&floor.project, &["log", "-1", "--format=%B", commit]);
+    assert!(message.contains("Fixes #9"), "{message}");
+    let g = origin.to_str().unwrap();
+    let files = git(
+        &floor.project,
+        &["--git-dir", g, "ls-tree", "-r", "--name-only", "main"],
+    );
+    assert!(
+        files.contains("UPSTREAM.md"),
+        "built on origin's latest: {files}"
+    );
+    assert!(
+        !files.contains("OLD.md"),
+        "the stale branch's history stayed home: {files}"
+    );
+    let subjects = git(
+        &floor.project,
+        &["--git-dir", g, "log", "--format=%s", "main"],
+    );
+    assert!(!subjects.contains("old unrelated work"), "{subjects}");
+    let branches = git(&floor.project, &["--git-dir", g, "branch", "--list"]);
+    assert!(
+        !branches.contains("old-feature"),
+        "the side branch was not pushed: {branches}"
+    );
+    let log = std::fs::read_to_string(&calls).unwrap_or_default();
+    assert!(log.contains("issue close 9"), "issue closed: {log}");
+}
+
 /// Shipped work that is then reverted is an escape: the item says so, and
 /// a proposal is filed explaining why. Its line is left as it is.
 #[tokio::test]
