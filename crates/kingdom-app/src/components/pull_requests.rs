@@ -46,65 +46,6 @@ use leptos::prelude::*;
 use leptos_router::hooks::use_navigate;
 use std::collections::BTreeSet;
 
-/// "Address feedback": the address of the user's own pull request, which
-/// becomes a work order answering every open comment on it.
-#[component]
-fn AddressFeedback() -> impl IntoView {
-    let state = expect_context::<KingdomState>();
-    let navigate = use_navigate();
-    let url = RwSignal::new(String::new());
-    // Shown beside the form: a refusal here (not a PR address, not his, no
-    // project clones it) must be read where he typed it.
-    let refused = RwSignal::new(None::<String>);
-    let take = Action::new(move |_: &()| {
-        let url = url.get_untracked();
-        let navigate = navigate.clone();
-        async move {
-            match crate::factory_api::address_pull_request(url).await {
-                Ok(item) => {
-                    refused.set(None);
-                    state.error.set(None);
-                    navigate(&format!("/order/{}", item.id), Default::default());
-                }
-                Err(ServerFnError::ServerError(said)) => refused.set(Some(said)),
-                Err(other) => refused.set(Some(other.to_string())),
-            }
-        }
-    });
-    view! {
-        <div class="feedback-intake-box">
-        <form
-            class="row feedback-intake"
-            on:submit=move |ev| {
-                ev.prevent_default();
-                take.dispatch(());
-            }
-        >
-            <label class="small" for="feedback-url">"Your own pull request"</label>
-            <input
-                id="feedback-url"
-                class="grow"
-                placeholder="https://github.com/owner/repo/pull/12"
-                prop:value=move || url.get()
-                on:input=move |ev| {
-                    refused.set(None);
-                    url.set(event_target_value(&ev));
-                }
-            />
-            <button
-                class="btn primary"
-                type="submit"
-                title="Plan an answer to every open comment on it: reply, resolve, or fix"
-                disabled=move || take.pending().get() || url.with(|u| u.trim().is_empty())
-            >
-                {move || if take.pending().get() { "Reading it\u{2026}" } else { "Address feedback" }}
-            </button>
-        </form>
-        {move || refused.get().map(|why| view! { <p class="feedback-refused" role="alert">{why}</p> })}
-        </div>
-    }
-}
-
 #[component]
 pub fn PullRequestsView() -> impl IntoView {
     let state = expect_context::<KingdomState>();
@@ -188,7 +129,7 @@ pub fn PullRequestsView() -> impl IntoView {
                 </div>
             </header>
 
-            <AddressFeedback/>
+            <p class="small muted">"Feedback on your own pull request? Take it in from "<a href="/intake">"Intake"</a>"."</p>
 
             <Show
                 when=move || !cities.get().is_empty()

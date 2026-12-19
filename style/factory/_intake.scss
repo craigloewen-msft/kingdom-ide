@@ -28,3 +28,17 @@
 .source-problems button.link { background: none; border: 0; padding: 0; color: inherit; text-decoration: underline; cursor: pointer; font: inherit; }
 .source-problems-detail { margin: 8px 0 0; padding-left: 16px; }
 .source-problem-message { white-space: pre-wrap; margin: 2px 0 6px; font-size: 12px; }
+
+// Taking feedback on your own pull request in as a work order.
+.intake .feedback-card { margin-bottom: 14px; }
+.intake .feedback-card h2 { margin: 0 0 2px; }
+.intake .feedback-card p { margin: 0 0 10px; }
+.feedback-intake { margin: 0; gap: 8px; align-items: center; flex-wrap: wrap; }
+.feedback-intake .input { min-width: 260px; }
+.feedback-refused { margin: 8px 0 0; color: var(--red); }
+
+.intake .tabs .tab-sep { margin-left: 14px; padding-left: 14px; border-left: 1px solid var(--line); color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .05em; align-self: center; }
+.intake table.t { width: 100%; }
+.intake table.t tr.request-detail-row { cursor: default; }
+.intake table.t tr.request-detail-row > td { background: var(--panel-2); padding: 0 12px 12px; }
+.intake tr.request-detail-row .card { margin: 0; }

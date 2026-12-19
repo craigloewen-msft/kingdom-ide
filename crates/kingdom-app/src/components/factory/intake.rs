@@ -9,13 +9,17 @@ use super::project_href;
 use crate::app::KingdomState;
 use kingdom_core::{IntakeOverview, Request, RequestId, RequestState, Risk, SourceKind, Trust};
 use leptos::prelude::*;
-use leptos_router::hooks::use_query_map;
+use leptos_router::hooks::{use_navigate, use_query_map};
 
 /// The tabs, by the request states they show.
 const TABS: &[(&str, &str)] = &[
-    ("all", "All"),
+    ("open", "Open"),
     ("needs-you", "Needs you"),
     ("triaging", "Triaging"),
+];
+
+/// The tabs for requests already settled, shown apart from the open ones.
+const HISTORY: &[(&str, &str)] = &[
     ("dispatched", "Dispatched"),
     ("duplicate", "Duplicates"),
     ("declined", "Declined"),
@@ -23,7 +27,10 @@ const TABS: &[(&str, &str)] = &[
 
 fn in_tab(r: &Request, tab: &str) -> bool {
     match tab {
-        "all" => true,
+        "open" => matches!(
+            r.state,
+            RequestState::NeedsYou { .. } | RequestState::Triaging | RequestState::Ready
+        ),
         "triaging" => matches!(r.state, RequestState::Triaging | RequestState::Ready),
         key => r.state.key() == key,
     }
@@ -45,15 +52,111 @@ fn source_icon(kind: SourceKind) -> &'static str {
     }
 }
 
+/// Why `url` cannot be a pull request's address, checked before asking the
+/// server so the refusal shows at once. The server still checks it fully.
+fn not_a_pull_request(url: &str) -> Option<&'static str> {
+    let u = url.trim();
+    let looks = (u.starts_with("https://") || u.starts_with("http://")) && u.contains("/pull/");
+    (!looks).then_some(
+        "That is not a pull request\u{2019}s address. Paste one like \
+         https://github.com/owner/repo/pull/12.",
+    )
+}
+
+/// "Address feedback": the address of the user's own pull request, which
+/// becomes a work order answering every open comment on it.
+#[component]
+fn AddressFeedback() -> impl IntoView {
+    let state = expect_context::<KingdomState>();
+    let navigate = use_navigate();
+    let url = RwSignal::new(String::new());
+    // Shown beside the form: a refusal here (not a PR address, not his, no
+    // project clones it) must be read where he typed it.
+    let refused = RwSignal::new(None::<String>);
+    let take = Action::new(move |_: &()| {
+        let url = url.get_untracked();
+        let navigate = navigate.clone();
+        async move {
+            if let Some(why) = not_a_pull_request(&url) {
+                refused.set(Some(why.to_string()));
+                return;
+            }
+            match crate::factory_api::address_pull_request(url).await {
+                Ok(item) => {
+                    refused.set(None);
+                    state.error.set(None);
+                    navigate(&format!("/order/{}", item.id), Default::default());
+                }
+                Err(ServerFnError::ServerError(said)) => refused.set(Some(said)),
+                Err(other) => refused.set(Some(other.to_string())),
+            }
+        }
+    });
+    view! {
+        <div class="card feedback-card">
+        <h2>"Answer feedback on your own pull request"</h2>
+        <p class="small muted">
+            "One work order replies to, resolves or fixes every open comment. \
+             Nothing is posted until you approve."
+        </p>
+        <form
+            class="row feedback-intake"
+            on:submit=move |ev| {
+                ev.prevent_default();
+                take.dispatch(());
+            }
+        >
+                        <input
+                id="feedback-url"
+                aria-label="Your own pull request"
+                class="input grow"
+                placeholder="https://github.com/owner/repo/pull/12"
+                prop:value=move || url.get()
+                on:input=move |ev| {
+                    refused.set(None);
+                    url.set(event_target_value(&ev));
+                }
+            />
+            <button
+                class="btn primary"
+                type="submit"
+                title="Plan an answer to every open comment on it: reply, resolve, or fix"
+                disabled=move || take.pending().get() || url.with(|u| u.trim().is_empty())
+            >
+                {move || if take.pending().get() { "Reading it\u{2026}" } else { "Address feedback" }}
+            </button>
+        </form>
+        {move || refused.get().map(|why| view! { <p class="feedback-refused" role="alert">{why}</p> })}
+        </div>
+    }
+}
+
 #[component]
 pub fn IntakePage() -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let query = use_query_map();
-    let (tab, set_tab) = signal("all");
+    let (tab, set_tab) = signal("open");
     let (chosen, set_chosen) = signal(None::<RequestId>);
     Effect::new(move |_| {
         if let Some(r) = query.with(|q| q.get("request")).filter(|r| !r.is_empty()) {
-            set_chosen.set(Some(RequestId::new(r)));
+            let id = RequestId::new(r);
+            // Open the tab that holds it, so a link always shows its request.
+            if let Some(found) = state
+                .requests
+                .with_untracked(|rs| rs.iter().find(|x| x.id == id).cloned())
+            {
+                if !in_tab(&found, tab.get_untracked()) {
+                    let key = TABS
+                        .iter()
+                        .chain(HISTORY)
+                        .map(|(k, _)| *k)
+                        .find(|k| in_tab(&found, k));
+                    if let Some(k) = key {
+                        set_tab.set(k);
+                    }
+                }
+            }
+            set_chosen.set(Some(id));
         }
     });
 
@@ -79,16 +182,7 @@ pub fn IntakePage() -> impl IntoView {
     });
     let current = Memo::new(move |_| {
         let chosen = chosen.get();
-        mine.with(|all| {
-            chosen
-                .and_then(|c| all.iter().find(|r| r.id == c).cloned())
-                .or_else(|| {
-                    all.iter()
-                        .find(|r| matches!(r.state, RequestState::NeedsYou { .. }))
-                        .cloned()
-                })
-                .or_else(|| all.first().cloned())
-        })
+        mine.with(|all| chosen.and_then(|c| all.iter().find(|r| r.id == c).cloned()))
     });
 
     let switch = Action::new(move |on: &bool| {
@@ -107,8 +201,8 @@ pub fn IntakePage() -> impl IntoView {
         overview.refetch();
     });
 
-    let tabs = move || {
-        TABS.iter()
+    let tab_links = move |list: &'static [(&'static str, &'static str)]| {
+        list.iter()
             .map(|(key, label)| {
                 let key = *key;
                 let count = move || mine.with(|all| all.iter().filter(|r| in_tab(r, key)).count());
@@ -120,6 +214,13 @@ pub fn IntakePage() -> impl IntoView {
                 }
             })
             .collect_view()
+    };
+    let tabs = move || {
+        view! {
+            {tab_links(TABS)}
+            <span class="tab-sep">"History"</span>
+            {tab_links(HISTORY)}
+        }
     };
 
     let clock = rail_clock();
@@ -135,8 +236,21 @@ pub fn IntakePage() -> impl IntoView {
                 };
                 let triage = r.triage.clone();
                 let received = r.received_at;
+                let detail = {
+                    let sel = sel.clone();
+                    move || {
+                        sel().then(|| {
+                            current.get().map(|r| view! {
+                                <tr class="request-detail-row"><td colspan="5"><RequestDetail request=r/></td></tr>
+                            })
+                        })
+                    }
+                };
                 view! {
-                    <tr class:sel=sel on:click=move |_| set_chosen.set(Some(id.clone()))>
+                    <tr class:sel=sel.clone() on:click=move |_| {
+                        let again = chosen.get_untracked().as_ref() == Some(&id);
+                        set_chosen.set((!again).then(|| id.clone()));
+                    }>
                         <td class="faint">{source_icon(r.kind)}</td>
                         <td>
                             <div>
@@ -171,6 +285,7 @@ pub fn IntakePage() -> impl IntoView {
                         <td class="small mono">{triage.map(|t| t.line)}</td>
                         <td>{state_pill(&r.state)}</td>
                     </tr>
+                    {detail}
                 }
             })
             .collect_view()
@@ -220,15 +335,20 @@ pub fn IntakePage() -> impl IntoView {
                 })}
             </Suspense>
 
-            <div class="grid g-main-side">
-                <div class="card">
+            <AddressFeedback/>
+
+            <div class="card">
                     <div class="tabs">{tabs}</div>
                     <Show
                         when=move || !shown.with(|s| s.is_empty())
-                        fallback=|| view! {
+                        fallback=move || view! {
                             <p class="muted small">
-                                "Nothing here. Requests arrive from your sources, or from \
-                                 \u{201c}+ Work order\u{201d} with the line left to triage."
+                                {move || if tab.get() == "open" {
+                                    "Nothing waiting. Requests arrive from your sources, from \
+                                     \u{201c}+ Work order\u{201d}, or from a pull request above."
+                                } else {
+                                    "Nothing here."
+                                }}
                             </p>
                         }
                     >
@@ -243,10 +363,6 @@ pub fn IntakePage() -> impl IntoView {
                             {rows}
                         </table>
                     </Show>
-                </div>
-                <div>
-                    {move || current.get().map(|r| view! { <RequestDetail request=r/> })}
-                </div>
             </div>
         </div>
     }
@@ -823,5 +939,75 @@ pub fn RestartFromIntake(
                 "Cancel"
             </button>
         </Show>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kingdom_core::{CityId, WorkItemId};
+
+    fn request(state: RequestState) -> Request {
+        Request {
+            id: RequestId::numbered(1),
+            project: CityId::new("p"),
+            source: "issues".into(),
+            kind: SourceKind::GithubIssues,
+            external: None,
+            title: "t".into(),
+            body: String::new(),
+            author: None,
+            labels: vec![],
+            trust: Trust::Trusted,
+            line_hint: None,
+            fixes: None,
+            since: None,
+            state,
+            triage: None,
+            confirmed: false,
+            not_duplicate_of: Vec::new(),
+            trouble: None,
+            received_at: None,
+            updated_at: None,
+        }
+    }
+
+    #[test]
+    fn open_shows_only_requests_still_in_play() {
+        let open = [
+            RequestState::Triaging,
+            RequestState::Ready,
+            RequestState::NeedsYou { why: "w".into() },
+        ];
+        let settled = [
+            RequestState::Dispatched {
+                item: WorkItemId::new("WO-1"),
+            },
+            RequestState::Duplicate { of: "RQ-2".into() },
+            RequestState::Declined {
+                reason: "no".into(),
+            },
+        ];
+        for s in open {
+            assert!(in_tab(&request(s), "open"));
+        }
+        for s in settled {
+            let r = request(s);
+            assert!(!in_tab(&r, "open"));
+            assert_eq!(HISTORY.iter().filter(|(k, _)| in_tab(&r, k)).count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_non_address_is_refused_with_a_reason() {
+        assert!(not_a_pull_request("not a url").is_some());
+        assert!(not_a_pull_request("https://github.com/o/r/issues/3").is_some());
+        assert!(not_a_pull_request(" https://github.com/o/r/pull/12 ").is_none());
+    }
+
+    #[test]
+    fn every_tab_is_open_or_history_and_there_is_no_all() {
+        assert_eq!(TABS[0].0, "open");
+        assert!(!TABS.iter().chain(HISTORY).any(|(k, _)| *k == "all"));
     }
 }

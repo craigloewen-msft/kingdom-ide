@@ -87,12 +87,3 @@
   .feedback-reply { width: 100%; font: inherit; }
   .issue-rework .grow { flex: 1; }
 }
-
-.feedback-intake-box { margin: 0 0 1rem; }
-.feedback-refused { margin: 0.35rem 0 0; color: var(--red); }
-.feedback-intake {
-  margin: 0;
-  gap: 0.5rem;
-  align-items: center;
-  .grow { flex: 1; }
-}
