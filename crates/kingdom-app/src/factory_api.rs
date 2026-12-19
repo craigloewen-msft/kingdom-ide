@@ -741,18 +741,64 @@ pub async fn set_stage_model(
     crate::factory::lines::set_stage_model(&root, &line, stage, model.trim()).map_err(fail)
 }
 
+/// One kind of agent stage's default model, for the lines screen.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StageDefault {
+    pub kind: kingdom_core::StageKind,
+    /// What a station of this kind left on its default runs on now; `None`
+    /// on the mock, where it runs on the run's own model.
+    pub model: Option<String>,
+    /// What it would run on with no choice of the user's.
+    pub built_in: Option<String>,
+    /// The user's own choice, if he made one.
+    pub chosen: Option<String>,
+}
+
+/// The agent stage kinds a model can be chosen for, in line order.
+pub const MODEL_STAGE_KINDS: [kingdom_core::StageKind; 6] = [
+    kingdom_core::StageKind::Triage,
+    kingdom_core::StageKind::Reproduce,
+    kingdom_core::StageKind::Spec,
+    kingdom_core::StageKind::Build,
+    kingdom_core::StageKind::Integrate,
+    kingdom_core::StageKind::Review,
+];
+
 /// The model each agent stage kind gets when a line names none, for the
-/// lines screen to show as the default. Empty on the mock.
+/// lines screen to show and edit.
 #[server(StageDefaults, "/api")]
-pub async fn stage_defaults() -> Result<Vec<(kingdom_core::StageKind, String)>, ServerFnError> {
+pub async fn stage_defaults() -> Result<Vec<StageDefault>, ServerFnError> {
+    use crate::llm::catalogue::stage_model_id;
     let catalogue = crate::llm::catalogue::catalogue().await;
     let run = crate::llm::catalogue::default_id(&catalogue.options, None);
-    Ok(kingdom_core::StageKind::ALL
+    Ok(MODEL_STAGE_KINDS
         .into_iter()
-        .filter_map(|k| {
-            crate::llm::catalogue::stage_model_id(&catalogue.options, k, &run).map(|m| (k, m))
+        .map(|kind| {
+            let chosen = crate::profile::stage_model(kind);
+            StageDefault {
+                kind,
+                model: stage_model_id(&catalogue.options, kind, &run, chosen.as_deref()),
+                built_in: stage_model_id(&catalogue.options, kind, &run, None),
+                chosen,
+            }
         })
         .collect())
+}
+
+/// Sets the user's default model for a kind of agent stage; empty returns it
+/// to the built-in default.
+#[server(SetStageDefault, "/api")]
+pub async fn set_stage_default(
+    kind: kingdom_core::StageKind,
+    model: String,
+) -> Result<(), ServerFnError> {
+    if !MODEL_STAGE_KINDS.contains(&kind) {
+        return Err(ServerFnError::new(format!(
+            "{} does not run on a model",
+            kind.label()
+        )));
+    }
+    crate::profile::remember_stage_model(kind, Some(model)).map_err(|e| fail(e.to_string()))
 }
 
 /// The user saying shipped work was wrong after all.

@@ -326,6 +326,11 @@ pub struct Settings {
     /// prompt. A project with no entry gets none.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub prompt_notes: std::collections::BTreeMap<String, String>,
+    /// Per agent stage kind, by its key: the model a station the line names
+    /// none for runs on. A kind with no entry gets the built-in default
+    /// (`llm::catalogue::stage_model_id`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub stage_models: std::collections::BTreeMap<String, String>,
 }
 
 fn settings_path() -> PathBuf {
@@ -425,6 +430,32 @@ pub fn browser_model() -> Option<String> {
 pub fn remember_browser_model(model: Option<String>) -> std::io::Result<()> {
     let mut s = settings();
     s.browser_model = model.filter(|m| !m.trim().is_empty());
+    save_settings(&s)
+}
+
+/// The user's own default model for a kind of stage, if he set one.
+pub fn stage_model(kind: kingdom_core::StageKind) -> Option<String> {
+    settings()
+        .stage_models
+        .get(kind.key())
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+}
+
+/// Records the default model for a kind of stage; `None` returns it to the
+/// built-in default.
+pub fn remember_stage_model(
+    kind: kingdom_core::StageKind,
+    model: Option<String>,
+) -> std::io::Result<()> {
+    let mut s = settings();
+    match model
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+    {
+        Some(m) => s.stage_models.insert(kind.key().to_string(), m),
+        None => s.stage_models.remove(kind.key()),
+    };
     save_settings(&s)
 }
 

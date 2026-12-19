@@ -477,7 +477,12 @@ async fn routine_model(run: &PlanId, kind: kingdom_core::StageKind) -> Option<Mo
         return None;
     }
     let catalogue = crate::llm::catalogue::catalogue().await;
-    let id = crate::llm::catalogue::stage_model_id(&catalogue.options, kind, &current.model)?;
+    let id = crate::llm::catalogue::stage_model_id(
+        &catalogue.options,
+        kind,
+        &current.model,
+        crate::profile::stage_model(kind).as_deref(),
+    )?;
     Some(catalogue.resolve(Some(&ModelChoice::new(id, None))))
 }
 

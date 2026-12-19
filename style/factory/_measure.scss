@@ -78,6 +78,36 @@
   }
 }
 
+// The user's default model for each kind of agent station.
+.factory-page.lines .default-models {
+  margin: 0 0 16px; padding: 12px 14px;
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px;
+  h2 { margin: 0 0 2px; font-size: 14px; }
+  .sub { margin: 0 0 10px; }
+  .default-model-row {
+    display: grid; grid-template-columns: 120px minmax(0, 320px) minmax(0, 1fr) auto;
+    align-items: center; gap: 10px; padding: 4px 0; min-width: 0;
+    > * { min-width: 0; }
+    .now { overflow-wrap: anywhere; }
+  }
+  .stage-model { max-width: 100%; }
+  @media (max-width: 640px) {
+    .default-model-row {
+      grid-template-columns: minmax(0, 1fr) auto;
+      padding: 8px 0; border-top: 1px solid var(--line);
+      .kind { grid-column: 1; }
+      .stage-model { grid-column: 1 / -1; width: 100%; }
+      .now { grid-column: 1; }
+    }
+  }
+  .kind { font-weight: 600; }
+  .now { color: var(--faint); font-size: 11px; }
+  .stage-model {
+    font: inherit; font-size: 12px; color: var(--text);
+    background: var(--panel); border: 1px solid var(--line); border-radius: 5px; padding: 3px 6px;
+  }
+}
+
 // ---------- metrics dashboard ----------
 .factory-page .dashboard {
   display: flex; flex-direction: column; gap: 14px; margin-bottom: 8px;

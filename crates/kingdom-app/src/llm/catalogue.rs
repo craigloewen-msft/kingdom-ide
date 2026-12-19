@@ -115,12 +115,8 @@ pub fn browser_tester_id(
     })
 }
 
-/// Mid-tier models, best first, for agent stages whose work is routine
-/// enough that the strongest model is wasted on it. Substrings of the id, as
-/// with [`CHEAP_FOR_BROWSING`].
-const MID_TIER: &[&str] = &["sonnet", "gpt-5-mini", "gpt-4.1", "haiku", "mini"];
-
-/// The strongest models, best first, for designing and reviewing.
+/// The strongest models, best first, for every stage that designs, writes
+/// or reviews code. Substrings of the id, as with [`CHEAP_FOR_BROWSING`].
 const TOP_TIER: &[&str] = &["opus", "gpt-5", "sonnet"];
 
 /// The first model on offer that can take tools, matching `tiers` in order.
@@ -136,24 +132,37 @@ fn first_of(options: &[kingdom_core::ModelOption], tiers: &[&str]) -> Option<Str
 /// Which model an agent stage the line names no model for is handed to, or
 /// `None` for "the run's own".
 ///
-/// Each station has its tier: Triage the cheapest, Design and Agent review
-/// the strongest on offer (Opus first), and Build -- reproducing, building,
-/// integrating -- a mid-tier model, because it carries out a design someone
-/// stronger already made. A run on the mock stays on the mock, so an offline
-/// rehearsal never reaches for a real model.
+/// `preferred` is the user's own default for this kind of stage (the Lines
+/// screen's "Default models"); it wins when it is on offer and can take
+/// tools. Otherwise each station has its tier: Triage the cheapest, and every
+/// stage that writes or judges code -- Reproduce, Design, Build, Integrate,
+/// Agent review -- the strongest on offer (Opus first). A run on the mock
+/// stays on the mock, so an offline rehearsal never reaches for a real model.
 pub fn stage_model_id(
     options: &[kingdom_core::ModelOption],
     kind: kingdom_core::StageKind,
     run_model: &str,
+    preferred: Option<&str>,
 ) -> Option<String> {
     use kingdom_core::StageKind;
     if run_model == super::mock::MODEL_ID {
         return None;
     }
+    if matches!(kind, StageKind::Qc | StageKind::Ship | StageKind::Watch) {
+        return None;
+    }
+    if let Some(p) = preferred.map(str::trim).filter(|p| !p.is_empty()) {
+        if options.iter().any(|o| o.can_act && o.id == p) {
+            return Some(p.to_string());
+        }
+    }
     let tiers = match kind {
         StageKind::Triage => CHEAP_FOR_BROWSING,
-        StageKind::Spec | StageKind::Review => TOP_TIER,
-        StageKind::Reproduce | StageKind::Build | StageKind::Integrate => MID_TIER,
+        StageKind::Spec
+        | StageKind::Review
+        | StageKind::Reproduce
+        | StageKind::Build
+        | StageKind::Integrate => TOP_TIER,
         StageKind::Qc | StageKind::Ship | StageKind::Watch => return None,
     };
     first_of(options, tiers)
@@ -267,7 +276,7 @@ mod tests {
             option("copilot/claude-opus-5.5", true),
         ];
         let run = "copilot/claude-sonnet-4.5";
-        let pick = |k| stage_model_id(&options, k, run);
+        let pick = |k| stage_model_id(&options, k, run, None);
         assert_eq!(
             pick(StageKind::Triage).as_deref(),
             Some("copilot/claude-haiku-4.5")
@@ -280,13 +289,59 @@ mod tests {
             pick(StageKind::Review).as_deref(),
             Some("copilot/claude-opus-5.5")
         );
+        // Every stage that writes code gets the strongest model too.
         for k in [StageKind::Reproduce, StageKind::Build, StageKind::Integrate] {
-            assert_eq!(pick(k).as_deref(), Some("copilot/claude-sonnet-4.5"));
+            assert_eq!(pick(k).as_deref(), Some("copilot/claude-opus-5.5"));
         }
         assert_eq!(pick(StageKind::Qc), None);
         // A rehearsal on the mock never reaches for a real model.
         assert_eq!(
-            stage_model_id(&options, StageKind::Spec, crate::llm::mock::MODEL_ID),
+            stage_model_id(&options, StageKind::Spec, crate::llm::mock::MODEL_ID, None),
+            None
+        );
+    }
+
+    #[test]
+    fn the_users_stage_default_wins_when_it_is_on_offer() {
+        use kingdom_core::StageKind;
+        let options = vec![
+            option("copilot/claude-sonnet-4.5", false),
+            option("copilot/claude-opus-5.5", true),
+        ];
+        let run = "copilot/claude-opus-5.5";
+        assert_eq!(
+            stage_model_id(
+                &options,
+                StageKind::Build,
+                run,
+                Some("copilot/claude-sonnet-4.5")
+            )
+            .as_deref(),
+            Some("copilot/claude-sonnet-4.5")
+        );
+        // A stale setting nobody serves falls back to the built-in tier.
+        assert_eq!(
+            stage_model_id(&options, StageKind::Build, run, Some("copilot/gone-1")).as_deref(),
+            Some("copilot/claude-opus-5.5")
+        );
+        // Gates never get a model, whatever is saved.
+        assert_eq!(
+            stage_model_id(
+                &options,
+                StageKind::Qc,
+                run,
+                Some("copilot/claude-opus-5.5")
+            ),
+            None
+        );
+        // Nor does a rehearsal on the mock.
+        assert_eq!(
+            stage_model_id(
+                &options,
+                StageKind::Build,
+                crate::llm::mock::MODEL_ID,
+                Some("copilot/claude-sonnet-4.5")
+            ),
             None
         );
     }

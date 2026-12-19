@@ -1179,6 +1179,7 @@ async fn ask_model(
             &catalogue.options,
             kingdom_core::StageKind::Triage,
             &choice.model,
+            crate::profile::stage_model(kingdom_core::StageKind::Triage).as_deref(),
         ) {
             choice = catalogue.resolve(Some(&ModelChoice::new(id, None)));
         }

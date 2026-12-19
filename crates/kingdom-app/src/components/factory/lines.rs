@@ -86,6 +86,7 @@ pub fn LinesPage() -> impl IntoView {
             }
         }
     });
+    let (notice, set_notice) = signal(None::<String>);
     let models = LocalResource::new(|| async {
         let options = crate::api::list_models()
             .await
@@ -97,9 +98,12 @@ pub fn LinesPage() -> impl IntoView {
         Models { options, defaults }
     });
     provide_context(models);
+    let reload_models = Callback::new(move |note: String| {
+        set_notice.set(Some(note));
+        models.refetch();
+    });
     let tester_options =
         Memo::new(move |_| models.get().map(|m| m.options.clone()).unwrap_or_default());
-    let (notice, set_notice) = signal(None::<String>);
     let reload = Callback::new(move |note: String| {
         set_notice.set(Some(note));
         cards.refetch();
@@ -137,9 +141,9 @@ pub fn LinesPage() -> impl IntoView {
                     <p>
                         "Every line walks the same seven stations, left to right: Triage, \
                          Design, Design QC, Build, Agent review, Ship QC, Ship. A line may \
-                         skip a station. Pick the model each agent station runs on; a \
-                         station left on its default gets a cheap model for triage, the \
-                         strongest for design and review, and a standard one for building."
+                         skip a station. A station left on its default runs on the model \
+                         set under Default models below; a model picked on the station \
+                         itself wins for that line."
                     </p>
                 </div>
                 <div class="actions">
@@ -149,6 +153,7 @@ pub fn LinesPage() -> impl IntoView {
             </div>
             {move || state.error.get().map(|e| view! { <div class="callout red small">{e}</div> })}
             {move || notice.get().map(|n| view! { <div class="callout green small">{n}</div> })}
+            <DefaultModels reload=reload_models/>
             {body}
         </div>
     }
@@ -158,7 +163,7 @@ pub fn LinesPage() -> impl IntoView {
 #[derive(Debug, Clone, Default)]
 struct Models {
     options: Vec<ModelOption>,
-    defaults: Vec<(StageKind, String)>,
+    defaults: Vec<crate::factory_api::StageDefault>,
 }
 
 fn station_blurb(station: Station) -> &'static str {
@@ -248,6 +253,94 @@ fn LineView(card: LineCard, project: String, reload: Callback<String>) -> impl I
     }
 }
 
+/// The model each kind of agent station runs on when a line names none,
+/// for every project, with a picker to change it. Kept in the user's profile.
+#[component]
+fn DefaultModels(reload: Callback<String>) -> impl IntoView {
+    let state = expect_context::<KingdomState>();
+    let models = expect_context::<LocalResource<Models>>();
+    let set = Action::new(move |(kind, model): &(StageKind, String)| {
+        let (kind, model) = (*kind, model.clone());
+        async move {
+            match crate::factory_api::set_stage_default(kind, model.clone()).await {
+                Ok(()) => {
+                    state.error.set(None);
+                    let what = if model.is_empty() {
+                        "its built-in default".to_string()
+                    } else {
+                        model
+                    };
+                    reload.run(format!("{} now defaults to {what}.", kind.label()));
+                }
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+        }
+    });
+    view! {
+        <section class="default-models">
+            <h2>"Default models"</h2>
+            <p class="sub">
+                "What each kind of station runs on when its line leaves it on the default, \
+                 in every project."
+            </p>
+            {move || {
+                let m = models.get().unwrap_or_default();
+                let ids: Vec<String> = m
+                    .options
+                    .iter()
+                    .filter(|o| o.can_act)
+                    .map(|o| o.id.clone())
+                    .collect();
+                m.defaults
+                    .into_iter()
+                    .map(|d| {
+                        let kind = d.kind;
+                        let chosen = d.chosen.clone().unwrap_or_default();
+                        let built_in = d
+                            .built_in
+                            .clone()
+                            .map(|b| format!("Built-in ({b})"))
+                            .unwrap_or_else(|| "Built-in (the run's model)".to_string());
+                        let now = d.model.clone().unwrap_or_else(|| "the run's model".to_string());
+                        let mut ids = ids.clone();
+                        if !chosen.is_empty() && !ids.contains(&chosen) {
+                            ids.push(chosen.clone());
+                        }
+                        let custom = !chosen.is_empty();
+                        view! {
+                            <div class="default-model-row">
+                                <span class="kind">{kind.label()}</span>
+                                <select
+                                    class="stage-model"
+                                    title="The model this kind of station runs on by default"
+                                    on:change=move |ev| {
+                                        set.dispatch((kind, event_target_value(&ev)));
+                                    }
+                                >
+                                    <option value="" selected=!custom>{built_in}</option>
+                                    {ids
+                                        .into_iter()
+                                        .map(|id| {
+                                            let on = id == chosen;
+                                            view! { <option value=id.clone() selected=on>{id.clone()}</option> }
+                                        })
+                                        .collect_view()}
+                                </select>
+                                <span class="now mono">{now}</span>
+                                {custom.then(|| view! {
+                                    <button class="btn sm" on:click=move |_| { set.dispatch((kind, String::new())); }>
+                                        "Reset"
+                                    </button>
+                                })}
+                            </div>
+                        }
+                    })
+                    .collect_view()
+            }}
+        </section>
+    }
+}
+
 /// The model picker for one agent station of a line.
 #[component]
 fn StageModel(
@@ -294,8 +387,9 @@ fn StageModel(
                 let default = m
                     .defaults
                     .iter()
-                    .find(|(k, _)| *k == kind)
-                    .map(|(_, id)| format!("Default ({id})"))
+                    .find(|d| d.kind == kind)
+                    .and_then(|d| d.model.clone())
+                    .map(|id| format!("Default ({id})"))
                     .unwrap_or_else(|| "Default (the run's model)".to_string());
                 let mut ids: Vec<String> = m.options.iter().filter(|o| o.can_act).map(|o| o.id.clone()).collect();
                 if !current.is_empty() && !ids.contains(&current) {
