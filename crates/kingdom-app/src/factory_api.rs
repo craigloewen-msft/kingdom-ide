@@ -860,21 +860,18 @@ pub async fn agent_recipe(project: String) -> Result<Recipe, ServerFnError> {
     })
 }
 
-/// "Discuss" on a work item: the side conversation about it, opened on first
-/// press and resumed after. Returns its plan id.
+/// "New conversation" on a work item's Discuss tab: a fresh side conversation
+/// about it. An item may have several at once. Returns its plan id.
 ///
 /// The conversation reads the item's run worktree and can change nothing --
 /// see [`kingdom_core::Plan::discussing`]. `question` is the user's first
-/// words; it is only used when no live conversation exists yet.
+/// words.
 #[server(StartDiscussion, "/api")]
 pub async fn start_discussion(id: String, question: String) -> Result<String, ServerFnError> {
     let item_id = kingdom_core::WorkItemId::new(id);
     // What the run changed, read before the lock: it is a git call.
     let workspace = {
         let kingdom = crate::api::lock()?;
-        if let Some(open) = live_discussion(&kingdom, &item_id) {
-            return Ok(open.to_string());
-        }
         kingdom
             .item(&item_id)
             .and_then(|i| i.run.as_ref())
@@ -898,9 +895,6 @@ pub async fn start_discussion(id: String, question: String) -> Result<String, Se
         None => Vec::new(),
     };
     let mut kingdom = crate::api::lock()?;
-    if let Some(open) = live_discussion(&kingdom, &item_id) {
-        return Ok(open.to_string());
-    }
     let question = question.trim();
     if question.is_empty() {
         return Err(fail("Ask something to start the discussion."));
@@ -909,6 +903,11 @@ pub async fn start_discussion(id: String, question: String) -> Result<String, Se
         .item(&item_id)
         .cloned()
         .ok_or_else(|| fail("That work order is not in this factory."))?;
+    if !can_discuss(&item) {
+        return Err(fail(
+            "Conversations open only while the work order waits for your verdict.",
+        ));
+    }
     let run = item
         .run
         .as_ref()
@@ -939,7 +938,14 @@ pub async fn start_discussion(id: String, question: String) -> Result<String, Se
     Ok(plan_id.to_string())
 }
 
-/// "Close" on a discussion: it is filed as history and the item is untouched.
+/// Whether a new conversation may open about `item`: only while its finished
+/// work waits for the user's verdict, so it never reads a retired worktree.
+pub fn can_discuss(item: &WorkItem) -> bool {
+    item.run.is_some() && matches!(&item.state, kingdom_core::ItemState::Waiting(g) if !g.before)
+}
+
+/// "Close" on one discussion: it alone is filed as history; the item and its
+/// other discussions are untouched.
 #[server(CloseDiscussion, "/api")]
 pub async fn close_discussion(plan: String) -> Result<(), ServerFnError> {
     let plan_id = kingdom_core::PlanId::new(plan);
@@ -947,24 +953,8 @@ pub async fn close_discussion(plan: String) -> Result<(), ServerFnError> {
     if !kingdom.plan(&plan_id).is_some_and(|p| p.is_discussion()) {
         return Err(fail("That is not a discussion."));
     }
-    let item = kingdom.plan(&plan_id).and_then(|p| p.discusses.clone());
-    if let Some(item) = item {
-        crate::factory::engine::close_discussions(&mut kingdom, &item);
-    }
+    crate::factory::engine::close_discussion(&mut kingdom, &plan_id);
     Ok(())
-}
-
-/// The live discussion about `item`, if one is open.
-#[cfg(feature = "ssr")]
-pub(crate) fn live_discussion(
-    kingdom: &kingdom_core::Kingdom,
-    item: &kingdom_core::WorkItemId,
-) -> Option<kingdom_core::PlanId> {
-    kingdom
-        .plans
-        .iter()
-        .find(|p| p.discusses.as_ref() == Some(item) && p.is_live())
-        .map(|p| p.id.clone())
 }
 
 /// The first message of a discussion: what the work order is, where it

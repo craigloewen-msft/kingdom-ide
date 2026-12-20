@@ -165,12 +165,14 @@ enum RailTab {
     Activity,
     Traveler,
     Trail,
+    Discuss,
 }
 
 /// The item's history in one bounded, tabbed rail beside the packet: long
 /// logs scroll inside it instead of stretching the page.
 #[component]
 fn ItemRail(item: Memo<Option<WorkItem>>) -> impl IntoView {
+    let state = expect_context::<KingdomState>();
     let running = item.get_untracked().is_some_and(|i| i.run.is_some());
     let tab = RwSignal::new(if running {
         RailTab::Activity
@@ -193,12 +195,31 @@ fn ItemRail(item: Memo<Option<WorkItem>>) -> impl IntoView {
                 {button(RailTab::Activity, "Activity")}
                 {button(RailTab::Traveler, "Traveler")}
                 {button(RailTab::Trail, "Trail")}
+                <Show when=move || {
+                    let id = item.with(|i| i.as_ref().map(|i| i.id.clone()));
+                    let open = item.with(|i| i.as_ref().is_some_and(crate::factory_api::can_discuss));
+                    open || id.is_some_and(|id| {
+                        state.kingdom.with(|k| k.plans.iter().any(|p| p.discusses.as_ref() == Some(&id)))
+                    })
+                }>
+                    {button(RailTab::Discuss, "Discuss")}
+                </Show>
             </div>
             <div class="rail-body">
                 {move || match tab.get() {
                     RailTab::Activity => view! { <Activity item=item/> }.into_any(),
                     RailTab::Traveler => view! { <Traveler item=item/> }.into_any(),
                     RailTab::Trail => view! { <Trail item=item/> }.into_any(),
+                    RailTab::Discuss => view! {
+                        <Discuss
+                            item=Signal::derive(move || {
+                                item.with(|i| i.as_ref().map(|i| i.id.to_string()).unwrap_or_default())
+                            })
+                            open=Signal::derive(move || {
+                                item.with(|i| i.as_ref().is_some_and(crate::factory_api::can_discuss))
+                            })
+                        />
+                    }.into_any(),
                 }}
             </div>
         </aside>
@@ -294,9 +315,6 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
                     </Show>
                     <Show when=move || waiting>
                         <VerdictBar id=Signal::derive(id) before=before spec=spec/>
-                    </Show>
-                    <Show when=move || waiting && !before && !spec>
-                        <Discuss item=Signal::derive(id)/>
                     </Show>
                 </div>
             }
@@ -514,22 +532,43 @@ pub(crate) fn VerdictBar(
     }
 }
 
-/// A side conversation about the item, for questions before judging it.
+/// Side conversations about the item, for questions before judging it.
 ///
-/// Read-only and separate from the run: nothing said here moves the item.
-/// Closed by the user, and filed as history.
+/// Each is read-only and separate from the run: nothing said here moves the
+/// item or reaches its log. The user may keep several; closing one files it
+/// as history, still readable here.
 #[component]
-fn Discuss(item: Signal<String>) -> impl IntoView {
+fn Discuss(item: Signal<String>, open: Signal<bool>) -> impl IntoView {
     let state = expect_context::<KingdomState>();
-    let (open, set_open) = signal(false);
     let (question, set_question) = signal(String::new());
-    let live = Memo::new(move |_| {
+    // `None` is the "new conversation" box.
+    let selected = RwSignal::new(None::<kingdom_core::PlanId>);
+    // Every conversation about this item: open ones first, newest first.
+    let talks = Memo::new(move |_| {
         let id = WorkItemId::new(item.get());
         state.kingdom.with(|k| {
-            k.plans
+            let mut t: Vec<(kingdom_core::PlanId, String, bool)> = k
+                .plans
                 .iter()
-                .find(|p| p.discusses.as_ref() == Some(&id) && p.is_live())
-                .map(|p| p.id.clone())
+                .filter(|p| p.discusses.as_ref() == Some(&id))
+                .map(|p| {
+                    let asked = p
+                        .prompt
+                        .rsplit("My question: ")
+                        .next()
+                        .unwrap_or_default()
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(60)
+                        .collect();
+                    (p.id.clone(), asked, p.is_live())
+                })
+                .collect();
+            t.reverse();
+            t.sort_by_key(|(_, _, live)| !live);
+            t
         })
     });
     let refresh = move || async move {
@@ -542,10 +581,11 @@ fn Discuss(item: Signal<String>) -> impl IntoView {
         let id = item.get_untracked();
         async move {
             match crate::factory_api::start_discussion(id, q).await {
-                Ok(_) => {
+                Ok(plan) => {
                     state.error.set(None);
                     set_question.set(String::new());
                     refresh().await;
+                    selected.set(Some(kingdom_core::PlanId::new(plan)));
                 }
                 Err(e) => state.error.set(Some(e.to_string())),
             }
@@ -555,77 +595,122 @@ fn Discuss(item: Signal<String>) -> impl IntoView {
         let plan = plan.to_string();
         async move {
             match crate::factory_api::close_discussion(plan).await {
-                Ok(()) => {
-                    set_open.set(false);
-                    refresh().await;
-                }
+                Ok(()) => refresh().await,
                 Err(e) => state.error.set(Some(e.to_string())),
             }
         }
     });
+    // Derived, not set once: a verdict that lands while the page is open
+    // swaps the question box for the newest conversation without a remount.
+    let shown = Memo::new(move |_| talks.with(|t| shown_discussion(open.get(), selected.get(), t)));
+    let shown_live = move || {
+        let s = shown.get();
+        talks.with(|t| {
+            t.iter()
+                .any(|(id, _, live)| Some(id) == s.as_ref() && *live)
+        })
+    };
     view! {
         <div class="discussion">
-            <Show
-                when=move || open.get() || live.with(|l| l.is_some())
-                fallback=move || view! {
-                    <button
-                        class="btn sm"
-                        title="Ask questions about this work before you judge it"
-                        on:click=move |_| set_open.set(true)
-                    >
-                        "Discuss"
-                    </button>
-                }
-            >
-                <div class="row">
-                    <b>"Discussion"</b>
-                    <span class="small muted">
-                        "Ask about this work order \u{2014} nothing here changes it."
-                    </span>
-                    <span class="right"></span>
-                    <button
-                        class="btn sm"
-                        disabled=move || close.pending().get()
-                        on:click=move |_| match live.get_untracked() {
-                            Some(p) => {
-                                close.dispatch(p);
-                            }
-                            None => set_open.set(false),
-                        }
-                    >
-                        "Close"
-                    </button>
-                </div>
-                <Show
-                    when=move || live.with(|l| l.is_some())
-                    fallback=move || view! {
-                        <div class="row">
-                            <textarea
-                                class="verdict-note"
-                                rows="2"
-                                placeholder="What would you like to know about this change?"
-                                prop:value=move || question.get()
-                                on:input=move |ev| set_question.set(event_target_value(&ev))
-                            ></textarea>
-                            <button
-                                class="btn primary"
-                                disabled=move || start.pending().get() || question.with(|q| q.trim().is_empty())
-                                on:click=move |_| {
-                                    start.dispatch(question.get_untracked());
-                                }
-                            >
-                                "Ask"
-                            </button>
-                        </div>
-                    }
+            <p class="small muted">
+                "Ask about this work order \u{2014} nothing here changes it or its log."
+            </p>
+            <div class="discussion-list">
+                <Show when=move || open.get()>
+                <button
+                    class=move || if shown.get().is_none() { "rail-tab on" } else { "rail-tab" }
+                    on:click=move |_| selected.set(None)
                 >
-                    <div class="discussion-log">
-                        <ConversationOf plan_id=live/>
+                    "+ New conversation"
+                </button>
+                </Show>
+                <For
+                    each=move || talks.get()
+                    key=|t| t.clone()
+                    children=move |(id, asked, live)| {
+                        let mine = id.clone();
+                        let pick = id.clone();
+                        view! {
+                            <button
+                                class=move || {
+                                    let on = shown.with(|s| s.as_ref() == Some(&mine));
+                                    match (on, live) {
+                                        (true, _) => "rail-tab on",
+                                        (false, true) => "rail-tab",
+                                        (false, false) => "rail-tab faint",
+                                    }
+                                }
+                                title=if live { "Open" } else { "Closed" }
+                                on:click=move |_| selected.set(Some(pick.clone()))
+                            >
+                                {if asked.is_empty() { id.to_string() } else { asked }}
+                                {(!live).then_some(" (closed)")}
+                            </button>
+                        }
+                    }
+                />
+            </div>
+            <Show
+                when=move || shown.with(|s| s.is_some())
+                fallback=move || open.get().then(|| view! {
+                    <div class="row">
+                        <textarea
+                            class="verdict-note"
+                            rows="2"
+                            placeholder="What would you like to know about this change?"
+                            prop:value=move || question.get()
+                            on:input=move |ev| set_question.set(event_target_value(&ev))
+                        ></textarea>
+                        <button
+                            class="btn primary"
+                            disabled=move || start.pending().get() || question.with(|q| q.trim().is_empty())
+                            on:click=move |_| {
+                                start.dispatch(question.get_untracked());
+                            }
+                        >
+                            "Ask"
+                        </button>
+                    </div>
+                })
+            >
+                <Show when=shown_live>
+                    <div class="row">
+                        <span class="right"></span>
+                        <button
+                            class="btn sm"
+                            disabled=move || close.pending().get()
+                            on:click=move |_| {
+                                if let Some(p) = shown.get_untracked() {
+                                    close.dispatch(p);
+                                }
+                            }
+                        >
+                            "Close conversation"
+                        </button>
                     </div>
                 </Show>
+                <div class="discussion-log">
+                    <ConversationOf plan_id=shown/>
+                </div>
             </Show>
         </div>
     }
+}
+
+/// Which conversation the Discuss tab shows: `None` is the question box.
+///
+/// While the item waits for a verdict, the user's pick (or the box). Once it
+/// is settled there is no box: the pick, else the newest of `talks` (which
+/// lists open ones first, newest first).
+fn shown_discussion(
+    open: bool,
+    selected: Option<kingdom_core::PlanId>,
+    talks: &[(kingdom_core::PlanId, String, bool)],
+) -> Option<kingdom_core::PlanId> {
+    if open {
+        return selected;
+    }
+    selected.or_else(|| talks.first().map(|(id, _, _)| id.clone()))
 }
 
 /// The screenshots at the end of a report: the ones the agent picked, or, if
@@ -911,6 +996,28 @@ fn Trail(item: Memo<Option<WorkItem>>) -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_verdict_swaps_the_question_box_for_the_newest_conversation() {
+        use kingdom_core::PlanId;
+        let talks = vec![
+            (PlanId::new("plan-9"), "Newest?".to_string(), false),
+            (PlanId::new("plan-3"), "Older?".to_string(), false),
+        ];
+        // At QC the box shows until a conversation is picked.
+        assert_eq!(super::shown_discussion(true, None, &talks), None);
+        // The same signals after the verdict, with no remount: no box.
+        assert_eq!(
+            super::shown_discussion(false, None, &talks),
+            Some(PlanId::new("plan-9"))
+        );
+        // A pick survives the verdict.
+        assert_eq!(
+            super::shown_discussion(false, Some(PlanId::new("plan-3")), &talks),
+            Some(PlanId::new("plan-3"))
+        );
+        assert_eq!(super::shown_discussion(false, None, &[]), None);
+    }
+
     /// On a screen with room to spare, the header stays pinned and the
     /// activity rail is bounded and scrolls inside; smaller screens scroll
     /// as one page (see `tests/item_page_small_screens.rs`).

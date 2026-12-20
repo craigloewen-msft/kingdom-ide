@@ -193,8 +193,8 @@ async fn an_order_is_built_reviewed_and_shipped() {
 
 /// A report for another attempt is refused, so a run cannot move an item on
 /// with an answer to a question it was not asked; the right one is taken.
-/// A discussion at QC reads the run's worktree, is resumed rather than
-/// duplicated, answers, and leaves the item exactly where it was.
+/// A discussion at QC reads the run's worktree, answers, can sit beside
+/// others, and leaves the item exactly where it was.
 #[tokio::test]
 async fn a_discussion_at_qc_leaves_the_item_alone() {
     let _gate = GLOBAL_KINGDOM.lock().await;
@@ -207,11 +207,14 @@ async fn a_discussion_at_qc_leaves_the_item_alone() {
     let talk = crate::factory_api::start_discussion(id.to_string(), "Why this way?".into())
         .await
         .unwrap();
-    let again = crate::factory_api::start_discussion(id.to_string(), String::new())
-        .await
-        .unwrap();
-    assert_eq!(talk, again, "a second press resumes the open discussion");
+    assert!(
+        crate::factory_api::start_discussion(id.to_string(), String::new())
+            .await
+            .is_err(),
+        "a conversation starts with a question"
+    );
 
+    assert!(crate::factory_api::can_discuss(&waiting));
     let talk = kingdom_core::PlanId::new(talk);
     let plan = lock().unwrap().plan(&talk).cloned().unwrap();
     let run = lock()
@@ -250,8 +253,59 @@ async fn a_discussion_at_qc_leaves_the_item_alone() {
             waiting.state,
             "the item never moved"
         );
-        assert_eq!(crate::factory_api::live_discussion(&k, &id), None);
+        assert!(!k
+            .plans
+            .iter()
+            .any(|p| p.discusses.as_ref() == Some(&id) && p.is_live()));
     }
+
+    // Several conversations at once: closing one leaves the other open, and
+    // neither writes into the run's own log.
+    let run_log = lock()
+        .unwrap()
+        .plan(waiting.run.as_ref().unwrap())
+        .unwrap()
+        .transcript
+        .len();
+    let one = crate::factory_api::start_discussion(id.to_string(), "First?".into())
+        .await
+        .unwrap();
+    let two = crate::factory_api::start_discussion(id.to_string(), "Second?".into())
+        .await
+        .unwrap();
+    assert_ne!(one, two, "each press opens its own conversation");
+    crate::factory_api::close_discussion(one.clone())
+        .await
+        .unwrap();
+    {
+        let k = lock().unwrap();
+        assert!(!k.plan(&kingdom_core::PlanId::new(one)).unwrap().is_live());
+        assert!(k
+            .plan(&kingdom_core::PlanId::new(two.clone()))
+            .unwrap()
+            .is_live());
+    }
+    crate::factory_api::close_discussion(two).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while lock()
+        .unwrap()
+        .plans
+        .iter()
+        .any(|p| p.discusses.as_ref() == Some(&id) && p.is_busy())
+    {
+        assert!(Instant::now() < deadline, "closed discussions settle");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        lock()
+            .unwrap()
+            .plan(waiting.run.as_ref().unwrap())
+            .unwrap()
+            .transcript
+            .len(),
+        run_log,
+        "the logbook is untouched"
+    );
 
     // Closed while its first answer is still in flight: it stays closed
     // once that turn ends, whichever way the turn ends.
@@ -285,11 +339,22 @@ async fn a_discussion_at_qc_leaves_the_item_alone() {
         }),
     )
     .unwrap();
-    let k = lock().unwrap();
-    assert!(!k
-        .plan(&kingdom_core::PlanId::new(reopened))
-        .unwrap()
-        .is_live());
+    {
+        let k = lock().unwrap();
+        assert!(!k
+            .plan(&kingdom_core::PlanId::new(reopened))
+            .unwrap()
+            .is_live());
+        // Settled: the Discuss tab offers no new conversation.
+        assert!(!crate::factory_api::can_discuss(k.item(&id).unwrap()));
+    }
+    // And the server refuses one, whatever the page offers.
+    assert!(
+        crate::factory_api::start_discussion(id.to_string(), "Too late?".into())
+            .await
+            .is_err(),
+        "no conversation opens after the verdict"
+    );
 }
 
 #[tokio::test]

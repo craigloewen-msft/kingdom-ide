@@ -1115,12 +1115,17 @@ pub(crate) fn close_discussions(k: &mut kingdom_core::Kingdom, item: &WorkItemId
         .map(|p| p.id.clone())
         .collect();
     for plan in open {
-        crate::turns::halt(&plan);
-        crate::api::update(k, &plan, |p| {
-            p.status = kingdom_core::PlanStatus::Archived;
-            p.working_on = None;
-        });
+        close_discussion(k, &plan);
     }
+}
+
+/// Halts and files one discussion, leaving the item's others open.
+pub(crate) fn close_discussion(k: &mut kingdom_core::Kingdom, plan: &kingdom_core::PlanId) {
+    crate::turns::halt(plan);
+    crate::api::update(k, plan, |p| {
+        p.status = kingdom_core::PlanStatus::Archived;
+        p.working_on = None;
+    });
 }
 
 #[cfg(test)]

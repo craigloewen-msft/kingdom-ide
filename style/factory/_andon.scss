@@ -93,6 +93,12 @@
 .discussion {
   margin-top: 8px;
   .row textarea { flex: 1; }
+  .discussion-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-bottom: 6px;
+  }
   .discussion-log {
     max-height: 60vh;
     overflow: auto;
