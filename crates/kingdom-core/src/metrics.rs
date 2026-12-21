@@ -132,8 +132,12 @@ pub struct ModelRow {
     pub finished: usize,
     pub first_pass_yield: Option<f64>,
     pub escapes: usize,
+    /// This model's own spend per item it built: the calls it made, not
+    /// the stages and subagents other models ran on the same orders.
     pub tokens_per_item: Option<u64>,
     pub usd_per_item: Option<f64>,
+    /// What a whole order built on this model cost, every model included.
+    pub order_usd_per_item: Option<f64>,
 }
 
 /// One model's share of the work: every stage and every subagent charged to
@@ -542,7 +546,7 @@ fn models(finished: &[&WorkItem]) -> Vec<ModelRow> {
         .map(|(model, mine)| {
             let reviewed = mine.iter().filter(|i| !i.verdicts.is_empty()).count();
             let first = mine.iter().filter(|i| first_pass(i) == Some(true)).count();
-            let tokens: u64 = mine.iter().map(|i| i.cost.tokens()).sum();
+            let (tokens, usd) = own_spend(&model, &mine);
             ModelRow {
                 model,
                 finished: mine.len(),
@@ -552,12 +556,37 @@ fn models(finished: &[&WorkItem]) -> Vec<ModelRow> {
                     .filter(|i| matches!(i.outcome, Some(WatchOutcome::Escaped { .. })))
                     .count(),
                 tokens_per_item: (!mine.is_empty()).then(|| tokens / mine.len() as u64),
-                usd_per_item: sum_usd(&mine).map(|u| u / mine.len() as f64),
+                usd_per_item: usd.map(|u| u / mine.len() as f64),
+                order_usd_per_item: sum_usd(&mine).map(|u| u / mine.len() as f64),
             }
         })
         .collect();
     rows.sort_by(|a, b| b.finished.cmp(&a.finished).then(a.model.cmp(&b.model)));
     rows
+}
+
+/// What `model` itself spent on `items`. An item from before spend was
+/// split by model is counted whole, as the only record there is.
+fn own_spend(model: &str, items: &[&WorkItem]) -> (u64, Option<f64>) {
+    let (mut tokens, mut usd, mut priced) = (0, 0.0, false);
+    for i in items {
+        if i.spend.is_empty() {
+            tokens += i.cost.tokens();
+            if let Some(u) = i.cost.usd {
+                usd += u;
+                priced = true;
+            }
+            continue;
+        }
+        for e in i.spend.iter().filter(|e| e.model == model) {
+            tokens += e.cost.tokens();
+            if let Some(u) = e.cost.usd {
+                usd += u;
+                priced = true;
+            }
+        }
+    }
+    (tokens, priced.then_some(usd))
 }
 
 /// One judged item: the day of its first verdict, whether it passed, and
@@ -736,6 +765,42 @@ mod tests {
         let m = compute(&[item], now, 3);
         assert!(m.cost.by_area.iter().all(|a| a.kind != "model"));
         assert_eq!(m.model_usage.len(), 1);
+    }
+
+    #[test]
+    fn a_models_per_item_spend_never_exceeds_what_it_spent_in_total() {
+        // WO-294: flash builds, opus does the rest; flash showed $17/item
+        // while the model usage table had it at about $2 in all.
+        let now = Timestamp(10 * DAY_MS);
+        let mut item = shipped(1, 9 * DAY_MS, 1, None);
+        item.cost = Default::default();
+        let flash = "copilot/mai-code-2-flash";
+        let opus = "copilot/claude-opus-5.5";
+        item.stage = item
+            .line
+            .build_stage_before(item.line.stages.len())
+            .unwrap();
+        item.note_usage(flash, 100_000, 10_000);
+        item.stage = 0;
+        item.note_usage(opus, 2_000_000, 200_000);
+        let m = compute(&[item], now, 3);
+        for row in &m.models {
+            let usage = m.model_usage.iter().find(|u| u.model == row.model).unwrap();
+            let per = row.usd_per_item.unwrap_or(0.0);
+            assert!(
+                per * row.finished as f64 <= usage.usd + 1e-9,
+                "{}: ${per:.2}/item over {} items, but ${:.2} in total",
+                row.model,
+                row.finished,
+                usage.usd
+            );
+            let tok = row.tokens_per_item.unwrap_or(0) * row.finished as u64;
+            assert!(
+                tok <= usage.tokens_in + usage.tokens_out,
+                "{}: tokens",
+                row.model
+            );
+        }
     }
 
     #[test]

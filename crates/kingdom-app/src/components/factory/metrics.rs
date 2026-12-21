@@ -253,7 +253,8 @@ fn Board(m: Metrics) -> impl IntoView {
                             <th>"Finished"</th>
                             <th>"First pass"</th>
                             <th>"Escapes"</th>
-                            <th>"Per item"</th>
+                            <th title="What this model itself spent per order it built">"Model spend / item"</th>
+                            <th title="Whole order cost per item, every model it used included">"Order cost / item"</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -388,6 +389,7 @@ fn model_row(r: &ModelRow) -> impl IntoView {
             <td>{pct(r.first_pass_yield)}</td>
             <td class:no={r.escapes > 0}>{r.escapes}</td>
             <td>{per}</td>
+            <td>{usd(r.order_usd_per_item)}</td>
         </tr>
     }
 }
