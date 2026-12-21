@@ -164,13 +164,37 @@ impl Raised {
     }
 }
 
-/// Stops one container, keeping it and its volume.
+/// Stops one container, keeping its volume; a plan's also gives back its network.
 ///
 /// `stop`, never `rm`: the King's data is the whole reason the resource
 /// existed, and a stopped container starts again with everything in it.
 pub(super) async fn stop(service: &RunningService) {
-    let _ = docker(&["stop", &service.handle]).await;
+    for argv in teardown_argv(service) {
+        let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let _ = docker(&args).await;
+    }
     wslc::stop(&service.handle);
+}
+
+/// The `docker` commands that take a swept resource down, in order.
+///
+/// A plan's own resource also gives back its network: each plan's network
+/// holds a `/24` of the pool, and leaving them behind exhausted it (WO-280).
+/// The container goes too, because Docker refuses to remove a network a
+/// container -- even a stopped one -- is still attached to. Its named volume is
+/// kept, so the data survives and a later raise recreates the container. The
+/// machine's own resources (`host`) are only stopped, as before.
+pub(super) fn teardown_argv(service: &RunningService) -> Vec<Vec<String>> {
+    let mut argv = vec![vec!["stop".to_string(), service.handle.clone()]];
+    if service.ours && service.key != "host" {
+        argv.push(vec!["rm".into(), service.handle.clone()]);
+        argv.push(vec![
+            "network".into(),
+            "rm".into(),
+            network_name(&service.key),
+        ]);
+    }
+    argv
 }
 
 /// Whether a container Kingdom raised is still running.
@@ -828,6 +852,45 @@ async fn wait_until_ready(service: &RunningService) -> Result<(), ServiceError> 
 mod tests {
     use super::*;
     use crate::services::city_key;
+
+    /// WO-280: a plan's per-plan network must be removed when its resource is
+    /// swept, or every finished plan leaks a `/24` of 172.31.0.0/16 until
+    /// `ensure_network` finds no free subnet at all.
+    #[test]
+    fn sweeping_a_plans_resource_removes_its_network() {
+        let root = std::path::Path::new("/tmp/city");
+        let plan = kingdom_core::PlanId::new("p1");
+        let key = crate::services::plan_key(root, &plan);
+        let service = RunningService {
+            name: "db".into(),
+            what: "mongo:7".into(),
+            host: "172.31.4.10".into(),
+            port: 27017,
+            endpoint: None,
+            handle: container_name(&key, "db"),
+            kind: "docker",
+            scope: kingdom_core::ServiceScope::City,
+            key: key.clone(),
+            ours: true,
+        };
+        let argv = teardown_argv(&service);
+        assert!(
+            argv.iter()
+                .any(|a| a == &vec!["network".to_string(), "rm".into(), network_name(&key)]),
+            "teardown never removes {}: {argv:?}",
+            network_name(&key)
+        );
+
+        // The machine's own resource keeps its container and network.
+        let host = RunningService {
+            key: "host".into(),
+            ..service
+        };
+        assert_eq!(
+            teardown_argv(&host),
+            vec![vec!["stop".to_string(), host.handle.clone()]]
+        );
+    }
 
     /// The message a King with a running daemon and no group membership gets.
     ///
