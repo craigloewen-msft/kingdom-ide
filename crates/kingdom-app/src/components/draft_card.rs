@@ -30,6 +30,9 @@ pub fn DraftCard(
             async move { plan_draft(plan).await.ok().flatten() }
         },
     );
+    // Closed by default; remembered here so a re-read of the draft does not
+    // shut a drawer the user opened.
+    let open = RwSignal::new(false);
     view! {
         <Transition>
             {move || {
@@ -38,7 +41,17 @@ pub fn DraftCard(
                     .flatten()
                     .map(|text| {
                         view! {
-                            <details class="card draft-card" open>
+                            <details
+                                class="card draft-card"
+                                prop:open=move || open.get()
+                                on:toggle=move |ev| {
+                                    let now = event_target::<web_sys::HtmlDetailsElement>(&ev)
+                                        .open();
+                                    if now != open.get_untracked() {
+                                        open.set(now);
+                                    }
+                                }
+                            >
                                 <summary>"Draft (not yet put to you)"</summary>
                                 <Prose text=text class="proposal-body"/>
                             </details>
