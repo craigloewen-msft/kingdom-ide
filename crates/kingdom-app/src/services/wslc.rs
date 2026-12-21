@@ -42,23 +42,49 @@ fn runtime(value: Option<&str>) -> Result<bool, String> {
     }
 }
 
+/// The small image the probe and the tunnel run `nc` from. The runtime's
+/// bridge addresses are reachable only from inside its VM, and wslc's own
+/// verbs reach it through a container, so a throwaway one joins the service's
+/// network for each probe or connection.
+const HELPER_IMAGE: &str = "alpine:3.20";
+
+/// A native `wslc` command.
 pub(super) fn command() -> Command {
     let mut command = Command::new("wslc");
-    command.args(["system", "session", "run"]);
     command.kill_on_drop(true);
     command
 }
 
-pub(super) async fn answering(host: &str, port: u16) -> bool {
+/// `wslc run` for a throwaway helper on `network` that runs `nc` with `nc_args`.
+fn helper_args(network: &str, interactive: bool, nc_args: &[&str]) -> Vec<String> {
+    let mut args = vec!["run".to_string(), "--rm".into()];
+    if interactive {
+        args.push("--interactive".into());
+    }
+    args.extend([
+        "--network".into(),
+        network.into(),
+        HELPER_IMAGE.into(),
+        "nc".into(),
+    ]);
+    args.extend(nc_args.iter().map(|a| a.to_string()));
+    args
+}
+
+pub(super) async fn answering(network: &str, host: &str, port: u16) -> bool {
     // Both values are assigned by Kingdom, never shell input from a manifest.
     let Ok(host) = host.parse::<IpAddr>() else {
         return false;
     };
     matches!(
         tokio::time::timeout(
-            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(10),
             command()
-                .args(["sh", "-c", &format!("exec 3<>/dev/tcp/{host}/{port}")])
+                .args(helper_args(
+                    network,
+                    false,
+                    &["-z", "-w", "2", &host.to_string(), &port.to_string()],
+                ))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -71,7 +97,12 @@ pub(super) async fn answering(host: &str, port: u16) -> bool {
 
 /// A separate port per container, reachable through slirp's non-loopback path.
 /// The runtime's bridge addresses are not routes in the user's WSL distro.
-pub(super) async fn forward(container: &str, host: &str, port: u16) -> Result<String, String> {
+pub(super) async fn forward(
+    container: &str,
+    network: &str,
+    host: &str,
+    port: u16,
+) -> Result<String, String> {
     if let Some(existing) = forwards().get(container) {
         if !existing.task.is_finished() {
             return Ok(existing.address.to_string());
@@ -93,6 +124,7 @@ pub(super) async fn forward(container: &str, host: &str, port: u16) -> Result<St
     let address = listener.local_addr().map_err(|e| e.to_string())?;
     let host = host.to_string();
     let name = container.to_string();
+    let network = network.to_string();
     let task = tokio::spawn(async move {
         loop {
             let (mut stream, peer) = match listener.accept().await {
@@ -108,10 +140,11 @@ pub(super) async fn forward(container: &str, host: &str, port: u16) -> Result<St
             }
             let host = host.clone();
             let name = name.clone();
+            let network = network.clone();
             tokio::spawn(async move {
                 let result = async {
                     let mut child = command()
-                        .args(["nc", &host, &port.to_string()])
+                        .args(helper_args(&network, true, &[&host, &port.to_string()]))
                         .stdin(Stdio::piped())
                         .stdout(Stdio::piped())
                         .stderr(Stdio::inherit())
@@ -165,13 +198,43 @@ mod tests {
     }
 
     #[test]
-    fn remote_commands_use_the_runtime_session_without_a_shell() {
+    fn remote_commands_are_native_wslc_verbs() {
         let command = command();
         let command = command.as_std();
         assert_eq!(command.get_program(), "wslc");
+        assert_eq!(command.get_args().count(), 0);
         assert_eq!(
-            command.get_args().collect::<Vec<_>>(),
-            ["system", "session", "run"]
+            helper_args("kingdom-x", true, &["10.0.0.5", "6379"]),
+            [
+                "run",
+                "--rm",
+                "--interactive",
+                "--network",
+                "kingdom-x",
+                HELPER_IMAGE,
+                "nc",
+                "10.0.0.5",
+                "6379"
+            ]
         );
+    }
+
+    /// Every wslc call must use a native verb (`wslc network`, `wslc run`,
+    /// ...), never `wslc system session run` into the runtime VM.
+    #[test]
+    fn no_wslc_command_goes_through_the_system_session() {
+        let needle = format!("\"{}\", \"{}\"", "system", "session");
+        let docker_needle = format!("wslc {} {} run", "system", "session");
+        for (name, source) in [
+            ("wslc.rs", include_str!("wslc.rs")),
+            ("docker.rs", include_str!("docker.rs")),
+        ] {
+            // Only the code itself, not this test's own module.
+            let code = source.split("#[cfg(test)]").next().unwrap();
+            assert!(
+                !code.contains(&needle) && !code.contains(&docker_needle),
+                "{name} still runs commands through `wslc system session run`"
+            );
+        }
     }
 }

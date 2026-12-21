@@ -207,7 +207,7 @@ pub(super) async fn trouble() -> Option<String> {
     if let Err(e) = check_runtime() {
         return Some(e.to_string());
     }
-    match docker(&["version", "--format", "{{.Server.Version}}"]).await {
+    match server_version().await {
         Ok(_) => None,
         Err(e) => Some(diagnose(&e).to_string()),
     }
@@ -300,7 +300,7 @@ fn check_runtime() -> Result<(), ServiceError> {
 
 fn command_prefix() -> &'static str {
     if wslc::selected() == Ok(true) {
-        "wslc system session run docker"
+        "wslc"
     } else {
         "docker"
     }
@@ -342,9 +342,7 @@ fn preferred_subnet(city_key: &str) -> u8 {
 /// the King can reproduce by hand when something goes wrong.
 async fn docker(args: &[&str]) -> Result<String, String> {
     let mut command = if wslc::selected()? {
-        let mut command = wslc::command();
-        command.arg("docker");
-        command
+        wslc::command()
     } else {
         tokio::process::Command::new("docker")
     };
@@ -366,21 +364,59 @@ async fn docker(args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// Asks the runtime whether it answers. wslc's `version` has no template.
+async fn server_version() -> Result<String, String> {
+    if wslc::selected()? {
+        docker(&["version"]).await
+    } else {
+        docker(&["version", "--format", "{{.Server.Version}}"]).await
+    }
+}
+
+/// The subnet(s) a network is on, as `docker network inspect` would print them.
+async fn network_subnet(network: &str) -> Result<String, String> {
+    if wslc::selected()? {
+        docker(&["network", "inspect", "-f", "json", network])
+            .await
+            .map(|json| subnets_from_inspect(&json))
+    } else {
+        docker(&[
+            "network",
+            "inspect",
+            network,
+            "--format",
+            "{{range .IPAM.Config}}{{.Subnet}}{{end}}",
+        ])
+        .await
+    }
+}
+
+/// The first subnet in `wslc network inspect -f json` output, or empty.
+fn subnets_from_inspect(json: &str) -> String {
+    let value: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    value[0]["IPAM"]["Config"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|config| config["Subnet"].as_str())
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// `State.Running` from `wslc inspect --type container -f json` output.
+fn running_from_inspect(json: &str) -> bool {
+    let value: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    value[0]["State"]["Running"].as_bool().unwrap_or(false)
+}
+
 /// Makes sure the city's network exists, and returns the `/24` it is on.
 ///
 /// Adopts an existing network rather than recreating it -- containers are
 /// attached to it, and recreating would strand them.
 async fn ensure_network(network: &str) -> Result<u8, ServiceError> {
     // Already there from an earlier plan, or an earlier run of the server.
-    if let Ok(existing) = docker(&[
-        "network",
-        "inspect",
-        network,
-        "--format",
-        "{{range .IPAM.Config}}{{.Subnet}}{{end}}",
-    ])
-    .await
-    {
+    if let Ok(existing) = network_subnet(network).await {
         if let Some(subnet) = third_octet(&existing) {
             return Ok(subnet);
         }
@@ -388,9 +424,7 @@ async fn ensure_network(network: &str) -> Result<u8, ServiceError> {
 
     // Not there. `docker network inspect` failing could also mean the daemon is
     // down, which is a different problem with a different fix -- so ask.
-    docker(&["version", "--format", "{{.Server.Version}}"])
-        .await
-        .map_err(|e| diagnose(&e))?;
+    server_version().await.map_err(|e| diagnose(&e))?;
 
     let preferred = preferred_subnet(network);
     let mut last = String::new();
@@ -403,15 +437,7 @@ async fn ensure_network(network: &str) -> Result<u8, ServiceError> {
             Err(e) => {
                 // Another plan created it while we were asking. Not a failure:
                 // re-inspect and take whatever it settled on.
-                if let Ok(existing) = docker(&[
-                    "network",
-                    "inspect",
-                    network,
-                    "--format",
-                    "{{range .IPAM.Config}}{{.Subnet}}{{end}}",
-                ])
-                .await
-                {
+                if let Ok(existing) = network_subnet(network).await {
                     if let Some(third) = third_octet(&existing) {
                         return Ok(third);
                     }
@@ -542,7 +568,7 @@ async fn start_from_baseline(baseline: &str, volume: &str, image: &str) {
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     if docker(&argv).await.is_err() {
         // A half-copied volume is worse than an empty one.
-        let _ = docker(&["volume", "rm", "-f", volume]).await;
+        let _ = docker(&["volume", "rm", volume]).await;
     }
 }
 
@@ -573,12 +599,17 @@ async fn ready_service(mut service: RunningService) -> Result<RunningService, Se
     wait_until_ready(&service).await?;
     if wslc::selected().map_err(ServiceError::Unavailable)? {
         service.endpoint = Some(
-            wslc::forward(&service.handle, &service.host, service.port)
-                .await
-                .map_err(|detail| ServiceError::Failed {
-                    name: service.name.clone(),
-                    detail,
-                })?,
+            wslc::forward(
+                &service.handle,
+                &network_name(&service.key),
+                &service.host,
+                service.port,
+            )
+            .await
+            .map_err(|detail| ServiceError::Failed {
+                name: service.name.clone(),
+                detail,
+            })?,
         );
     }
     Ok(service)
@@ -799,7 +830,14 @@ enum ContainerState {
 }
 
 async fn container_state(container: &str) -> ContainerState {
-    match docker(&["inspect", "-f", "{{.State.Running}}", container]).await {
+    let answer = if wslc::selected() == Ok(true) {
+        docker(&["inspect", "--type", "container", "-f", "json", container])
+            .await
+            .map(|json| running_from_inspect(&json).to_string())
+    } else {
+        docker(&["inspect", "-f", "{{.State.Running}}", container]).await
+    };
+    match answer {
         Ok(answer) if answer.trim() == "true" => ContainerState::Running,
         Ok(_) => ContainerState::Stopped,
         Err(_) => ContainerState::Absent,
@@ -830,7 +868,7 @@ async fn wait_until_ready(service: &RunningService) -> Result<(), ServiceError> 
         }
 
         let connected = if wslc::selected().map_err(ServiceError::Unavailable)? {
-            wslc::answering(&service.host, service.port).await
+            wslc::answering(&network_name(&service.key), &service.host, service.port).await
         } else {
             answering(&address).await
         };
@@ -851,6 +889,18 @@ async fn wait_until_ready(service: &RunningService) -> Result<(), ServiceError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wslc_inspect_json_yields_the_subnet_and_running_state() {
+        // Captured from `wslc network inspect -f json` on a real network.
+        let network = r#"[{"Driver":"bridge","IPAM":{"Config":[{"Gateway":"172.31.135.1","Subnet":"172.31.135.0/24"}],"Driver":"default"},"Name":"kingdom-x"}]"#;
+        assert_eq!(subnets_from_inspect(network), "172.31.135.0/24");
+        assert_eq!(third_octet(&subnets_from_inspect(network)), Some(135));
+        assert_eq!(subnets_from_inspect("not json"), "");
+        assert!(running_from_inspect(r#"[{"State":{"Running":true}}]"#));
+        assert!(!running_from_inspect(r#"[{"State":{"Running":false}}]"#));
+        assert!(!running_from_inspect(""));
+    }
     use crate::services::city_key;
 
     /// WO-280: a plan's per-plan network must be removed when its resource is

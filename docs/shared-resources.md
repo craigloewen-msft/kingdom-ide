@@ -28,7 +28,7 @@ FACTORY_CONTAINER_RUNTIME=docker
 ```
 
 Declarations still use `type = "docker"` and ordinary image and volume names.
-Kingdom runs Docker commands through `wslc system session run docker`, so the
+Kingdom runs native `wslc` commands (`wslc network`, `wslc run`, `wslc inspect`, ...), so the
 containers, networks and durable volumes live in WSL's container runtime VM,
 not the distro's Docker daemon. Set the option to `docker` to use the local
 daemon.
