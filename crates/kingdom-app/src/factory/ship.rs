@@ -395,7 +395,9 @@ async fn ship_pull_request(item: &WorkItem, number: u64) -> Event {
     );
     let asked = crate::github::approve_and_merge(&city_root, number).await;
     super::engine::note_command_finished(id, Some(i32::from(asked.is_err())));
-    let mut merge_asked = asked.is_ok();
+    // A pull request that conflicts or is behind comes back unapproved, and
+    // is approved and merged once Ship has cleared that.
+    let mut merge_asked = asked.as_ref().is_ok_and(crate::github::should_approve);
     let mut state = match asked {
         Ok(state) => state,
         // GitHub may refuse to merge, or even queue, a pull request that

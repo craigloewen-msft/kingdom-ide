@@ -1855,6 +1855,68 @@ async fn a_clean_rebase_that_breaks_the_build_is_not_shipped() {
     );
 }
 
+/// Ship must not approve a pull request on GitHub that cannot merge: an
+/// approval cannot be taken back, and a conflicting pull request goes back
+/// to Build, whose new head that approval would then wrongly endorse
+/// (WO-283, PR #56). The state comes back so Ship can deal with it first.
+#[tokio::test]
+async fn a_conflicting_pull_request_is_not_approved() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    let gh = floor._dir.path().join("gh");
+    std::fs::create_dir_all(&gh).unwrap();
+    std::fs::write(
+        gh.join("pr7.json"),
+        serde_json::json!({
+            "number": 7, "baseRefName": "main", "state": "OPEN",
+            "mergeCommit": null, "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let script = gh.join("gh");
+    let calls = gh.join("calls.log");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> {calls}\ncase \"$1 $2\" in\n\
+             \"repo view\") echo '{{\"nameWithOwner\":\"acme/testburg\"}}' ;;\n\
+             \"pr view\") cat {d}/pr7.json ;;\n\
+             \"pr review\") ;;\n\
+             \"pr merge\") echo 'Pull request is not mergeable' >&2; exit 1 ;;\n\
+             *) echo \"fake gh does not know $*\" >&2; exit 1 ;;\nesac\n",
+            calls = calls.display(),
+            d = gh.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    *crate::github::testing::GH.lock().unwrap() = Some(script.display().to_string());
+    struct Unset;
+    impl Drop for Unset {
+        fn drop(&mut self) {
+            *crate::github::testing::GH
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+    let _unset = Unset;
+
+    let state = crate::github::approve_and_merge(&floor.project, 7).await;
+    let log = std::fs::read_to_string(&calls).unwrap_or_default();
+    assert!(
+        !log.lines().any(|l| l.starts_with("pr review")),
+        "a conflicting pull request was approved on GitHub:\n{log}"
+    );
+    assert_eq!(
+        state,
+        Ok(crate::github::PullState::Open {
+            blocked: Some(crate::github::Blocked::Conflicting)
+        })
+    );
+}
+
 /// A fix that Ship finds conflicting on GitHub, with conflicts no merge can
 /// clear, goes back to Build in a fresh checkout of the pull request's
 /// branch -- its first run already pushed and closed -- and comes round to

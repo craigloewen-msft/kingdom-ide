@@ -720,17 +720,34 @@ pub(crate) fn approve_and_merge_args(repository: &str, number: u64) -> [Vec<Stri
     [approve, merge]
 }
 
+/// Whether a pull request in `state` may be approved now. Not one already
+/// merged or closed, and not one whose head must still change -- conflicting
+/// with its base or behind it -- because the approval would outlive that head.
+/// Failed or pending checks do not stop it: `--auto` waits on them.
+pub(crate) fn should_approve(state: &PullState) -> bool {
+    !matches!(
+        state,
+        PullState::Merged { .. }
+            | PullState::Closed
+            | PullState::Open {
+                blocked: Some(Blocked::Conflicting | Blocked::Behind)
+            }
+    )
+}
+
 /// Approves pull request `number` and asks GitHub to merge it, with the
 /// user's own `gh`. Approval GitHub refuses because the pull request is his
 /// own is skipped rather than fatal: he may still merge it. Returns where it
 /// stands after.
 pub async fn approve_and_merge(city_root: &Path, number: u64) -> Result<PullState, String> {
     let repository = repository(city_root).await?;
-    // Already done, by a Ship that was interrupted, or by hand on GitHub.
-    if let Ok(state @ (PullState::Merged { .. } | PullState::Closed)) =
-        pull_state(city_root, number).await
-    {
-        return Ok(state);
+    // Already done, by a Ship that was interrupted, or by hand on GitHub --
+    // or not mergeable as it stands. An approval cannot be taken back, so a
+    // pull request that conflicts with or lags its base is not approved
+    // until Ship has dealt with that and the head it approves is final.
+    match pull_state(city_root, number).await {
+        Ok(state) if !should_approve(&state) => return Ok(state),
+        _ => {}
     }
     let [approve, merge] = approve_and_merge_args(&repository, number);
     let approve: Vec<&str> = approve.iter().map(String::as_str).collect();
@@ -1266,6 +1283,19 @@ fn slug_of(url: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_pull_request_whose_head_is_final_is_approved() {
+        use super::{should_approve, Blocked, PullState};
+        let open = |blocked| PullState::Open { blocked };
+        assert!(should_approve(&open(None)));
+        assert!(should_approve(&open(Some(Blocked::ChecksFailed(
+            Vec::new()
+        )))));
+        assert!(!should_approve(&open(Some(Blocked::Conflicting))));
+        assert!(!should_approve(&open(Some(Blocked::Behind))));
+        assert!(!should_approve(&PullState::Closed));
+    }
+
     use super::*;
 
     #[test]
