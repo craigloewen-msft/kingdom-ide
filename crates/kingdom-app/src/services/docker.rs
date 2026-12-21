@@ -540,10 +540,18 @@ async fn ensure_one(
                 detail,
             });
         }
-        // The runtime still lists the network but can no longer attach to it
-        // (wslc after a restart). Drop it, make it again, and try once more.
+        // The runtime still lists the network but can no longer attach to it.
+        // Drop it, make it again, and try once more.
         let _ = docker(&["rm", "-f", &container]).await;
-        let _ = docker(&["network", "rm", network]).await;
+        if docker(&["network", "rm", network]).await.is_err() && wslc::selected() == Ok(true) {
+            // Made through the engine rather than wslc (an older factory used
+            // `wslc system session run docker`): wslc lists it but can neither
+            // use nor remove it, so recreating would only adopt it again.
+            return Err(ServiceError::Failed {
+                name: spec.name.clone(),
+                detail: orphaned_network_hint(&detail, network, &container),
+            });
+        }
         let subnet = ensure_network(network).await?;
         let host = service_address(subnet, index);
         service.host = host.clone();
@@ -559,6 +567,17 @@ async fn ensure_one(
     }
 
     ready_service(service).await
+}
+
+/// What to tell the user when wslc lists a network it cannot use or remove.
+fn orphaned_network_hint(detail: &str, network: &str, container: &str) -> String {
+    format!(
+        "{detail}\nwslc lists the network `{network}` but cannot use or remove it: it was \
+         made outside wslc, by an older factory. Clear it, and the container left on it, \
+         with `wslc system session run docker rm {container}` and \
+         `wslc system session run docker network rm {network}`, then start again. \
+         The data volume is kept."
+    )
 }
 
 /// Whether a failed `run` says its network does not exist -- wslc's
