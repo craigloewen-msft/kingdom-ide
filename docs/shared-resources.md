@@ -421,3 +421,13 @@ needs no daemon, and almost every project declares nothing.
 | `crates/kingdom-app/src/services/docker.rs` | The conversation with the daemon: `docker run`, the network per scope, the `/24`, the wait for a port, and the commands printed for a King who must raise one by hand. Also the tests that need a real daemon. |
 | `crates/kingdom-app/src/components/wells.rs` | The screen. |
 | `crates/kingdom-app/src/components/ports_badge.rs` | The badge in a chamber. |
+
+## When a work order ends
+
+A work order's own copy of a resource is disposable. Its container is started
+with `--rm` and labelled `kingdom.scope=plan`. When the work order ends, the
+container and its network are removed, and its named volume is kept. If the
+server restarted in between, the next reconcile removes them anyway: it looks
+for any finished plan's container or `kingdom-<plan key>` network in an open
+project. A container that failed to start also has its container and network
+removed. Shared project and user resources are only ever stopped, never removed.

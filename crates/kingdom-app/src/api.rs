@@ -528,11 +528,16 @@ fn assemble_with_items(
 #[cfg(feature = "ssr")]
 pub(crate) fn reconcile_wells(kingdom: &Kingdom) {
     let agents = agents_drawing(kingdom);
+    let projects: Vec<std::path::PathBuf> = kingdom
+        .cities
+        .iter()
+        .map(|c| std::path::Path::new(&kingdom.root).join(&c.path))
+        .collect();
 
     // A test assembling a kingdom has no runtime, and panicking there would
     // make an unrelated test fail for a reason that has nothing to do with it.
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(crate::services::reconcile(agents));
+        handle.spawn(crate::services::reconcile(agents, projects));
     }
 }
 

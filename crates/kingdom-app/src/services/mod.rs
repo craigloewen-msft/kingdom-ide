@@ -608,7 +608,9 @@ async fn raise(
 ///
 /// # What it will not do
 ///
-/// It never stops a container this process did not raise. At boot the registry
+/// It never stops a container this process did not raise -- with one
+/// exception: a *finished plan's own copy* in an open project, found by its key
+/// (`docker::sweep_leftovers`), is removed with its network. At boot the registry
 /// is empty, so a container left standing by a previous server is invisible
 /// here and is left alone -- it is adopted if an agent needs it, and otherwise
 /// untouched. Stopping it would mean killing a database on the strength of a
@@ -622,7 +624,7 @@ async fn raise(
 /// kingdom because Docker is down would take the King's whole map away over a
 /// project he may not be working in. [`require`] is what still refuses, at the
 /// moment it matters.
-pub async fn reconcile(agents: Vec<(PlanId, PathBuf)>) {
+pub async fn reconcile(agents: Vec<(PlanId, PathBuf)>, projects: Vec<PathBuf>) {
     // One pass, one Docker conversation. Held for the whole of it so a turn
     // beginning underneath waits for this rather than racing it.
     let _guard = raising().await;
@@ -671,9 +673,19 @@ pub async fn reconcile(agents: Vec<(PlanId, PathBuf)>) {
         orphaned
     };
 
-    for service in orphaned {
-        stop(&service).await;
+    for service in &orphaned {
+        stop(service).await;
     }
+    // Only now: a plan's services share one network, and it cannot go while
+    // any of its containers is still attached.
+    docker::release_networks(&docker::networks_to_release(&orphaned)).await;
+
+    // What the registry cannot see: a finished plan's copy raised by an
+    // earlier server. Only plan keys under a project someone is working in
+    // are considered, so another project's and the shared ones are safe.
+    let live: HashSet<String> = wanted.keys().cloned().collect();
+    let cities: Vec<String> = projects.iter().map(|p| city_key(p)).collect();
+    docker::sweep_leftovers(&cities, &live).await;
 }
 
 /// Stops one resource nobody is drawing from any more.
@@ -2557,7 +2569,7 @@ mod tests {
         let city = tempfile::tempdir().expect("a city that declares nothing");
 
         let plan = PlanId::new("quiet-plan");
-        reconcile(vec![(plan.clone(), city.path().to_path_buf())]).await;
+        reconcile(vec![(plan.clone(), city.path().to_path_buf())], Vec::new()).await;
 
         assert!(
             running_in(&plan, city.path()).is_empty(),
@@ -2651,7 +2663,7 @@ mod tests {
                 .insert(id, [plan.clone()].into_iter().collect());
         }
 
-        reconcile(Vec::new()).await;
+        reconcile(Vec::new(), Vec::new()).await;
 
         assert_eq!(
             users_of(&plan, city.path(), "db"),

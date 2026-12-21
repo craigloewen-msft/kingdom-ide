@@ -36,6 +36,7 @@
 
 use super::{path_hash, which, wslc, RunningService, Scope, ServiceError};
 use kingdom_core::services::{data_dir_for, known_image, ResourceKind, ServiceSpec};
+use std::collections::HashSet;
 use std::path::Path;
 
 /// The private range Kingdom draws city subnets from.
@@ -75,6 +76,10 @@ const READY_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 const LABEL_CITY: &str = "kingdom.city";
 /// The label carrying the service's name within that city.
 const LABEL_SERVICE: &str = "kingdom.service";
+
+/// Marks a container as one plan's own copy, so a sweep can find it again
+/// after a restart has emptied the registry.
+const LABEL_PLAN: &str = "kingdom.scope=plan";
 
 /// Brings a scope's containers up, or adopts them if they are already up.
 ///
@@ -164,7 +169,8 @@ impl Raised {
     }
 }
 
-/// Stops one container, keeping its volume; a plan's also gives back its network.
+/// Stops one container, keeping its volume; a plan's is removed too (its
+/// network is given back afterwards by [`release_networks`]).
 ///
 /// `stop`, never `rm`: the King's data is the whole reason the resource
 /// existed, and a stopped container starts again with everything in it.
@@ -187,14 +193,34 @@ pub(super) async fn stop(service: &RunningService) {
 pub(super) fn teardown_argv(service: &RunningService) -> Vec<Vec<String>> {
     let mut argv = vec![vec!["stop".to_string(), service.handle.clone()]];
     if service.ours && service.key != "host" {
-        argv.push(vec!["rm".into(), service.handle.clone()]);
-        argv.push(vec![
-            "network".into(),
-            "rm".into(),
-            network_name(&service.key),
-        ]);
+        // `-f`: a `--rm` container is already gone once stopped, and that is
+        // fine; this only catches one raised before `--rm` was used.
+        argv.push(vec!["rm".into(), "-f".into(), service.handle.clone()]);
     }
     argv
+}
+
+/// The networks to give back once every container in `stopped` is gone.
+///
+/// Separate from [`teardown_argv`] because a plan with several services shares
+/// one network, and Docker refuses to remove it while any of them is still
+/// attached; so the caller removes all containers first, then these, once each.
+pub(super) fn networks_to_release(stopped: &[RunningService]) -> Vec<String> {
+    let mut networks: Vec<String> = stopped
+        .iter()
+        .filter(|s| s.ours && s.kind == "docker" && s.key != "host")
+        .map(|s| network_name(&s.key))
+        .collect();
+    networks.sort();
+    networks.dedup();
+    networks
+}
+
+/// Removes networks whose containers are already gone.
+pub(super) async fn release_networks(networks: &[String]) {
+    for network in networks {
+        let _ = docker(&["network", "rm", network]).await;
+    }
 }
 
 /// Whether a container Kingdom raised is still running.
@@ -507,18 +533,19 @@ async fn ensure_one(
         // finding what the last one left. Adopted, deliberately -- see the
         // module docs on why this differs from `namespaces::net::reclaim_previous`.
         ContainerState::Running => {
-            return ready_service(service).await;
+            return ready_or_discard(scope, service, network).await;
         }
         // There but stopped: the last plan released it, and a new one wants it
         // again. Starting it keeps the volume and everything in it.
         ContainerState::Stopped => {
-            docker(&["start", &container])
-                .await
-                .map_err(|detail| ServiceError::Failed {
+            if let Err(detail) = docker(&["start", &container]).await {
+                discard_failed(scope, &container, network).await;
+                return Err(ServiceError::Failed {
                     name: spec.name.clone(),
                     detail,
-                })?;
-            return ready_service(service).await;
+                });
+            }
+            return ready_or_discard(scope, service, network).await;
         }
         ContainerState::Absent => {}
     }
@@ -535,6 +562,7 @@ async fn ensure_one(
     let mut service = service;
     if let Err(detail) = docker(&argv).await {
         if !stale_network(&detail) {
+            discard_failed(scope, &container, network).await;
             return Err(ServiceError::Failed {
                 name: spec.name.clone(),
                 detail,
@@ -557,16 +585,141 @@ async fn ensure_one(
         service.host = host.clone();
         let args = run_argv(&container, network, &host, key, spec, &docker_spec);
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-        docker(&argv).await.map_err(|retry| ServiceError::Failed {
-            name: spec.name.clone(),
-            detail: format!(
-                "{detail}\nRecreating the network `{network}` did not help: {retry}\n\
+        if let Err(retry) = docker(&argv).await {
+            discard_failed(scope, &container, network).await;
+            return Err(ServiceError::Failed {
+                name: spec.name.clone(),
+                detail: format!(
+                    "{detail}\nRecreating the network `{network}` did not help: {retry}\n\
                      Try `network rm {network}` by hand, then start again."
-            ),
-        })?;
+                ),
+            });
+        }
     }
 
-    ready_service(service).await
+    // Started but never became ready: as unrecorded as a failed `run`, so
+    // nothing else would take its container and network back.
+    ready_or_discard(scope, service, network).await
+}
+
+/// Waits for a raised service, and takes a plan's container and network back
+/// if it never becomes ready. Every path that ends in readiness -- a fresh
+/// `run`, an adopted running container, a restarted stopped one (such as a
+/// plan copy raised before `--rm` was used) -- goes through here, so none can
+/// leave an unrecorded container behind.
+async fn ready_or_discard(
+    scope: &Scope,
+    service: RunningService,
+    network: &str,
+) -> Result<RunningService, ServiceError> {
+    let container = service.handle.clone();
+    let ready = ready_service(service).await;
+    if ready.is_err() {
+        discard_failed(scope, &container, network).await;
+    }
+    ready
+}
+
+/// Takes back what a plan's failed `run` left: the container, if one was
+/// created, and the network made for it, which nothing else would remove
+/// because a failed raise is never recorded in the registry.
+async fn discard_failed(scope: &Scope, container: &str, network: &str) {
+    for argv in discard_argv(scope, container, network) {
+        let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let _ = docker(&args).await;
+    }
+}
+
+/// The commands [`discard_failed`] runs: a plan's container and network, and
+/// nothing for a shared resource, whose stopped container keeps its data.
+fn discard_argv(scope: &Scope, container: &str, network: &str) -> Vec<Vec<String>> {
+    if !matches!(scope, Scope::Plan(..)) {
+        return Vec::new();
+    }
+    vec![
+        vec!["rm".into(), "-f".into(), container.into()],
+        vec!["network".into(), "rm".into(), network.into()],
+    ]
+}
+
+/// Whether a key is one plan's own copy: a city key with the plan's hash
+/// after it (`<name>-<8 hex>-<8 hex>`; see `plan_key`).
+pub(super) fn is_plan_key(key: &str) -> bool {
+    let hex8 = |s: &str| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let mut parts = key.rsplitn(3, '-');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(a), Some(b), Some(name)) if hex8(a) && hex8(b) && !name.is_empty()
+    )
+}
+
+/// Which containers and networks are a finished plan's leftovers.
+///
+/// `containers` are `(name, kingdom.city label)`; `networks` are names. Only a
+/// plan key under one of `cities` (city keys) and not in `live` is picked, so
+/// a shared resource, a live plan's copy and anything in another project are
+/// never touched.
+pub(super) fn leftovers(
+    containers: &[(String, String)],
+    networks: &[String],
+    cities: &[String],
+    live: &HashSet<String>,
+) -> (Vec<String>, Vec<String>) {
+    let dead = |key: &str| {
+        is_plan_key(key)
+            && !live.contains(key)
+            && cities.iter().any(|c| key.starts_with(&format!("{c}-")))
+    };
+    let gone_containers = containers
+        .iter()
+        .filter(|(_, key)| dead(key))
+        .map(|(name, _)| name.clone())
+        .collect();
+    let gone_networks = networks
+        .iter()
+        .filter(|n| n.strip_prefix("kingdom-").is_some_and(dead))
+        .cloned()
+        .collect();
+    (gone_containers, gone_networks)
+}
+
+/// Removes finished plans' containers and networks that the registry no
+/// longer knows about -- a server restart forgets what it raised, and a plan
+/// that ends afterwards would otherwise leave both behind. Volumes are kept.
+pub(super) async fn sweep_leftovers(cities: &[String], live: &HashSet<String>) {
+    if cities.is_empty() || check_runtime().is_err() {
+        return;
+    }
+    let Ok(listed) = docker(&[
+        "ps",
+        "-a",
+        "--filter",
+        &format!("label={LABEL_CITY}"),
+        "--format",
+        &format!("{{{{.Names}}}}\t{{{{.Label \"{LABEL_CITY}\"}}}}"),
+    ])
+    .await
+    else {
+        return;
+    };
+    let containers: Vec<(String, String)> = listed
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(n, k)| (n.trim().to_string(), k.trim().to_string()))
+        .collect();
+    let networks: Vec<String> = docker(&["network", "ls", "--format", "{{.Name}}"])
+        .await
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_string())
+        .collect();
+    let (containers, networks) = leftovers(&containers, &networks, cities, live);
+    for name in containers {
+        let _ = docker(&["rm", "-f", &name]).await;
+    }
+    for name in networks {
+        let _ = docker(&["network", "rm", &name]).await;
+    }
 }
 
 /// What to tell the user when wslc lists a network it cannot use or remove.
@@ -763,9 +916,16 @@ fn run_argv(
     spec: &ServiceSpec,
     docker_spec: &kingdom_core::services::DockerSpec,
 ) -> Vec<String> {
-    let mut args: Vec<String> = vec![
-        "run".into(),
-        "--detach".into(),
+    let mut args: Vec<String> = vec!["run".into(), "--detach".into()];
+    // A plan's own copy is disposable: `--rm` so a container stopped by
+    // anything -- a daemon restart, a crash, a hand -- does not linger. Its
+    // data is in a named volume, which `--rm` keeps. Shared resources are
+    // only ever stopped, so they keep their containers.
+    let disposable = is_plan_key(key);
+    if disposable {
+        args.extend(["--rm".into(), "--label".into(), LABEL_PLAN.into()]);
+    }
+    args.extend([
         "--name".into(),
         container.into(),
         "--network".into(),
@@ -779,7 +939,7 @@ fn run_argv(
         // Deliberately no `-p`. Nothing is published on the King's loopback, so
         // the service cannot take a port from him; he reaches it at the address
         // above, which Docker's own bridge route makes reachable.
-    ];
+    ]);
     if let Some(volume) = &docker_spec.volume {
         args.push("--volume".into());
         args.push(format!("{volume}:{}", data_dir_for(&docker_spec.image)));
@@ -939,6 +1099,84 @@ async fn wait_until_ready(service: &RunningService) -> Result<(), ServiceError> 
 mod tests {
     use super::*;
 
+    /// WO-291: a plan's own container is started `--rm`; a shared one is not.
+    #[test]
+    fn only_a_plans_own_container_is_disposable() {
+        let spec = ServiceSpec {
+            name: "db".into(),
+            port: 5432,
+            kind: ResourceKind::Docker(kingdom_core::services::DockerSpec {
+                image: "postgres:16".into(),
+                volume: None,
+            }),
+        };
+        let ResourceKind::Docker(d) = &spec.kind;
+        let plan = "proj-0011aabb-ccddeeff";
+        let run = run_argv("c", "n", "h", plan, &spec, d);
+        assert!(run.contains(&"--rm".to_string()));
+        assert!(run.contains(&LABEL_PLAN.to_string()));
+        for shared in ["host", "proj-0011aabb"] {
+            let run = run_argv("c", "n", "h", shared, &spec, d);
+            assert!(!run.contains(&"--rm".to_string()), "{shared}");
+        }
+    }
+
+    /// WO-291: a plan copy that never becomes ready -- including a legacy one
+    /// raised without `--rm` and adopted or restarted -- is removed with its
+    /// network; a shared resource that fails is left alone.
+    #[test]
+    fn a_failed_plan_copy_is_discarded_and_a_shared_one_kept() {
+        let root = std::path::PathBuf::from("/tmp/city");
+        let plan = Scope::Plan(root.clone(), kingdom_core::PlanId::new("p1"));
+        let key = plan.key();
+        let (c, n) = (container_name(&key, "db"), network_name(&key));
+        assert_eq!(
+            discard_argv(&plan, &c, &n),
+            vec![
+                vec!["rm".to_string(), "-f".into(), c.clone()],
+                vec!["network".to_string(), "rm".into(), n.clone()],
+            ]
+        );
+        assert!(discard_argv(&Scope::City(root), &c, &n).is_empty());
+    }
+
+    /// WO-291: only a finished plan's copy in an open project is swept.
+    #[test]
+    fn leftovers_are_only_finished_plans_in_open_projects() {
+        let containers = vec![
+            (
+                "kingdom-p-0011aabb-00000001-db".to_string(),
+                "p-0011aabb-00000001".to_string(),
+            ),
+            (
+                "kingdom-p-0011aabb-00000002-db".to_string(),
+                "p-0011aabb-00000002".to_string(),
+            ),
+            (
+                "kingdom-p-0011aabb-db".to_string(),
+                "p-0011aabb".to_string(),
+            ),
+            ("kingdom-host-db".to_string(), "host".to_string()),
+            (
+                "kingdom-q-22334455-00000003-db".to_string(),
+                "q-22334455-00000003".to_string(),
+            ),
+        ];
+        let networks: Vec<String> = [
+            "kingdom-p-0011aabb-00000001",
+            "kingdom-p-0011aabb-00000002",
+            "kingdom-p-0011aabb",
+            "kingdom-host",
+            "bridge",
+        ]
+        .map(String::from)
+        .to_vec();
+        let live = HashSet::from(["p-0011aabb-00000002".to_string()]);
+        let (c, n) = leftovers(&containers, &networks, &["p-0011aabb".into()], &live);
+        assert_eq!(c, vec!["kingdom-p-0011aabb-00000001-db".to_string()]);
+        assert_eq!(n, vec!["kingdom-p-0011aabb-00000001".to_string()]);
+    }
+
     /// WO-290: wslc lists a network the runtime no longer knows, so `run` fails
     /// with this. It must be recognised so the network is recreated and retried.
     #[test]
@@ -987,12 +1225,22 @@ mod tests {
             key: key.clone(),
             ours: true,
         };
-        let argv = teardown_argv(&service);
-        assert!(
-            argv.iter()
-                .any(|a| a == &vec!["network".to_string(), "rm".into(), network_name(&key)]),
-            "teardown never removes {}: {argv:?}",
-            network_name(&key)
+        assert_eq!(
+            teardown_argv(&service),
+            vec![
+                vec!["stop".to_string(), service.handle.clone()],
+                vec!["rm".into(), "-f".into(), service.handle.clone()],
+            ]
+        );
+        // Two services on one plan network: removed once, after both.
+        let cache = RunningService {
+            name: "cache".into(),
+            handle: container_name(&key, "cache"),
+            ..service.clone()
+        };
+        assert_eq!(
+            networks_to_release(&[service.clone(), cache]),
+            vec![network_name(&key)]
         );
 
         // The machine's own resource keeps its container and network.
@@ -1004,6 +1252,7 @@ mod tests {
             teardown_argv(&host),
             vec![vec!["stop".to_string(), host.handle.clone()]]
         );
+        assert!(networks_to_release(&[host]).is_empty());
     }
 
     /// The message a King with a running daemon and no group membership gets.
@@ -1346,7 +1595,7 @@ mod real_docker {
         let two = PlanId::new("real-plan-2");
 
         // First plan starts the services.
-        reconcile(vec![(one.clone(), root.clone())]).await;
+        reconcile(vec![(one.clone(), root.clone())], Vec::new()).await;
         let up = running_in(&one, &root);
         assert_eq!(up.len(), 2, "the manifest declares a cache and a postgres");
         let service = up[0].clone();
@@ -1406,10 +1655,10 @@ mod real_docker {
         assert_eq!(address_for(&one, &service), service.address());
 
         // A second plan gets a copy of its own, never the first one's.
-        reconcile(vec![
-            (one.clone(), root.clone()),
-            (two.clone(), root.clone()),
-        ])
+        reconcile(
+            vec![(one.clone(), root.clone()), (two.clone(), root.clone())],
+            Vec::new(),
+        )
         .await;
         let again = running_in(&one, &root);
         assert_eq!(again[0].handle, service.handle, "adopted, not restarted");
@@ -1436,7 +1685,7 @@ mod real_docker {
         let _ = docker(&["exec", &service.handle, "redis-cli", "save"]).await;
 
         // The other plan leaving does not stop this plan's copy.
-        reconcile(vec![(one.clone(), root.clone())]).await;
+        reconcile(vec![(one.clone(), root.clone())], Vec::new()).await;
         assert_eq!(users_of(&one, &root, "cache"), 1);
         assert_eq!(
             container_state(&service.handle).await,
@@ -1448,7 +1697,7 @@ mod real_docker {
         );
 
         // Its own plan leaving does.
-        reconcile(Vec::new()).await;
+        reconcile(Vec::new(), Vec::new()).await;
         assert_eq!(users_of(&one, &root, "cache"), 0);
         assert_eq!(
             container_state(&service.handle).await,
@@ -1456,7 +1705,7 @@ mod real_docker {
         );
 
         // The plan coming back gets it back, with its data.
-        reconcile(vec![(one.clone(), root.clone())]).await;
+        reconcile(vec![(one.clone(), root.clone())], Vec::new()).await;
         let restarted = running_in(&one, &root);
         assert_eq!(restarted[0].handle, service.handle);
         let read = docker(&["exec", &service.handle, "redis-cli", "get", "kingdom-probe"])
@@ -1469,7 +1718,7 @@ mod real_docker {
         );
 
         // Tidy up: this test owns every name it used.
-        reconcile(Vec::new()).await;
+        reconcile(Vec::new(), Vec::new()).await;
         for handle in [
             &service.handle,
             &postgres.handle,
@@ -1528,7 +1777,7 @@ mod real_docker {
         let population = vec![(alice.clone(), root.clone()), (bob.clone(), root.clone())];
 
         // A session in which two agents are working with a database up.
-        reconcile(population.clone()).await;
+        reconcile(population.clone(), Vec::new()).await;
         let before = running_in(&alice, &root);
         assert_eq!(before.len(), 1);
         let service = before[0].clone();
@@ -1562,7 +1811,7 @@ mod real_docker {
 
         // The server starts again and opens the kingdom, which is the one call
         // this change adds.
-        reconcile(population).await;
+        reconcile(population, Vec::new()).await;
 
         let after = running_in(&alice, &root);
         assert_eq!(after.len(), 1, "the well is standing again");
@@ -1597,7 +1846,7 @@ mod real_docker {
             "a restart must not cost the King his data"
         );
 
-        reconcile(Vec::new()).await;
+        reconcile(Vec::new(), Vec::new()).await;
         let _ = docker(&["rm", "-f", &service.handle]).await;
         let _ = docker(&["rm", "-f", &container_name(&plan_key(&root, &bob), "cache")]).await;
         for plan in [&alice, &bob] {
@@ -1654,7 +1903,7 @@ mod real_docker {
         let again = crate::services::require(&plan, &root).await;
         let state = container_state(&service.handle).await;
 
-        reconcile(Vec::new()).await;
+        reconcile(Vec::new(), Vec::new()).await;
         let _ = docker(&["rm", "-f", &service.handle]).await;
         let _ = docker(&["network", "rm", &network_name(&plan_key(&root, &plan))]).await;
         let _ = std::fs::remove_dir_all(&root);
@@ -1704,7 +1953,7 @@ mod real_docker {
             .map(|_| {
                 let plan = plan.clone();
                 let root = root.clone();
-                tokio::spawn(async move { reconcile(vec![(plan, root)]).await })
+                tokio::spawn(async move { reconcile(vec![(plan, root)], Vec::new()).await })
             })
             .collect();
         for handle in running {
@@ -1729,7 +1978,7 @@ mod real_docker {
         );
         assert_eq!(container_state(&container).await, ContainerState::Running);
 
-        reconcile(Vec::new()).await;
+        reconcile(Vec::new(), Vec::new()).await;
         let _ = docker(&["rm", "-f", &container]).await;
         let _ = docker(&["network", "rm", &network_name(&key)]).await;
         let _ = std::fs::remove_dir_all(&root);
@@ -1766,7 +2015,7 @@ mod five_agents {
             .iter()
             .map(|plan| (plan.clone(), root.clone()))
             .collect();
-        reconcile(population).await;
+        reconcile(population, Vec::new()).await;
 
         // Five addresses, five containers: no work order can touch another's
         // data.
@@ -1781,7 +2030,7 @@ mod five_agents {
         handles.dedup_by(|a, b| a.0 == b.0 || a.1 == b.1);
         assert_eq!(handles.len(), 5, "each agent must have its own database");
 
-        reconcile(Vec::new()).await;
+        reconcile(Vec::new(), Vec::new()).await;
         for (plan, (handle, _)) in plans.iter().zip(&handles) {
             assert_eq!(container_state(handle).await, ContainerState::Stopped);
             let _ = docker(&["rm", "-f", handle]).await;
@@ -1850,10 +2099,13 @@ mod host_scope {
         // Through `reconcile`, because that is what a second plan opening
         // actually does, and it must hand down *both* drawers -- the whole
         // population, not an increment.
-        reconcile(vec![
-            (alice.clone(), one.path().to_path_buf()),
-            (bob.clone(), two.path().to_path_buf()),
-        ])
+        reconcile(
+            vec![
+                (alice.clone(), one.path().to_path_buf()),
+                (bob.clone(), two.path().to_path_buf()),
+            ],
+            Vec::new(),
+        )
         .await;
         let adopted = running_in(&bob, two.path());
         assert_eq!(
@@ -1878,7 +2130,7 @@ mod host_scope {
         // reference count spanning cities, which is the whole difference
         // between a host well and a city one. Alice finishing means she is no
         // longer in the population; Bob still is.
-        reconcile(vec![(bob.clone(), two.path().to_path_buf())]).await;
+        reconcile(vec![(bob.clone(), two.path().to_path_buf())], Vec::new()).await;
         assert_eq!(users_of_key("host", "scopecache"), 1);
         assert_eq!(
             container_state(&container).await,
@@ -1888,7 +2140,7 @@ mod host_scope {
 
         // And the last one out stops it: an empty population, which is also
         // what closing the kingdom hands down.
-        reconcile(Vec::new()).await;
+        reconcile(Vec::new(), Vec::new()).await;
         assert_eq!(users_of_key("host", "scopecache"), 0);
         assert_eq!(container_state(&container).await, ContainerState::Stopped);
 
