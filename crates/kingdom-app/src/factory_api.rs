@@ -985,3 +985,40 @@ pub(crate) fn discussion_brief(item: &WorkItem, changed: &[String], question: &s
     ));
     brief
 }
+
+/// What a work order's tool call has printed: the live tail of a command
+/// still running, or what the call settled with. `None` when there is
+/// nothing to show yet -- a running call that is not a command.
+#[server(ToolOutput, "/api")]
+pub async fn tool_output(
+    item: String,
+    plan: String,
+    call: String,
+) -> Result<Option<String>, ServerFnError> {
+    let item = kingdom_core::WorkItemId::new(item);
+    let plan = kingdom_core::PlanId::new(plan);
+    let (owner, known) = {
+        let k = crate::api::lock()?;
+        let known = k.plan(&plan).is_some_and(|p| {
+            p.transcript
+                .iter()
+                .any(|e| matches!(e, kingdom_core::Entry::Tool(t) if t.id == call))
+        });
+        (k.managing_item(&plan), known)
+    };
+    if owner.as_ref() != Some(&item) || !known {
+        return Err(fail("That action is not part of this work order."));
+    }
+    if let Some((text, true)) = crate::tools::bash::live_output(&plan, &call, 200) {
+        return Ok(Some(text));
+    }
+    let settled = crate::api::snapshot(&plan).and_then(|p| {
+        p.transcript.iter().find_map(|e| match e {
+            kingdom_core::Entry::Tool(t) if t.id == call && t.outcome.is_some() => {
+                Some(t.report().to_string())
+            }
+            _ => None,
+        })
+    });
+    Ok(settled.or_else(|| crate::tools::bash::live_output(&plan, &call, 200).map(|(t, _)| t)))
+}

@@ -422,6 +422,9 @@ pub(crate) struct ActivityRow {
     pub failed: bool,
     /// Who ran it, when not the item's own agent: a helper agent or the factory.
     pub by: Option<String>,
+    /// The plan and tool call behind the row, so its output can be fetched.
+    /// `None` for the factory's own commands.
+    pub source: Option<(String, String)>,
 }
 
 /// Every action an item's runs took -- the agent's tool calls, its helpers'
@@ -462,6 +465,7 @@ pub(crate) fn history(
                 live,
                 failed,
                 by: by.clone(),
+                source: Some((plan.id.to_string(), t.id.clone())),
             });
         }
     }
@@ -484,6 +488,7 @@ pub(crate) fn history(
             failed: !live && r.exit != Some(0),
             live,
             by: Some("factory".into()),
+            source: None,
         });
     }
     rows.sort_by_key(|r| std::cmp::Reverse(r.at));
@@ -581,6 +586,10 @@ mod tests {
             ]
         );
         assert_eq!(rows[0].by.as_deref(), Some("helper"));
+        // Tool rows name their call so its output can be opened; the
+        // factory's own commands do not.
+        assert_eq!(rows[0].source, Some((helper.id.to_string(), "b".into())));
+        assert_eq!(rows[1].source, None);
         assert_eq!(short_duration(3_720_000), "1h 2m");
     }
 

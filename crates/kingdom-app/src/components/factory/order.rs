@@ -321,6 +321,34 @@ fn ItemActions(item: Memo<Option<WorkItem>>) -> impl IntoView {
 fn Activity(item: Memo<Option<WorkItem>>) -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let now = ticking_clock();
+    let open: RwSignal<Option<(String, String)>> = RwSignal::new(None);
+    // The open row's output, refetched on every tick while one is open so a
+    // running command can be watched as it goes.
+    let output: RwSignal<Option<String>> = RwSignal::new(None);
+    Effect::new(move |_| {
+        let _ = now.get();
+        let Some((plan, call)) = open.get() else {
+            return;
+        };
+        let Some(item_id) = item.get_untracked().map(|i| i.id.to_string()) else {
+            return;
+        };
+        leptos::task::spawn_local(async move {
+            let text =
+                match crate::factory_api::tool_output(item_id.clone(), plan.clone(), call.clone())
+                    .await
+                {
+                    Ok(Some(t)) if !t.is_empty() => t,
+                    Ok(Some(_)) => "No output yet.".to_string(),
+                    Ok(None) => "No output until it finishes.".to_string(),
+                    Err(e) => format!("Could not read its output: {e}"),
+                };
+            // Only if the same row is still open when the answer lands.
+            if open.get_untracked() == Some((plan, call)) {
+                output.set(Some(text));
+            }
+        });
+    });
     move || {
         let i = item.get()?;
         let t = now.get();
@@ -369,17 +397,77 @@ fn Activity(item: Memo<Option<WorkItem>>) -> impl IntoView {
                             } else {
                                 ""
                             };
+                            let source = r.source.clone();
+                            let has_output = source.is_some();
+                            let panel_id = source
+                                .as_ref()
+                                .map(|(p, c)| format!("output-{p}-{c}"))
+                                .unwrap_or_default();
+                            let is_open = {
+                                let source = source.clone();
+                                move || source.is_some() && open.get() == source
+                            };
+                            let toggle = {
+                                let source = source.clone();
+                                move |_| {
+                                    if source.is_some() {
+                                        output.set(None);
+                                        open.update(|o| {
+                                            *o = if *o == source { None } else { source.clone() }
+                                        });
+                                    }
+                                }
+                            };
+                            let class = if source.is_some() {
+                                format!("{class} clickable")
+                            } else {
+                                class.to_string()
+                            };
+                            let panel = {
+                                let is_open = is_open.clone();
+                                let panel_id = panel_id.clone();
+                                move || {
+                                    is_open().then(|| view! {
+                                        <tr class="output" id=panel_id.clone()>
+                                            <td colspan="3">
+                                                <pre class="live-output">
+                                                    {move || output.get().unwrap_or_else(|| "Loading\u{2026}".into())}
+                                                </pre>
+                                            </td>
+                                        </tr>
+                                    })
+                                }
+                            };
                             view! {
                                 <tr class=class>
-                                    <td class="faint">{crate::components::conversation::clock(
-                                        Some(kingdom_core::Timestamp(r.at)),
-                                    )}</td>
+                                    <td class="faint">
+                                        {has_output.then(|| {
+                                            let is_open = is_open.clone();
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class="output-toggle"
+                                                    title="Show its output"
+                                                    aria-label="Show its output"
+                                                    aria-expanded=move || is_open().to_string()
+                                                    aria-controls=panel_id.clone()
+                                                    on:click=toggle
+                                                >
+                                                    {let is_open = is_open.clone(); move || if is_open() { "\u{25be}" } else { "\u{25b8}" }}
+                                                </button>
+                                            }
+                                        })}
+                                        {crate::components::conversation::clock(
+                                            Some(kingdom_core::Timestamp(r.at)),
+                                        )}
+                                    </td>
                                     <td>
                                         {r.by.map(|b| view! { <span class="faint">{b}" \u{b7} "</span> })}
                                         {r.what}
                                     </td>
                                     <td class="result">{r.result}</td>
                                 </tr>
+                                {panel}
                             }
                         })
                         .collect_view()}

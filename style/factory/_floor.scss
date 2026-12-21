@@ -258,4 +258,14 @@ details.logbook {
   .result { max-width: 8em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   tr.live { color: var(--accent, #4a9eff); font-weight: 600; }
   tr.failed .result { color: var(--red, #d9534f); }
+  .output-toggle {
+    background: none; border: 0; padding: 0 4px 0 0; color: inherit; cursor: pointer; font: inherit;
+    &:focus-visible { outline: 2px solid var(--accent, #4a9eff); }
+  }
+  tr.output td { padding: 2px 0 6px; }
+  pre.live-output {
+    margin: 0; max-height: 16em; overflow: auto; white-space: pre-wrap;
+    font-weight: 400; padding: 6px; border-radius: 4px;
+    background: var(--sunken, rgba(127, 127, 127, .1));
+  }
 }

@@ -381,7 +381,10 @@ async fn start(input: &Value, shop: &Sandbox) -> ToolOutcome {
         Err(refusal) => return refusal.into(),
     };
 
-    let job = match Job::spawn(cmd, cwd, super::child_environment(shop), enter) {
+    let owner = shop
+        .tool_call()
+        .map(|call| (shop.plan().clone(), call.to_string()));
+    let job = match Job::spawn(cmd, cwd, super::child_environment(shop), enter, owner) {
         Ok(job) => job,
         // A shell that would not start is not a command that failed -- there is
         // no exit code to report, so this is the one place a run refuses.
@@ -435,6 +438,37 @@ fn kill(input: &Value) -> ToolOutcome {
     ToolOutcome::done(job.signal(signal))
 }
 
+/// The output so far of the command a tool call started, if this process
+/// still holds it: its last `lines` lines, and whether it is still running.
+pub fn live_output(
+    plan: &kingdom_core::PlanId,
+    call: &str,
+    lines: usize,
+) -> Option<(String, bool)> {
+    let registry = match jobs().lock() {
+        Ok(r) => r,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let job = registry
+        .values()
+        .filter(|j| {
+            j.owner
+                .as_ref()
+                .is_some_and(|(p, c)| p == plan && c == call)
+        })
+        .max_by_key(|j| j.started)?;
+    let (body, skipped) = match job.output.lock() {
+        Ok(ring) => ring.tail(lines),
+        Err(poisoned) => poisoned.into_inner().tail(lines),
+    };
+    let text = if skipped > 0 {
+        format!("[{skipped} earlier lines not shown]\n{body}")
+    } else {
+        body
+    };
+    Some((text, job.finished().is_none()))
+}
+
 /// Drops handles that finished long ago.
 ///
 /// Done on insert rather than by a background sweeper, because a sweeper is a
@@ -468,6 +502,9 @@ struct Job {
     /// instead of quietly sending TERM again: signals do not queue, and a model
     /// told "sent" twice believes it tried twice.
     signalled: Mutex<Option<&'static str>>,
+    /// The plan and tool call that started this command, so the work order's
+    /// activity can show its output while it runs. `None` outside a turn.
+    owner: Option<(kingdom_core::PlanId, String)>,
 }
 
 #[derive(Clone, Copy)]
@@ -494,6 +531,7 @@ impl Job {
         cwd: PathBuf,
         environment: Vec<(String, String)>,
         enter: Vec<String>,
+        owner: Option<(kingdom_core::PlanId, String)>,
     ) -> std::io::Result<Arc<Self>> {
         // `bash -c <cmd>` either way; the namespace prefix simply wraps it, so
         // the command the model wrote is unchanged and needs no requoting.
@@ -542,6 +580,7 @@ impl Job {
             output: Mutex::new(Ring::new(RING_BYTES)),
             end,
             signalled: Mutex::new(None),
+            owner,
         });
 
         // Plain threads rather than async reads: the crate's tokio has no
@@ -1041,12 +1080,40 @@ mod tests {
         );
     }
 
+    /// A command a tool call started can be read by that call's id while it
+    /// runs, which is what the work order's activity shows.
+    #[tokio::test]
+    async fn a_running_command_is_readable_by_its_tool_call() {
+        let plan = kingdom_core::PlanId::new("live-output-test");
+        let owner = Some((plan.clone(), "call-1".to_string()));
+        let job = Job::spawn(
+            "echo first; sleep 5",
+            std::env::temp_dir(),
+            vec![],
+            vec![],
+            owner,
+        )
+        .unwrap();
+        jobs().lock().unwrap().insert(job.id.clone(), job.clone());
+        let mut seen = None;
+        for _ in 0..50 {
+            seen = live_output(&plan, "call-1", 100);
+            if seen.as_ref().is_some_and(|(t, _)| t.contains("first")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(seen, Some(("first".to_string(), true)));
+        assert_eq!(live_output(&plan, "call-2", 100), None);
+        job.signal(libc::SIGKILL);
+    }
+
     /// A command that ends before anyone waits on it is still seen to end.
     /// `watch::Sender::send` drops its value with no receiver, which once made
     /// a quick `echo` sit out its whole wait now and then.
     #[tokio::test]
     async fn a_command_that_ended_before_the_wait_is_seen_to_end() {
-        let job = Job::spawn("true", std::env::temp_dir(), vec![], vec![]).unwrap();
+        let job = Job::spawn("true", std::env::temp_dir(), vec![], vec![], None).unwrap();
         // Give `true` ample time to exit and be reaped with no one waiting.
         tokio::time::sleep(Duration::from_millis(300)).await;
         let ended = job.settle(Duration::from_secs(5)).await;
