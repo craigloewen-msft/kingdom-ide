@@ -88,6 +88,15 @@ pub fn snapshot(id: &PlanId) -> Option<Plan> {
     lock().ok()?.plan(id).cloned()
 }
 
+/// A plan's workspace folder as an absolute path, the way [`grounded`] reads
+/// it: a seeded starter plan records one relative to the kingdom root.
+#[cfg(feature = "ssr")]
+pub fn workspace_dir(id: &PlanId) -> Option<std::path::PathBuf> {
+    let kingdom = lock().ok()?;
+    let plan = kingdom.plan(id)?;
+    Some(grounded(&kingdom.root, &plan.workspace).path.into())
+}
+
 /// The whole kingdom as the server currently has it.
 ///
 /// The counterpart to [`snapshot`], and there for the same reason: the map's
@@ -2778,7 +2787,14 @@ pub async fn save_browser_model(model: Option<String>) -> Result<(), ServerFnErr
 
 #[server(EndTerminal, "/api")]
 pub async fn end_terminal(plan: String) -> Result<(), ServerFnError> {
-    crate::terminal::shutdown(&PlanId::new(plan));
+    crate::terminal::end(&PlanId::new(plan), false);
+    Ok(())
+}
+
+/// Ends a plan's Ask Copilot session, leaving its ordinary shell alone.
+#[server(EndCopilot, "/api")]
+pub async fn end_copilot(plan: String) -> Result<(), ServerFnError> {
+    crate::terminal::end(&PlanId::new(plan), true);
     Ok(())
 }
 

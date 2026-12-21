@@ -35,10 +35,13 @@ pub fn TerminalView(
     focused: Signal<bool>,
     on_focus: Callback<()>,
     on_close: Callback<()>,
+    /// Runs `agency copilot` in a session of its own, rather than a plain shell.
+    #[prop(optional)]
+    copilot: bool,
 ) -> impl IntoView {
     let stage = NodeRef::<leptos::html::Div>::new();
 
-    open_shell(plan, stage);
+    open_shell(plan, stage, copilot);
 
     view! {
         <div
@@ -46,7 +49,7 @@ pub fn TerminalView(
             style:width=move || (!focused.get()).then(|| format!("{}px", width.get()))
         >
             <div class="terminal-bar">
-                <span class="terminal-title">"Terminal"</span>
+                <span class="terminal-title">{if copilot { "Copilot" } else { "Terminal" }}</span>
                 // Says which network this shell is in, because that is the
                 // whole reason it exists. A King who has forgotten which kind
                 // of plan this is would otherwise have to guess why `:3000`
@@ -54,6 +57,7 @@ pub fn TerminalView(
                 <span class="terminal-note">
                     {if isolated { "in this work order's network" } else { "shared network" }}
                 </span>
+                {(!copilot).then(|| view! {
                 <button
                     class="diff-chip"
                     class:on=move || focused.get()
@@ -62,6 +66,7 @@ pub fn TerminalView(
                 >
                     {move || if focused.get() { "Show conversation" } else { "Focus" }}
                 </button>
+                })}
                 <button
                     class="terminal-close"
                     title="End this shell and close the panel"
@@ -82,7 +87,7 @@ pub fn TerminalView(
 /// terminal, and binds three event handlers, which is a dozen lines of JS and
 /// several dozen of glue.
 #[cfg(feature = "hydrate")]
-fn open_shell(plan: kingdom_core::PlanId, stage: NodeRef<leptos::html::Div>) {
+fn open_shell(plan: kingdom_core::PlanId, stage: NodeRef<leptos::html::Div>, copilot: bool) {
     use wasm_bindgen::JsCast as _;
     use wasm_bindgen::JsValue;
 
@@ -219,8 +224,9 @@ const load = () => {
             .filter(|p| p == "https:")
             .map_or("ws", |_| "wss");
         let url = format!(
-            "{scheme}://{host}{}",
-            crate::terminal_route::ROUTE.replace("{id}", plan.as_str())
+            "{scheme}://{host}{}{}",
+            crate::terminal_route::ROUTE.replace("{id}", plan.as_str()),
+            if copilot { "?run=copilot" } else { "" }
         );
 
         // Constructed with no declared parameters, so the body's own
@@ -248,4 +254,4 @@ const load = () => {
 }
 
 #[cfg(not(feature = "hydrate"))]
-fn open_shell(_plan: kingdom_core::PlanId, _stage: NodeRef<leptos::html::Div>) {}
+fn open_shell(_plan: kingdom_core::PlanId, _stage: NodeRef<leptos::html::Div>, _copilot: bool) {}

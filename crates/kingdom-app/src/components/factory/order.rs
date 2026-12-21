@@ -11,6 +11,7 @@ use super::items::{
 };
 use crate::app::KingdomState;
 use crate::components::conversation::ConversationOf;
+use crate::components::terminal_view::TerminalView;
 use crate::components::{Conversation, Prose, ReviewReport};
 use kingdom_core::{
     CheckOutcome, ItemState, PlanId, ReviewComment, ReviewEvent, Verdict, WorkItem, WorkItemId,
@@ -165,14 +166,13 @@ enum RailTab {
     Activity,
     Traveler,
     Trail,
-    Discuss,
+    Copilot,
 }
 
 /// The item's history in one bounded, tabbed rail beside the packet: long
 /// logs scroll inside it instead of stretching the page.
 #[component]
 fn ItemRail(item: Memo<Option<WorkItem>>) -> impl IntoView {
-    let state = expect_context::<KingdomState>();
     let running = item.get_untracked().is_some_and(|i| i.run.is_some());
     let tab = RwSignal::new(if running {
         RailTab::Activity
@@ -190,40 +190,25 @@ fn ItemRail(item: Memo<Option<WorkItem>>) -> impl IntoView {
         }
     };
     view! {
-        <aside class="item-rail">
-            <div class="rail-tabs">
-                {button(RailTab::Activity, "Activity")}
-                {button(RailTab::Traveler, "Traveler")}
-                {button(RailTab::Trail, "Trail")}
-                <Show when=move || {
-                    let id = item.with(|i| i.as_ref().map(|i| i.id.clone()));
-                    let open = item.with(|i| i.as_ref().is_some_and(crate::factory_api::can_discuss));
-                    open || id.is_some_and(|id| {
-                        state.kingdom.with(|k| k.plans.iter().any(|p| p.discusses.as_ref() == Some(&id)))
-                    })
-                }>
-                    {button(RailTab::Discuss, "Discuss")}
-                </Show>
-            </div>
-            <div class="rail-body">
-                {move || match tab.get() {
-                    RailTab::Activity => view! { <Activity item=item/> }.into_any(),
-                    RailTab::Traveler => view! { <Traveler item=item/> }.into_any(),
-                    RailTab::Trail => view! { <Trail item=item/> }.into_any(),
-                    RailTab::Discuss => view! {
-                        <Discuss
-                            item=Signal::derive(move || {
-                                item.with(|i| i.as_ref().map(|i| i.id.to_string()).unwrap_or_default())
-                            })
-                            open=Signal::derive(move || {
-                                item.with(|i| i.as_ref().is_some_and(crate::factory_api::can_discuss))
-                            })
-                        />
-                    }.into_any(),
-                }}
-            </div>
-        </aside>
-    }
+            <aside class="item-rail">
+                <div class="rail-tabs">
+                    {button(RailTab::Activity, "Activity")}
+                    {button(RailTab::Traveler, "Traveler")}
+                    {button(RailTab::Trail, "Trail")}
+    <Show when=move || item.with(|i| i.as_ref().is_some_and(crate::factory_api::can_discuss))>
+                        {button(RailTab::Copilot, "Ask Copilot")}
+                    </Show>
+                </div>
+                <div class="rail-body">
+                    {move || match tab.get() {
+                        RailTab::Activity => view! { <Activity item=item/> }.into_any(),
+                        RailTab::Traveler => view! { <Traveler item=item/> }.into_any(),
+                        RailTab::Trail => view! { <Trail item=item/> }.into_any(),
+                        RailTab::Copilot => view! { <AskCopilot item=item/> }.into_any(),
+                    }}
+                </div>
+            </aside>
+        }
 }
 
 /// What the user can do to an item from where it stands.
@@ -532,186 +517,116 @@ pub(crate) fn VerdictBar(
     }
 }
 
-/// Side conversations about the item, for questions before judging it.
+/// Ask Copilot: `agency copilot`, run in the work order's own folder and
+/// network, shown in a large overlay rather than squeezed into the rail.
 ///
-/// Each is read-only and separate from the run: nothing said here moves the
-/// item or reaches its log. The user may keep several; closing one files it
-/// as history, still readable here.
+/// Nothing here moves the item or reaches its log. Hiding the overlay only
+/// detaches; "End" stops copilot.
 #[component]
-fn Discuss(item: Signal<String>, open: Signal<bool>) -> impl IntoView {
+fn AskCopilot(item: Memo<Option<WorkItem>>) -> impl IntoView {
     let state = expect_context::<KingdomState>();
-    let (question, set_question) = signal(String::new());
-    // `None` is the "new conversation" box.
-    let selected = RwSignal::new(None::<kingdom_core::PlanId>);
-    // Every conversation about this item: open ones first, newest first.
-    let talks = Memo::new(move |_| {
-        let id = WorkItemId::new(item.get());
-        state.kingdom.with(|k| {
-            let mut t: Vec<(kingdom_core::PlanId, String, bool)> = k
-                .plans
-                .iter()
-                .filter(|p| p.discusses.as_ref() == Some(&id))
-                .map(|p| {
-                    let asked = p
-                        .prompt
-                        .rsplit("My question: ")
-                        .next()
-                        .unwrap_or_default()
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(60)
-                        .collect();
-                    (p.id.clone(), asked, p.is_live())
-                })
-                .collect();
-            t.reverse();
-            t.sort_by_key(|(_, _, live)| !live);
-            t
+    let shown = RwSignal::new(false);
+    let plan = Memo::new(move |_| item.with(|i| i.as_ref().and_then(|i| i.run.clone())));
+    let isolated = move || {
+        plan.with(|p| {
+            p.as_ref().is_some_and(|p| {
+                state
+                    .kingdom
+                    .with(|k| k.plan(p).is_some_and(|p| p.isolation.is_isolated()))
+            })
         })
-    });
-    let refresh = move || async move {
-        if let Ok(k) = crate::api::get_kingdom().await {
-            state.kingdom.set(k);
-        }
     };
-    let start = Action::new(move |q: &String| {
-        let q = q.clone();
-        let id = item.get_untracked();
-        async move {
-            match crate::factory_api::start_discussion(id, q).await {
-                Ok(plan) => {
-                    state.error.set(None);
-                    set_question.set(String::new());
-                    refresh().await;
-                    selected.set(Some(kingdom_core::PlanId::new(plan)));
-                }
-                Err(e) => state.error.set(Some(e.to_string())),
-            }
-        }
-    });
-    let close = Action::new(move |plan: &kingdom_core::PlanId| {
+    let end = Action::new(move |plan: &kingdom_core::PlanId| {
         let plan = plan.to_string();
         async move {
-            match crate::factory_api::close_discussion(plan).await {
-                Ok(()) => refresh().await,
-                Err(e) => state.error.set(Some(e.to_string())),
+            if let Err(e) = crate::api::end_copilot(plan).await {
+                state.error.set(Some(e.to_string()));
             }
         }
     });
-    // Derived, not set once: a verdict that lands while the page is open
-    // swaps the question box for the newest conversation without a remount.
-    let shown = Memo::new(move |_| talks.with(|t| shown_discussion(open.get(), selected.get(), t)));
-    let shown_live = move || {
-        let s = shown.get();
-        talks.with(|t| {
-            t.iter()
-                .any(|(id, _, live)| Some(id) == s.as_ref() && *live)
-        })
-    };
+    hide_on_escape(shown);
     view! {
-        <div class="discussion">
+        <div class="ask-copilot">
             <p class="small muted">
-                "Ask about this work order \u{2014} nothing here changes it or its log."
+                "Opens " <code>"agency copilot"</code>
+                " in this work order's folder, so you can ask it about the change. \
+                 Nothing said there changes the work order or its log."
             </p>
-            <div class="discussion-list">
-                <Show when=move || open.get()>
-                <button
-                    class=move || if shown.get().is_none() { "rail-tab on" } else { "rail-tab" }
-                    on:click=move |_| selected.set(None)
-                >
-                    "+ New conversation"
-                </button>
-                </Show>
-                <For
-                    each=move || talks.get()
-                    key=|t| t.clone()
-                    children=move |(id, asked, live)| {
-                        let mine = id.clone();
-                        let pick = id.clone();
-                        view! {
-                            <button
-                                class=move || {
-                                    let on = shown.with(|s| s.as_ref() == Some(&mine));
-                                    match (on, live) {
-                                        (true, _) => "rail-tab on",
-                                        (false, true) => "rail-tab",
-                                        (false, false) => "rail-tab faint",
-                                    }
-                                }
-                                title=if live { "Open" } else { "Closed" }
-                                on:click=move |_| selected.set(Some(pick.clone()))
-                            >
-                                {if asked.is_empty() { id.to_string() } else { asked }}
-                                {(!live).then_some(" (closed)")}
-                            </button>
-                        }
-                    }
-                />
-            </div>
-            <Show
-                when=move || shown.with(|s| s.is_some())
-                fallback=move || open.get().then(|| view! {
-                    <div class="row">
-                        <textarea
-                            class="verdict-note"
-                            rows="2"
-                            placeholder="What would you like to know about this change?"
-                            prop:value=move || question.get()
-                            on:input=move |ev| set_question.set(event_target_value(&ev))
-                        ></textarea>
-                        <button
-                            class="btn primary"
-                            disabled=move || start.pending().get() || question.with(|q| q.trim().is_empty())
-                            on:click=move |_| {
-                                start.dispatch(question.get_untracked());
-                            }
-                        >
-                            "Ask"
-                        </button>
-                    </div>
-                })
+            <button
+                class="btn primary"
+                disabled=move || plan.with(|p| p.is_none())
+                on:click=move |_| shown.set(true)
             >
-                <Show when=shown_live>
-                    <div class="row">
-                        <span class="right"></span>
-                        <button
-                            class="btn sm"
-                            disabled=move || close.pending().get()
-                            on:click=move |_| {
-                                if let Some(p) = shown.get_untracked() {
-                                    close.dispatch(p);
-                                }
-                            }
-                        >
-                            "Close conversation"
-                        </button>
-                    </div>
-                </Show>
-                <div class="discussion-log">
-                    <ConversationOf plan_id=shown/>
-                </div>
-            </Show>
+                "Ask Copilot"
+            </button>
         </div>
+        {move || {
+            let p = plan.get()?;
+            shown.get().then(|| {
+                let isolated = isolated();
+                view! {
+                    // A portal so the sticky rail's stacking context cannot
+                    // put the page header on top of the overlay.
+                    <leptos::portal::Portal>
+                    <div class="copilot-sheet-backdrop" on:click=move |_| shown.set(false)></div>
+                    <div class="copilot-sheet">
+                        <TerminalView
+                            plan=p.clone()
+                            isolated=isolated
+                            width=RwSignal::new(0.0)
+                            focused=Signal::derive(|| true)
+                            on_focus=Callback::new(move |_| shown.set(false))
+                            on_close=Callback::new(move |_| {
+                                if let Some(p) = plan.get_untracked() {
+                                    end.dispatch(p);
+                                }
+                                shown.set(false);
+                            })
+                            copilot=true
+                        />
+                    </div>
+                    </leptos::portal::Portal>
+                }
+            })
+        }}
     }
 }
 
-/// Which conversation the Discuss tab shows: `None` is the question box.
-///
-/// While the item waits for a verdict, the user's pick (or the box). Once it
-/// is settled there is no box: the pick, else the newest of `talks` (which
-/// lists open ones first, newest first).
-fn shown_discussion(
-    open: bool,
-    selected: Option<kingdom_core::PlanId>,
-    talks: &[(kingdom_core::PlanId, String, bool)],
-) -> Option<kingdom_core::PlanId> {
-    if open {
-        return selected;
-    }
-    selected.or_else(|| talks.first().map(|(id, _, _)| id.clone()))
+/// Hides the overlay on Escape. Listens in the capture phase, because the
+/// focused terminal stops keys before they would bubble to the window.
+#[cfg(feature = "hydrate")]
+fn hide_on_escape(shown: RwSignal<bool>) {
+    use wasm_bindgen::{closure::Closure, JsCast as _};
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let listener = Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
+        let escape = js_sys::Reflect::get(&ev, &"key".into())
+            .ok()
+            .and_then(|k| k.as_string())
+            .is_some_and(|k| k == "Escape");
+        if escape && shown.try_get_untracked() == Some(true) {
+            shown.set(false);
+        }
+    });
+    let function: js_sys::Function = listener
+        .as_ref()
+        .unchecked_ref::<js_sys::Function>()
+        .clone();
+    let _ = window.add_event_listener_with_callback_and_bool("keydown", &function, true);
+    let held = StoredValue::new_local((listener, function));
+    on_cleanup(move || {
+        held.with_value(|(_, function)| {
+            if let Some(window) = web_sys::window() {
+                let _ =
+                    window.remove_event_listener_with_callback_and_bool("keydown", function, true);
+            }
+        });
+    });
 }
+
+#[cfg(not(feature = "hydrate"))]
+fn hide_on_escape(_shown: RwSignal<bool>) {}
 
 /// The screenshots at the end of a report: the ones the agent picked, or, if
 /// it picked none, the last few its browser tests took -- so a change tested
@@ -996,28 +911,6 @@ fn Trail(item: Memo<Option<WorkItem>>) -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_verdict_swaps_the_question_box_for_the_newest_conversation() {
-        use kingdom_core::PlanId;
-        let talks = vec![
-            (PlanId::new("plan-9"), "Newest?".to_string(), false),
-            (PlanId::new("plan-3"), "Older?".to_string(), false),
-        ];
-        // At QC the box shows until a conversation is picked.
-        assert_eq!(super::shown_discussion(true, None, &talks), None);
-        // The same signals after the verdict, with no remount: no box.
-        assert_eq!(
-            super::shown_discussion(false, None, &talks),
-            Some(PlanId::new("plan-9"))
-        );
-        // A pick survives the verdict.
-        assert_eq!(
-            super::shown_discussion(false, Some(PlanId::new("plan-3")), &talks),
-            Some(PlanId::new("plan-3"))
-        );
-        assert_eq!(super::shown_discussion(false, None, &[]), None);
-    }
-
     /// On a screen with room to spare, the header stays pinned and the
     /// activity rail is bounded and scrolls inside; smaller screens scroll
     /// as one page (see `tests/item_page_small_screens.rs`).

@@ -55,7 +55,7 @@
 //! bounded scrollback which is replayed to the next socket that attaches.
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::Path;
+use axum::extract::{Path, Query};
 use axum::response::Response;
 use kingdom_core::PlanId;
 use std::collections::{HashMap, VecDeque};
@@ -88,8 +88,50 @@ const INITIAL_ROWS: u16 = 24;
 /// King's terminal.
 const BROADCAST_BACKLOG: usize = 1024;
 
-pub async fn upgrade(ws: WebSocketUpgrade, Path(id): Path<String>) -> Response {
-    ws.on_upgrade(move |socket| run(socket, id))
+/// `?run=copilot` asks for the Ask Copilot shell rather than the plain one:
+/// `agency copilot` in the same workspace and network, kept as a separate
+/// session so it never takes over the user's ordinary shell for that plan.
+pub async fn upgrade(
+    ws: WebSocketUpgrade,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let copilot = query.get("run").is_some_and(|r| r == "copilot");
+    ws.on_upgrade(move |socket| run(socket, id, copilot))
+}
+
+/// Which shell of a plan's: the plain one (`false`) or Ask Copilot (`true`).
+type Key = (PlanId, bool);
+
+/// What the shell's environment is built for. Copilot is a model, so it gets
+/// the plan's own permissions -- a pull request review's copilot cannot reach
+/// GitHub or push, like the review's agent. The user's own shell keeps the
+/// full environment he always had.
+fn shell_permissions(copilot: bool, plan: kingdom_core::Permissions) -> kingdom_core::Permissions {
+    if copilot {
+        plan
+    } else {
+        kingdom_core::Permissions::Full
+    }
+}
+
+/// What `bash` is asked to run: a login shell, or `agency copilot` followed
+/// by an interactive shell, so leaving copilot drops to a prompt rather than
+/// closing the panel.
+///
+/// A login profile may `cd` elsewhere, so the copilot line returns to `cwd`
+/// (passed as `$1`, never spliced into the script) before each step.
+fn shell_args(copilot: bool, cwd: &std::path::Path) -> Vec<String> {
+    if copilot {
+        vec![
+            "-lc".to_string(),
+            r#"cd -- "$1" && agency copilot; cd -- "$1"; exec bash -i"#.to_string(),
+            "bash".to_string(),
+            cwd.display().to_string(),
+        ]
+    } else {
+        vec!["-l".to_string()]
+    }
 }
 
 /// How much output is kept for a panel that is not looking.
@@ -168,9 +210,9 @@ impl Session {
 /// Every plan's shell. The same shape as `namespaces::NAMESPACES` and
 /// `services::SERVICES`, and held for the same reason: it lives in the process
 /// rather than on disk, so a restarted server starts a fresh one.
-static SESSIONS: OnceLock<Mutex<HashMap<PlanId, Arc<Session>>>> = OnceLock::new();
+static SESSIONS: OnceLock<Mutex<HashMap<Key, Arc<Session>>>> = OnceLock::new();
 
-fn sessions() -> &'static Mutex<HashMap<PlanId, Arc<Session>>> {
+fn sessions() -> &'static Mutex<HashMap<Key, Arc<Session>>> {
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -181,14 +223,22 @@ fn sessions() -> &'static Mutex<HashMap<PlanId, Arc<Session>>> {
 /// it, because the shell holds the worktree as its working directory and `git
 /// worktree remove` must not be fighting it.
 pub fn shutdown(plan: &PlanId) {
-    let session = sessions().lock().ok().and_then(|mut s| s.remove(plan));
+    end(plan, false);
+    end(plan, true);
+}
+
+/// Ends one of a plan's shells: the plain one, or Ask Copilot's.
+pub fn end(plan: &PlanId, copilot: bool) {
+    let key = (plan.clone(), copilot);
+    let session = sessions().lock().ok().and_then(|mut s| s.remove(&key));
     if let Some(session) = session {
         session.kill();
     }
 }
 
-async fn run(mut socket: WebSocket, plan: String) {
+async fn run(mut socket: WebSocket, plan: String, copilot: bool) {
     let plan_id = PlanId::new(plan);
+    let key: Key = (plan_id.clone(), copilot);
 
     // The shell this plan already has, if any. Looked for before any of the
     // work in `start`, because all of it -- raising a namespace, raising a
@@ -196,11 +246,11 @@ async fn run(mut socket: WebSocket, plan: String) {
     let existing = sessions()
         .lock()
         .ok()
-        .and_then(|registry| registry.get(&plan_id).cloned());
+        .and_then(|registry| registry.get(&key).cloned());
 
     let session = match existing {
         Some(session) => session,
-        None => match start(&plan_id).await {
+        None => match start(&plan_id, copilot).await {
             Ok(session) => session,
             // Every refusal is reported in words down the socket, which the
             // panel writes into the terminal. None of them leaves a registry
@@ -216,12 +266,13 @@ async fn run(mut socket: WebSocket, plan: String) {
 }
 
 /// Opens a plan's shell, or says in the King's own words why it could not.
-async fn start(plan_id: &PlanId) -> Result<Arc<Session>, String> {
+async fn start(plan_id: &PlanId, copilot: bool) -> Result<Arc<Session>, String> {
     let Some(plan) = crate::api::snapshot(plan_id) else {
         return Err("That plan is not here.".to_string());
     };
 
-    let cwd = std::path::PathBuf::from(&plan.workspace.path);
+    let cwd = crate::api::workspace_dir(plan_id)
+        .unwrap_or_else(|| std::path::PathBuf::from(&plan.workspace.path));
 
     // Raise this plan's network if it is meant to have one and does not yet --
     // the ordinary case after a server restart, because a namespace lives in a
@@ -305,12 +356,12 @@ async fn start(plan_id: &PlanId) -> Result<Arc<Session>, String> {
             let mut command = portable_pty::CommandBuilder::new(program);
             command.args(rest);
             command.arg("bash");
-            command.arg("-l");
+            command.args(shell_args(copilot, &cwd));
             command
         }
         None => {
             let mut command = portable_pty::CommandBuilder::new("bash");
-            command.arg("-l");
+            command.args(shell_args(copilot, &cwd));
             command
         }
     };
@@ -318,9 +369,10 @@ async fn start(plan_id: &PlanId) -> Result<Arc<Session>, String> {
     // What a terminal emulator this shell can expect. xterm.js is faithful
     // enough for the colour and cursor handling `xterm-256color` implies.
     command.env("TERM", "xterm-256color");
-    for (key, value) in
-        crate::tools::child_environment(&crate::tools::Sandbox::new(plan.workspace.clone()))
-    {
+    for (key, value) in crate::tools::child_environment(
+        &crate::tools::Sandbox::new(plan.workspace.clone())
+            .under(shell_permissions(copilot, plan.permissions)),
+    ) {
         command.env(key, value);
     }
 
@@ -363,7 +415,7 @@ async fn start(plan_id: &PlanId) -> Result<Arc<Session>, String> {
     // for its output pumps. It belongs to the *session* rather than to a
     // socket, which is what keeps output flowing while nobody is attached.
     let pump = Arc::clone(&session);
-    let pumped_plan = plan_id.clone();
+    let pumped_plan: Key = (plan_id.clone(), copilot);
     std::thread::spawn(move || {
         let mut buffer = [0u8; 8192];
         loop {
@@ -400,7 +452,7 @@ async fn start(plan_id: &PlanId) -> Result<Arc<Session>, String> {
     });
 
     if let Ok(mut registry) = sessions().lock() {
-        registry.insert(plan_id.clone(), Arc::clone(&session));
+        registry.insert((plan_id.clone(), copilot), Arc::clone(&session));
     }
 
     Ok(session)
@@ -491,6 +543,32 @@ async fn attach(mut socket: WebSocket, session: Arc<Session>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_review_copilot_is_held_to_the_review() {
+        use kingdom_core::Permissions;
+        assert_eq!(
+            shell_permissions(true, Permissions::Review),
+            Permissions::Review
+        );
+        assert_eq!(
+            shell_permissions(false, Permissions::Review),
+            Permissions::Full
+        );
+    }
+
+    #[test]
+    fn ask_copilot_runs_agency_then_leaves_a_shell() {
+        let dir = std::path::Path::new("/work/it's here");
+        assert_eq!(shell_args(false, dir), vec!["-l"]);
+        let args = shell_args(true, dir);
+        assert_eq!(args[0], "-lc");
+        assert!(args[1].contains("agency copilot"));
+        assert!(args[1].contains(r#"cd -- "$1""#));
+        // The folder is an argument, never part of the script.
+        assert!(!args[1].contains("it's"));
+        assert_eq!(args[3], "/work/it's here");
+    }
 
     #[test]
     fn scrollback_keeps_what_fits() {
