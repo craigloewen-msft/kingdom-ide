@@ -53,6 +53,21 @@ pub fn iso(day: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// Reads GitHub's "2026-12-21T16:00:00Z" as milliseconds since the epoch.
+pub fn parse_rfc3339_ms(s: &str) -> Option<i64> {
+    let (date, time) = s.trim().split_once('T')?;
+    let day = parse_iso(date)?;
+    let time = time.strip_suffix('Z')?;
+    let mut parts = time.split(':');
+    let h: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let sec: f64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || h > 23 || m > 59 || !(0.0..61.0).contains(&sec) {
+        return None;
+    }
+    Some(((day * 24 + h) * 60 + m) * 60_000 + (sec * 1000.0) as i64)
+}
+
 /// Reads "YYYY-MM-DD", refusing anything that is not a real date.
 pub fn parse_iso(s: &str) -> Option<i64> {
     let mut parts = s.trim().split('-');
@@ -170,6 +185,14 @@ pub fn presets(today: i64) -> Vec<(&'static str, DateRange)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_github_times() {
+        assert_eq!(parse_rfc3339_ms("1970-01-02T00:00:01Z"), Some(86_401_000));
+        assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:00.5Z"), Some(500));
+        assert_eq!(parse_rfc3339_ms("2026-12-21"), None);
+        assert_eq!(parse_rfc3339_ms("2026-12-21T25:00:00Z"), None);
+    }
 
     fn d(s: &str) -> i64 {
         parse_iso(s).unwrap()

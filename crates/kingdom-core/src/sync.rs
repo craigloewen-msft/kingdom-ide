@@ -133,6 +133,22 @@ pub fn reviewed_at_head(
     (!others_since).then_some(verdict)
 }
 
+/// When `viewer`'s latest deciding review was filed, in milliseconds --
+/// the same review [`reviewed_at_head`] reads.
+pub fn latest_review_at(viewer: &str, reviews: &[ReviewRow]) -> Option<i64> {
+    reviews
+        .iter()
+        .filter(|r| r.author.eq_ignore_ascii_case(viewer))
+        .filter(|r| {
+            matches!(
+                r.state.as_str(),
+                "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"
+            )
+        })
+        .max_by(|a, b| a.at.cmp(&b.at))
+        .and_then(|r| crate::range::parse_rfc3339_ms(&r.at))
+}
+
 /// What GitHub says about one pull request or issue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Remote {
@@ -152,6 +168,9 @@ pub struct Remote {
     /// comment, of any commit. A settled item he never did is not done:
     /// GitHub is the source of truth, and it still needs him.
     pub heard_from_viewer: bool,
+    /// When the user filed the review behind `reviewed`, in milliseconds:
+    /// [`latest_review_at`]. `None` if unknown, which counts as new.
+    pub reviewed_since: Option<i64>,
 }
 
 /// What the factory has for it, read from the newest item about it.
@@ -166,6 +185,9 @@ pub struct Local {
     /// It ended because GitHub closed or merged it, or because it needed no
     /// review there (a draft, or waiting on its author).
     pub closed_on_github: bool,
+    /// When that item opened, in milliseconds; 0 if unknown. A review filed
+    /// before it -- the one a retake was pressed past -- does not close it.
+    pub opened: i64,
 }
 
 /// Whether the intake key `key` is about `base` (`pr:o/r#4`): the item
@@ -202,6 +224,7 @@ impl Local {
                 open: !item.state.is_settled(),
                 mark: item.reviewed.clone(),
                 closed_on_github,
+                opened: item.trail.first().and_then(|t| t.at).map_or(0, |t| t.0),
             },
         ))
     }
@@ -264,6 +287,11 @@ pub fn reconcile(remote: &Remote, local: Option<&Local>) -> Option<Sync> {
         None if remote.reviewed.is_some() => Some(Sync::CreateReviewed),
         None if remote.awaiting_author => None,
         None => Some(Sync::Create),
+        // A review he filed before this item opened is one he chose to look
+        // past by taking it in again: it neither closes nor parks the item.
+        Some(l) if l.open && remote.reviewed_since.is_some_and(|at| at <= l.opened) => {
+            remote.draft.then_some(Sync::Close { note: DRAFT_NOTE })
+        }
         Some(l) if l.open => match remote.reviewed {
             Some(verdict) => Some(Sync::MarkAndClose { verdict }),
             None if remote.draft => Some(Sync::Close { note: DRAFT_NOTE }),
@@ -332,6 +360,7 @@ mod tests {
             reviewed,
             awaiting_author: false,
             heard_from_viewer: false,
+            reviewed_since: None,
         }
     }
 
@@ -346,6 +375,7 @@ mod tests {
                 seen_only: false,
             }),
             closed_on_github: false,
+            opened: 0,
         }
     }
 
@@ -491,6 +521,26 @@ mod tests {
             reconcile(&open(None), Some(&l)),
             None,
             "still being reviewed"
+        );
+    }
+
+    /// WO-279: a pull request retaken for review after the user had already
+    /// requested changes on its head must not be closed by that older review.
+    #[test]
+    fn a_review_from_before_a_retake_does_not_close_it() {
+        let mut l = local(true, None);
+        l.opened = 2_000;
+        let mut before = open(Some("requested changes"));
+        before.reviewed_since = Some(1_000);
+        before.awaiting_author = true;
+        assert_eq!(reconcile(&before, Some(&l)), None, "the retake stands");
+        let mut after = open(Some("requested changes"));
+        after.reviewed_since = Some(3_000);
+        assert_eq!(
+            reconcile(&after, Some(&l)),
+            Some(Sync::MarkAndClose {
+                verdict: "requested changes"
+            })
         );
     }
 

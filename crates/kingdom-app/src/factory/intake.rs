@@ -781,6 +781,7 @@ async fn poll_source(
             head: l.head.clone(),
             activity: l.comments,
             reviewed: kingdom_core::sync::reviewed_at_head(&viewer, &l.head, &l.reviews, &l.said),
+            reviewed_since: kingdom_core::sync::latest_review_at(&viewer, &l.reviews),
             awaiting_author: pull
                 && kingdom_core::sync::awaiting_author(
                     &l.decision,
@@ -1700,6 +1701,7 @@ mod pr_tests {
             reviewed: None,
             awaiting_author: false,
             heard_from_viewer: false,
+            reviewed_since: None,
         };
         let mut items = vec![accepted];
         super::backfill_mark(&mut items[0], "h1");
