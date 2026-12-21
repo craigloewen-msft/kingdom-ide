@@ -532,12 +532,42 @@ async fn ensure_one(
     let args: Vec<String> = run_argv(&container, network, &host, key, spec, &docker_spec);
 
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-    docker(&argv).await.map_err(|detail| ServiceError::Failed {
-        name: spec.name.clone(),
-        detail,
-    })?;
+    let mut service = service;
+    if let Err(detail) = docker(&argv).await {
+        if !stale_network(&detail) {
+            return Err(ServiceError::Failed {
+                name: spec.name.clone(),
+                detail,
+            });
+        }
+        // The runtime still lists the network but can no longer attach to it
+        // (wslc after a restart). Drop it, make it again, and try once more.
+        let _ = docker(&["rm", "-f", &container]).await;
+        let _ = docker(&["network", "rm", network]).await;
+        let subnet = ensure_network(network).await?;
+        let host = service_address(subnet, index);
+        service.host = host.clone();
+        let args = run_argv(&container, network, &host, key, spec, &docker_spec);
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        docker(&argv).await.map_err(|retry| ServiceError::Failed {
+            name: spec.name.clone(),
+            detail: format!(
+                "{detail}\nRecreating the network `{network}` did not help: {retry}\n\
+                     Try `network rm {network}` by hand, then start again."
+            ),
+        })?;
+    }
 
     ready_service(service).await
+}
+
+/// Whether a failed `run` says its network does not exist -- wslc's
+/// `WSLC_E_NETWORK_NOT_FOUND` or Docker's `network X not found`.
+fn stale_network(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("network_not_found")
+        || lower.contains("network not found")
+        || (lower.contains("network ") && lower.contains(" not found"))
 }
 
 /// Starts a plan's new volume as a copy of the project's own, if there is one.
@@ -889,6 +919,21 @@ async fn wait_until_ready(service: &RunningService) -> Result<(), ServiceError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WO-290: wslc lists a network the runtime no longer knows, so `run` fails
+    /// with this. It must be recognised so the network is recreated and retried.
+    #[test]
+    fn a_vanished_network_is_recognised_as_stale() {
+        let wslc = "Network not found: 'kingdom-mommys-heart-5ffca19c-f9840edc'\nError code: WSLC_E_NETWORK_NOT_FOUND";
+        assert!(stale_network(wslc));
+        assert!(stale_network(
+            "Error response from daemon: network kingdom-x not found"
+        ));
+        assert!(!stale_network(
+            "Bind for 0.0.0.0:5432 failed: port is already allocated"
+        ));
+        assert!(!stale_network("pull access denied for postgres"));
+    }
 
     #[test]
     fn wslc_inspect_json_yields_the_subnet_and_running_state() {
