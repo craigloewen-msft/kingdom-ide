@@ -201,9 +201,16 @@ fn Board(m: Metrics) -> impl IntoView {
             </div>
             <div class="card">
                 <h2>"Where the money goes"</h2>
-                <p class="sub small">"Spend by project, by line and by model, costliest first."</p>
+                <p class="sub small">"Spend by project and by line, costliest first."</p>
                 <div class="stream">{spend_areas(&m.cost.by_area)}</div>
             </div>
+        </div>
+        <div class="card">
+            <h2>"Model usage"</h2>
+            <p class="sub small">
+                "Every model call, including the helper agents each work order sent, costliest first."
+            </p>
+            {model_usage(&m.model_usage)}
         </div>
         <div class="grid g2">
             <div class="card">
@@ -296,6 +303,45 @@ fn spend_days(days: &[SpendDay]) -> impl IntoView {
     }
 }
 
+fn model_usage(rows: &[kingdom_core::metrics::ModelUsage]) -> impl IntoView {
+    if rows.is_empty() {
+        return view! { <p class="small faint">"No model calls recorded in this range."</p> }
+            .into_any();
+    }
+    view! {
+        <table class="t small">
+            <thead>
+                <tr>
+                    <th>"Model"</th>
+                    <th>"Items"</th>
+                    <th>"Requests"</th>
+                    <th>"Tokens in"</th>
+                    <th>"Tokens out"</th>
+                    <th>"Cost"</th>
+                </tr>
+            </thead>
+            <tbody>
+                {rows
+                    .iter()
+                    .map(|r| {
+                        view! {
+                            <tr>
+                                <td class="mono">{r.model.clone()}</td>
+                                <td>{r.items}</td>
+                                <td>{r.requests}</td>
+                                <td>{r.tokens_in}</td>
+                                <td>{r.tokens_out}</td>
+                                <td>{usd(Some(r.usd))}</td>
+                            </tr>
+                        }
+                    })
+                    .collect_view()}
+            </tbody>
+        </table>
+    }
+    .into_any()
+}
+
 fn spend_areas(areas: &[SpendArea]) -> impl IntoView {
     let priced = areas.iter().any(|a| a.usd.is_some());
     let value = |a: &SpendArea| {
@@ -315,7 +361,6 @@ fn spend_areas(areas: &[SpendArea]) -> impl IntoView {
         .map(|a| {
             let kind = match a.kind.as_str() {
                 "line" => "line",
-                "model" => "model",
                 _ => "project",
             };
             let amount = if priced { usd(a.usd) } else { format!("{} tokens", a.tokens) };

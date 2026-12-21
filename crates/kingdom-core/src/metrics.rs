@@ -36,6 +36,9 @@ pub struct Metrics {
     pub stream: Vec<StreamStep>,
     pub lines: Vec<LineRow>,
     pub models: Vec<ModelRow>,
+    /// Every model that did work, on any line and in any subagent.
+    #[serde(default)]
+    pub model_usage: Vec<ModelUsage>,
     /// First-pass yield, one point per day.
     pub chart: Vec<ChartDay>,
 }
@@ -94,7 +97,7 @@ pub struct SpendDay {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpendArea {
-    /// "project", "line" or "model".
+    /// "project" or "line".
     pub kind: String,
     pub name: String,
     pub items: usize,
@@ -131,6 +134,20 @@ pub struct ModelRow {
     pub escapes: usize,
     pub tokens_per_item: Option<u64>,
     pub usd_per_item: Option<f64>,
+}
+
+/// One model's share of the work: every stage and every subagent charged to
+/// a finished item, under the model that made the calls.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ModelUsage {
+    pub model: String,
+    /// Finished items that called it at least once.
+    pub items: usize,
+    pub requests: u64,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    /// Dollars, zero where no price is known.
+    pub usd: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -207,6 +224,7 @@ pub fn compute_between(items: &[WorkItem], start: Timestamp, now: Timestamp, day
         stream: stream(&finished),
         lines: lines(&finished, items, from, now),
         models: models(&finished),
+        model_usage: model_usage(&finished),
         chart: chart(items, now, days),
     }
 }
@@ -297,10 +315,7 @@ fn spend_per_day(finished: &[&WorkItem], now: Timestamp, days: i64) -> Vec<Spend
         .collect()
 }
 
-/// Spend grouped by project, by line and by model, costliest first.
-///
-/// The model rows read each item's per-stage spend, so every stage and every
-/// subagent charged to the item counts under the model that did the work.
+/// Spend grouped by project and by line, costliest first.
 fn spend_by_area(finished: &[&WorkItem]) -> Vec<SpendArea> {
     let mut groups: BTreeMap<(&str, String), Vec<&WorkItem>> = BTreeMap::new();
     for i in finished {
@@ -323,36 +338,41 @@ fn spend_by_area(finished: &[&WorkItem]) -> Vec<SpendArea> {
             usd: sum_usd(&mine),
         })
         .collect();
-    let mut models: BTreeMap<&str, (usize, u64, Option<f64>)> = BTreeMap::new();
-    for i in finished {
-        let mut seen = std::collections::BTreeSet::new();
-        for e in &i.spend {
-            let row = models.entry(e.model.as_str()).or_default();
-            if seen.insert(e.model.as_str()) {
-                row.0 += 1;
-            }
-            row.1 += e.cost.tokens();
-            if let Some(u) = e.cost.usd {
-                row.2 = Some(row.2.unwrap_or(0.0) + u);
-            }
-        }
-    }
-    rows.extend(
-        models
-            .into_iter()
-            .map(|(name, (items, tokens, usd))| SpendArea {
-                kind: "model".to_string(),
-                name: name.to_string(),
-                items,
-                tokens,
-                usd,
-            }),
-    );
     rows.sort_by(|a, b| {
         b.usd
             .unwrap_or(0.0)
             .total_cmp(&a.usd.unwrap_or(0.0))
             .then(b.tokens.cmp(&a.tokens))
+    });
+    rows
+}
+
+/// Usage per model across every finished item's per-stage spend, costliest
+/// first. Unlike [`ModelRow`], no line is left out and no item is reduced to
+/// one model, so a subagent's model gets a row of its own.
+fn model_usage(finished: &[&WorkItem]) -> Vec<ModelUsage> {
+    let mut rows: BTreeMap<&str, ModelUsage> = BTreeMap::new();
+    for i in finished {
+        let mut seen = std::collections::BTreeSet::new();
+        for e in &i.spend {
+            let row = rows.entry(e.model.as_str()).or_insert_with(|| ModelUsage {
+                model: e.model.clone(),
+                ..ModelUsage::default()
+            });
+            if seen.insert(e.model.as_str()) {
+                row.items += 1;
+            }
+            row.requests += e.cost.requests;
+            row.tokens_in += e.cost.tokens_in;
+            row.tokens_out += e.cost.tokens_out;
+            row.usd += e.cost.usd.unwrap_or(0.0);
+        }
+    }
+    let mut rows: Vec<ModelUsage> = rows.into_values().collect();
+    rows.sort_by(|a, b| {
+        b.usd
+            .total_cmp(&a.usd)
+            .then((b.tokens_in + b.tokens_out).cmp(&(a.tokens_in + a.tokens_out)))
     });
     rows
 }
@@ -709,28 +729,49 @@ mod tests {
     }
 
     #[test]
-    fn spend_is_split_by_model_including_review_and_subagents() {
+    fn spend_by_area_leaves_models_to_the_model_usage_table() {
+        let now = Timestamp(10 * DAY_MS);
+        let mut item = shipped(1, 9 * DAY_MS, 1, None);
+        item.note_usage("copilot/mai-code-2-flash", 5000, 0);
+        let m = compute(&[item], now, 3);
+        assert!(m.cost.by_area.iter().all(|a| a.kind != "model"));
+        assert_eq!(m.model_usage.len(), 1);
+    }
+
+    #[test]
+    fn model_usage_lists_every_model_a_review_order_and_its_subagents_used() {
         let now = Timestamp(10 * DAY_MS);
         let mut item = shipped(1, 9 * DAY_MS, 1, None);
         item.cost = Default::default();
-        // A review-only line, like WO-271's pr-review: no Build stage.
+        // WO-271: a review-only line, the parent on opus, a subagent on flash.
         item.stage = 1;
-        item.note_usage("copilot/claude-opus-4.5", 1000, 100);
-        // A subagent on the flash model, charged to the same item.
+        item.note_usage("copilot/claude-opus-5.5", 1000, 100);
         item.note_usage("copilot/mai-code-2-flash", 5000, 0);
-        let m = compute(&[item], now, 3);
+        item.note_usage("copilot/mai-code-2-flash", 3000, 0);
+        let m = compute(&[item.clone()], now, 3);
         let flash = m
-            .cost
-            .by_area
+            .model_usage
             .iter()
-            .find(|a| a.kind == "model" && a.name == "copilot/mai-code-2-flash")
-            .expect("the subagent's model has its own spend row");
-        assert_eq!((flash.items, flash.tokens), (1, 5000));
+            .find(|u| u.model == "copilot/mai-code-2-flash")
+            .expect("the subagent's model is in the model usage table");
+        assert_eq!(
+            (
+                flash.items,
+                flash.requests,
+                flash.tokens_in,
+                flash.tokens_out
+            ),
+            (1, 2, 8000, 0)
+        );
         assert!(m
-            .cost
-            .by_area
+            .model_usage
             .iter()
-            .any(|a| a.kind == "model" && a.name == "copilot/claude-opus-4.5"));
+            .any(|u| u.model == "copilot/claude-opus-5.5"));
+        let usd: f64 = m.model_usage.iter().map(|u| u.usd).sum();
+        assert!(
+            (usd - item.cost.usd.unwrap_or(0.0)).abs() < 1e-9,
+            "the rows add up to the order's cost"
+        );
     }
 
     #[test]
