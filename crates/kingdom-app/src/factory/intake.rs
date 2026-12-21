@@ -349,6 +349,17 @@ pub async fn review_pull_request(project: &CityId, number: u64) -> Result<WorkIt
         }
         None => (base, None),
     };
+    // His press is the decision: a key already recorded -- the same head
+    // reviewed before, or a request since dismissed -- is not a reason to
+    // refuse, so the retake gets a key of its own.
+    let key = {
+        let k = lock().map_err(|e| e.to_string())?;
+        retake_key(&key, |candidate| {
+            k.requests.iter().any(|r| {
+                &r.project == project && r.external.as_ref().is_some_and(|e| e.key == candidate)
+            })
+        })
+    };
     let received = receive(Arrival {
         project: project.clone(),
         source: "Pull requests".into(),
@@ -371,12 +382,44 @@ pub async fn review_pull_request(project: &CityId, number: u64) -> Result<WorkIt
     confirm(&received.id, Some("pr-review")).inspect(|_| engine::nudge())
 }
 
-/// The user asked to address the feedback on his own pull request, given by
-/// its address (`https://github.com/o/r/pull/12` or `o/r#12`). The project
-/// is the one whose GitHub repository it is; the pull request must be his,
-/// since answering it posts as him and pushes to its branch. Returns the work
-/// order -- the one already answering it, if there is one.
-pub async fn address_pull_request(url: &str) -> Result<WorkItem, String> {
+/// `key`, or -- when `taken` says it is already recorded -- the first free
+/// `retake` variant of it. The part before the first `@` is kept, since that
+/// is what names the pull request everywhere else.
+pub(crate) fn retake_key(key: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(key) {
+        return key.to_string();
+    }
+    let sep = if key.contains('@') { '+' } else { '@' };
+    (2..)
+        .map(|n| format!("{key}{sep}retake{n}"))
+        .find(|k| !taken(k))
+        .expect("an unbounded range has a free key")
+}
+
+/// Where a pasted pull request goes: the user's own is answered, anyone
+/// else's is reviewed -- or reviewed again, if he has reviewed it before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PullRoute {
+    Feedback,
+    Review,
+}
+
+/// The route for a pull request by `author`, read by `me`.
+pub(crate) fn pull_route(author: &str, me: &str) -> PullRoute {
+    if author.eq_ignore_ascii_case(me) {
+        PullRoute::Feedback
+    } else {
+        PullRoute::Review
+    }
+}
+
+/// The user pasted a pull request's address (`https://github.com/o/r/pull/12`
+/// or `o/r#12`) into Intake. The project is the one whose GitHub repository it
+/// is. His own pull request becomes a work order answering its open comments;
+/// anyone else's goes onto the PR review line, as a re-review of what moved
+/// when he has reviewed it before. Returns the work order -- the one already
+/// on it, if there is one.
+pub async fn take_pull_request(url: &str) -> Result<WorkItem, String> {
     let (wanted, number) = github::parse_pull_request_url(url).ok_or(
         "That is not a pull request's address. Paste one like \
          https://github.com/owner/repo/pull/12.",
@@ -403,12 +446,8 @@ pub async fn address_pull_request(url: &str) -> Result<WorkItem, String> {
     })?;
     let (pull, _) = github::view(&root, number).await?;
     let me = github::viewer(&root).await?;
-    if !pull.author.eq_ignore_ascii_case(&me) {
-        return Err(format!(
-            "#{number} is by {}, not you ({me}). To look over someone else's pull request, \
-             use Review instead.",
-            pull.author
-        ));
+    if pull_route(&pull.author, &me) == PullRoute::Review {
+        return review_pull_request(&project, number).await;
     }
     let base = format!("pr:{wanted}#{number}");
     let live = {
@@ -449,6 +488,30 @@ pub async fn address_pull_request(url: &str) -> Result<WorkItem, String> {
         item.feedback = Some(feedback);
     })
     .inspect(|_| engine::nudge())
+}
+
+#[cfg(test)]
+mod pull_route_tests {
+    use super::*;
+
+    #[test]
+    fn his_own_pull_request_is_answered_and_anyone_elses_is_reviewed() {
+        assert_eq!(pull_route("Craig", "craig"), PullRoute::Feedback);
+        assert_eq!(pull_route("someone", "craig"), PullRoute::Review);
+        assert_eq!(pull_route("", "craig"), PullRoute::Review);
+    }
+
+    #[test]
+    fn a_retake_of_an_already_recorded_key_gets_a_fresh_one_naming_the_same_pull_request() {
+        let none = |_: &str| false;
+        assert_eq!(retake_key("pr:o/r#4", none), "pr:o/r#4");
+        let taken = ["pr:o/r#4", "pr:o/r#4@retake2"];
+        let k = retake_key("pr:o/r#4", |c| taken.contains(&c));
+        assert_eq!(k, "pr:o/r#4@retake3");
+        let k = retake_key("pr:o/r#4@abc:3", |c| c == "pr:o/r#4@abc:3");
+        assert_eq!(k, "pr:o/r#4@abc:3+retake2");
+        assert_eq!(k.split('@').next(), Some("pr:o/r#4"));
+    }
 }
 
 /// The line that fixes what a review found on pull request `pr`: triage

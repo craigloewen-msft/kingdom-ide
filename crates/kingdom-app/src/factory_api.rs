@@ -110,11 +110,12 @@ pub async fn review_pull_request(project: String, number: u64) -> Result<WorkIte
         .map_err(fail)
 }
 
-/// "Address feedback": the user's own pull request, by its address, becomes
-/// a work order that answers every open comment on it. Returns it.
-#[server(AddressPullRequest, "/api")]
-pub async fn address_pull_request(url: String) -> Result<WorkItem, ServerFnError> {
-    crate::factory::intake::address_pull_request(&url)
+/// "Take it in": a pull request, by its address, becomes a work order --
+/// answering the comments on the user's own, reviewing (or re-reviewing)
+/// anyone else's. Returns it.
+#[server(TakePullRequest, "/api")]
+pub async fn take_pull_request(url: String) -> Result<WorkItem, ServerFnError> {
+    crate::factory::intake::take_pull_request(&url)
         .await
         .map_err(fail)
 }

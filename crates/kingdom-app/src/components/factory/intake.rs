@@ -63,10 +63,10 @@ fn not_a_pull_request(url: &str) -> Option<&'static str> {
     )
 }
 
-/// "Address feedback": the address of the user's own pull request, which
-/// becomes a work order answering every open comment on it.
+/// "Take in a pull request": its address becomes a work order -- answering
+/// the comments on the user's own, reviewing (again) anyone else's.
 #[component]
-fn AddressFeedback() -> impl IntoView {
+fn TakePullRequest() -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let navigate = use_navigate();
     let url = RwSignal::new(String::new());
@@ -81,7 +81,7 @@ fn AddressFeedback() -> impl IntoView {
                 refused.set(Some(why.to_string()));
                 return;
             }
-            match crate::factory_api::address_pull_request(url).await {
+            match crate::factory_api::take_pull_request(url).await {
                 Ok(item) => {
                     refused.set(None);
                     state.error.set(None);
@@ -94,9 +94,10 @@ fn AddressFeedback() -> impl IntoView {
     });
     view! {
         <div class="card feedback-card">
-        <h2>"Answer feedback on your own pull request"</h2>
+        <h2>"Take in a pull request"</h2>
         <p class="small muted">
-            "One work order replies to, resolves or fixes every open comment. \
+            "Yours: one work order replies to, resolves or fixes every open comment. \
+             Someone else\u{2019}s: it is reviewed, or reviewed again since your last review. \
              Nothing is posted until you approve."
         </p>
         <form
@@ -108,7 +109,7 @@ fn AddressFeedback() -> impl IntoView {
         >
                         <input
                 id="feedback-url"
-                aria-label="Your own pull request"
+                aria-label="Pull request address"
                 class="input grow"
                 placeholder="https://github.com/owner/repo/pull/12"
                 prop:value=move || url.get()
@@ -120,10 +121,10 @@ fn AddressFeedback() -> impl IntoView {
             <button
                 class="btn primary"
                 type="submit"
-                title="Plan an answer to every open comment on it: reply, resolve, or fix"
+                title="Answer the comments on your own pull request, or review someone else\u{2019}s"
                 disabled=move || take.pending().get() || url.with(|u| u.trim().is_empty())
             >
-                {move || if take.pending().get() { "Reading it\u{2026}" } else { "Address feedback" }}
+                {move || if take.pending().get() { "Reading it\u{2026}" } else { "Take it in" }}
             </button>
         </form>
         {move || refused.get().map(|why| view! { <p class="feedback-refused" role="alert">{why}</p> })}
@@ -335,7 +336,7 @@ pub fn IntakePage() -> impl IntoView {
                 })}
             </Suspense>
 
-            <AddressFeedback/>
+            <TakePullRequest/>
 
             <div class="card">
                     <div class="tabs">{tabs}</div>
