@@ -201,7 +201,7 @@ fn Board(m: Metrics) -> impl IntoView {
             </div>
             <div class="card">
                 <h2>"Where the money goes"</h2>
-                <p class="sub small">"Spend by project and by line, costliest first."</p>
+                <p class="sub small">"Spend by project, by line and by model, costliest first."</p>
                 <div class="stream">{spend_areas(&m.cost.by_area)}</div>
             </div>
         </div>
@@ -313,7 +313,11 @@ fn spend_areas(areas: &[SpendArea]) -> impl IntoView {
     areas
         .iter()
         .map(|a| {
-            let kind = if a.kind == "line" { "line" } else { "project" };
+            let kind = match a.kind.as_str() {
+                "line" => "line",
+                "model" => "model",
+                _ => "project",
+            };
             let amount = if priced { usd(a.usd) } else { format!("{} tokens", a.tokens) };
             view! {
                 <div class="stream-row">

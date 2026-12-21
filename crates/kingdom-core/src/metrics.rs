@@ -94,7 +94,7 @@ pub struct SpendDay {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpendArea {
-    /// "project" or "line".
+    /// "project", "line" or "model".
     pub kind: String,
     pub name: String,
     pub items: usize,
@@ -297,7 +297,10 @@ fn spend_per_day(finished: &[&WorkItem], now: Timestamp, days: i64) -> Vec<Spend
         .collect()
 }
 
-/// Spend grouped by project and by line, costliest first.
+/// Spend grouped by project, by line and by model, costliest first.
+///
+/// The model rows read each item's per-stage spend, so every stage and every
+/// subagent charged to the item counts under the model that did the work.
 fn spend_by_area(finished: &[&WorkItem]) -> Vec<SpendArea> {
     let mut groups: BTreeMap<(&str, String), Vec<&WorkItem>> = BTreeMap::new();
     for i in finished {
@@ -320,6 +323,31 @@ fn spend_by_area(finished: &[&WorkItem]) -> Vec<SpendArea> {
             usd: sum_usd(&mine),
         })
         .collect();
+    let mut models: BTreeMap<&str, (usize, u64, Option<f64>)> = BTreeMap::new();
+    for i in finished {
+        let mut seen = std::collections::BTreeSet::new();
+        for e in &i.spend {
+            let row = models.entry(e.model.as_str()).or_default();
+            if seen.insert(e.model.as_str()) {
+                row.0 += 1;
+            }
+            row.1 += e.cost.tokens();
+            if let Some(u) = e.cost.usd {
+                row.2 = Some(row.2.unwrap_or(0.0) + u);
+            }
+        }
+    }
+    rows.extend(
+        models
+            .into_iter()
+            .map(|(name, (items, tokens, usd))| SpendArea {
+                kind: "model".to_string(),
+                name: name.to_string(),
+                items,
+                tokens,
+                usd,
+            }),
+    );
     rows.sort_by(|a, b| {
         b.usd
             .unwrap_or(0.0)
@@ -678,6 +706,31 @@ mod tests {
         assert_eq!((api.kind.as_str(), api.usd), ("project", Some(4.0)));
         let web = m.cost.by_area.iter().find(|a| a.name == "web").unwrap();
         assert_eq!(web.usd, Some(3.0));
+    }
+
+    #[test]
+    fn spend_is_split_by_model_including_review_and_subagents() {
+        let now = Timestamp(10 * DAY_MS);
+        let mut item = shipped(1, 9 * DAY_MS, 1, None);
+        item.cost = Default::default();
+        // A review-only line, like WO-271's pr-review: no Build stage.
+        item.stage = 1;
+        item.note_usage("copilot/claude-opus-4.5", 1000, 100);
+        // A subagent on the flash model, charged to the same item.
+        item.note_usage("copilot/mai-code-2-flash", 5000, 0);
+        let m = compute(&[item], now, 3);
+        let flash = m
+            .cost
+            .by_area
+            .iter()
+            .find(|a| a.kind == "model" && a.name == "copilot/mai-code-2-flash")
+            .expect("the subagent's model has its own spend row");
+        assert_eq!((flash.items, flash.tokens), (1, 5000));
+        assert!(m
+            .cost
+            .by_area
+            .iter()
+            .any(|a| a.kind == "model" && a.name == "copilot/claude-opus-4.5"));
     }
 
     #[test]
