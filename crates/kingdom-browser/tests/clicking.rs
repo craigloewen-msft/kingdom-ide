@@ -15,7 +15,7 @@
 //! test needs no port, no temporary directory and no cleanup -- and cannot
 //! collide with anything else on a shared machine.
 
-use kingdom_browser::BrowserSessionManager;
+use kingdom_browser::{BrowserError, BrowserSessionManager};
 use std::time::Duration;
 
 const PATIENCE: Duration = Duration::from_secs(15);
@@ -109,6 +109,56 @@ async fn a_click_by_selector_reaches_a_page_that_reads_hover() {
         .await
         .expect("the page answers");
     assert!(said.contains("selected"), "the click did not land: {said}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "launches a real browser"]
+async fn a_click_timeout_leaves_the_session_usable() {
+    let browsers = BrowserSessionManager::new();
+    let plan = "click-timeout";
+    browsers
+        .navigate(plan, &hover_page(), PATIENCE)
+        .await
+        .unwrap();
+    let budget = Duration::from_millis(250);
+    let (missing, visible) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            browsers.click(plan, "button:nth-of-type(13)", true, budget)
+        ),
+        browsers.wait_for_selector(plan, "#box", true, PATIENCE),
+    );
+    assert!(
+        matches!(missing, Ok(Err(BrowserError::Timeout(t))) if t == budget),
+        "{missing:?}"
+    );
+    visible.expect("the parallel wait succeeds");
+
+    // Even a visible element must respect the budget during the hover pause.
+    let short = Duration::from_millis(50);
+    let result = browsers.click(plan, "#box", true, short).await;
+    assert!(
+        matches!(result, Err(BrowserError::Timeout(t)) if t == short),
+        "{result:?}"
+    );
+    let before = browsers
+        .evaluate(plan, "log.textContent", false, PATIENCE)
+        .await
+        .unwrap();
+    assert!(
+        before.contains("nothing"),
+        "a timed-out click landed: {before}"
+    );
+    browsers.click(plan, "#box", true, PATIENCE).await.unwrap();
+    let after = browsers
+        .evaluate(plan, "log.textContent", false, PATIENCE)
+        .await
+        .unwrap();
+    assert!(
+        after.contains("selected"),
+        "the next click did not land: {after}"
+    );
+    browsers.close(plan).await;
 }
 
 /// A plan must not have to resize before its first screenshot is worth taking.

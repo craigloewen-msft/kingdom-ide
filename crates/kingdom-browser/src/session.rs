@@ -1019,27 +1019,28 @@ impl BrowserSessionManager {
         visible: bool,
         timeout: Duration,
     ) -> Result<(), BrowserError> {
+        let session = self.session(plan).await?;
+        let guard = session.read().await;
+        timed(timeout, Self::poll_selector(&guard.page, selector, visible)).await
+    }
+
+    // The caller sets one deadline around the entire poll, including any
+    // evaluation that never returns, and (for clicks) the subsequent input.
+    async fn poll_selector(page: &Page, selector: &str, visible: bool) -> Result<(), BrowserError> {
         let quoted = serde_json::to_string(selector).expect("a string always serializes");
         let script = if visible {
             format!("(() => {{ const el=document.querySelector({quoted}); if(!el) return false; const s=getComputedStyle(el); const r=el.getBoundingClientRect(); return s.display!=='none' && s.visibility!=='hidden' && s.opacity!=='0' && r.width>0 && r.height>0; }})()")
         } else {
             format!("document.querySelector({quoted}) !== null")
         };
-        let session = self.session(plan).await?;
-        let guard = session.read().await;
-        let started = tokio::time::Instant::now();
         loop {
-            let found = guard
-                .page
+            let found = page
                 .evaluate(script.clone())
                 .await?
                 .into_value::<bool>()
                 .unwrap_or(false);
             if found {
                 return Ok(());
-            }
-            if started.elapsed() >= timeout {
-                return Err(BrowserError::Timeout(timeout));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -1052,32 +1053,36 @@ impl BrowserSessionManager {
         wait: bool,
         timeout: Duration,
     ) -> Result<(), BrowserError> {
-        if wait {
-            self.wait_for_selector(plan, selector, true, timeout)
-                .await?;
-        }
         let session = self.session(plan).await?;
         let guard = session.read().await;
-        // chromiumoxide dispatches mousePressed/mouseReleased through CDP. JS
-        // `click()` is intentionally not used: it bypasses the trusted input
-        // path frameworks and browser defaults listen to.
-        //
-        // The pointer is moved onto the element and left there for a beat
-        // before the press -- see [`HOVER_SETTLE`]. `Element::click` would move
-        // and press in one batch, which a page that decides what a click means
-        // from what is hovered cannot answer in time. That is also why the
-        // point is resolved here and clicked through the page: it is the only
-        // way to put a wait between the two.
-        let point = timed(timeout, guard.page.find_element(selector))
-            .await?
-            .scroll_into_view()
-            .await?
-            .clickable_point()
-            .await?;
-        timed(timeout, guard.page.move_mouse(point)).await?;
-        tokio::time::sleep(HOVER_SETTLE).await;
-        timed(timeout, guard.page.click(point)).await?;
-        Ok(())
+        let page = &guard.page;
+        timed(timeout, async {
+            if wait {
+                Self::poll_selector(page, selector, true).await?;
+            }
+            // chromiumoxide dispatches mousePressed/mouseReleased through CDP. JS
+            // `click()` is intentionally not used: it bypasses the trusted input
+            // path frameworks and browser defaults listen to.
+            //
+            // The pointer is moved onto the element and left there for a beat
+            // before the press -- see [`HOVER_SETTLE`]. `Element::click` would move
+            // and press in one batch, which a page that decides what a click means
+            // from what is hovered cannot answer in time. That is also why the
+            // point is resolved here and clicked through the page: it is the only
+            // way to put a wait between the two.
+            let point = page
+                .find_element(selector)
+                .await?
+                .scroll_into_view()
+                .await?
+                .clickable_point()
+                .await?;
+            page.move_mouse(point).await?;
+            tokio::time::sleep(HOVER_SETTLE).await;
+            page.click(point).await?;
+            Ok::<_, BrowserError>(())
+        })
+        .await
     }
 
     /// Clicks a point in the viewport, for what no selector can name.
@@ -1190,12 +1195,12 @@ async fn timed<T, E>(
     future: impl std::future::Future<Output = Result<T, E>>,
 ) -> Result<T, BrowserError>
 where
-    E: std::fmt::Display,
+    E: Into<BrowserError>,
 {
     tokio::time::timeout(timeout, future)
         .await
         .map_err(|_| BrowserError::Timeout(timeout))?
-        .map_err(|error| BrowserError::Operation(error.to_string()))
+        .map_err(Into::into)
 }
 
 /// Where the local browser caches keep a Chromium, relative to `$HOME`.
@@ -1832,6 +1837,16 @@ async fn dispatch_key(page: &Page, key: &str, modifiers: &[String]) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_pending_browser_operation_expires_without_another_response() {
+        let budget = Duration::from_millis(10);
+        let pending = std::future::pending::<Result<(), BrowserError>>();
+        let result = tokio::time::timeout(Duration::from_secs(2), timed(budget, pending))
+            .await
+            .expect("the browser deadline must interrupt a pending operation");
+        assert!(matches!(result, Err(BrowserError::Timeout(t)) if t == budget));
+    }
 
     /// The namespace wrapper wraps whatever it is given, not Chrome directly.
     ///

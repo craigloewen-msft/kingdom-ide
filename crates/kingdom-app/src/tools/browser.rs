@@ -105,6 +105,14 @@ fn plan(shop: &Sandbox) -> String {
 /// `run` would leave the two halves free to disagree about the same call.
 const DEFAULT_SETTLE: Duration = Duration::from_secs(30);
 
+const MAX_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn timeout_schema(default: Duration) -> Value {
+    json!({"type": "string", "description": format!(
+        "Default {default:?}, maximum {MAX_TIMEOUT:?}. Use e.g. 500ms, 30s or 1m. Bare numbers below 1000 are seconds; 1000 and above are milliseconds."
+    )})
+}
+
 fn duration(value: Option<&str>, default: Duration) -> Result<Duration, String> {
     let Some(value) = value else {
         return Ok(default);
@@ -121,10 +129,25 @@ fn duration(value: Option<&str>, default: Duration) -> Result<Duration, String> 
             .and_then(|n| n.checked_mul(60))
             .map(Duration::from_secs)
     } else {
-        value.parse().ok().map(Duration::from_secs)
+        // Keep short values like "30" in seconds, but accept the millisecond
+        // convention of browser drivers without turning "30000" into hours.
+        value.parse().ok().map(|n| {
+            if n >= 1000 {
+                Duration::from_millis(n)
+            } else {
+                Duration::from_secs(n)
+            }
+        })
     };
-    parsed
-        .ok_or_else(|| format!("`{value}` is not a duration; use values such as 500ms, 15s or 1m"))
+    let duration = parsed.ok_or_else(|| {
+        format!("`{value}` is not a duration; use values such as 500ms, 15s or 1m")
+    })?;
+    if duration > MAX_TIMEOUT {
+        return Err(format!(
+            "`{value}` exceeds the browser timeout limit of {MAX_TIMEOUT:?}; use e.g. 500ms, 30s or 1m"
+        ));
+    }
+    Ok(duration)
 }
 
 fn bad(tool: &str, detail: impl Into<String>) -> ToolOutcome {
@@ -183,7 +206,7 @@ impl Tool for BrowserNavigate {
         "Navigate to a URL and wait for loading. This plan's browser persists across Deeds, preserving cookies, JavaScript state and DOM.".into()
     }
     fn input_schema(&self) -> Value {
-        json!({"type":"object","required":["url"],"properties":{"url":{"type":"string"},"timeout":{"type":"string","description":"Default 15s; examples: 500ms, 15s, 1m."}}})
+        json!({"type":"object","required":["url"],"properties":{"url":{"type":"string"},"timeout":timeout_schema(DEFAULT_TIMEOUT)}})
     }
     async fn run(&self, input: Value, shop: &Sandbox) -> ToolOutcome {
         let input: NavigateInput = match parse(self.name(), input) {
@@ -244,7 +267,7 @@ impl Tool for BrowserEval {
         "Evaluate JavaScript in the current page. Use click/type for interactions because they dispatch trusted CDP input. Results over 4KB are saved to a workspace file rather than consuming the model request.".into()
     }
     fn input_schema(&self) -> Value {
-        json!({"type":"object","required":["expression"],"properties":{"expression":{"type":"string"},"timeout":{"type":"string"},"await":{"type":"boolean","description":"Await promises; default true."}}})
+        json!({"type":"object","required":["expression"],"properties":{"expression":{"type":"string"},"timeout":timeout_schema(DEFAULT_TIMEOUT),"await":{"type":"boolean","description":"Await promises; default true."}}})
     }
     async fn run(&self, input: Value, shop: &Sandbox) -> ToolOutcome {
         let input: EvalInput = match parse(self.name(), input) {
@@ -299,7 +322,7 @@ impl Tool for BrowserTakeScreenshot {
             .into()
     }
     fn input_schema(&self) -> Value {
-        json!({"type":"object","properties":{"selector":{"type":"string"},"timeout":{"type":"string"}}})
+        json!({"type":"object","properties":{"selector":{"type":"string"},"timeout":timeout_schema(DEFAULT_TIMEOUT)}})
     }
     async fn run(&self, input: Value, shop: &Sandbox) -> ToolOutcome {
         let input: ScreenshotInput = match parse(self.name(), input) {
@@ -391,7 +414,7 @@ impl Tool for BrowserResize {
         "Resize the viewport to test responsive layouts and device widths.".into()
     }
     fn input_schema(&self) -> Value {
-        json!({"type":"object","required":["width","height"],"properties":{"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1},"timeout":{"type":"string"}}})
+        json!({"type":"object","required":["width","height"],"properties":{"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1},"timeout":timeout_schema(DEFAULT_TIMEOUT)}})
     }
     async fn run(&self, input: Value, shop: &Sandbox) -> ToolOutcome {
         let i: ResizeInput = match parse(self.name(), input) {
@@ -435,7 +458,7 @@ impl Tool for BrowserWaitForSelector {
         "Wait until a selector exists, or is visible, after asynchronous page work.".into()
     }
     fn input_schema(&self) -> Value {
-        json!({"type":"object","required":["selector"],"properties":{"selector":{"type":"string"},"timeout":{"type":"string","description":"Default 30s."},"visible":{"type":"boolean"}}})
+        json!({"type":"object","required":["selector"],"properties":{"selector":{"type":"string"},"timeout":timeout_schema(DEFAULT_SETTLE),"visible":{"type":"boolean"}}})
     }
     async fn run(&self, input: Value, shop: &Sandbox) -> ToolOutcome {
         let i: WaitInput = match parse(self.name(), input) {
@@ -512,7 +535,7 @@ impl Tool for BrowserClick {
         json!({"type":"object","required":["selector"],"properties":{
             "selector":{"type":"string","description":"The element to click."},
             "wait":{"type":"boolean","description":"Wait for the selector to be visible first."},
-            "timeout":{"type":"string","description":"Default 30s."}}})
+            "timeout":timeout_schema(DEFAULT_SETTLE)}})
     }
     async fn run(&self, input: Value, shop: &Sandbox) -> ToolOutcome {
         let i: ClickInput = match parse(self.name(), input) {
@@ -579,7 +602,7 @@ impl Tool for BrowserClickAt {
         json!({"type":"object","required":["x","y"],"properties":{
             "x":{"type":"number","description":"Viewport x, in CSS pixels."},
             "y":{"type":"number","description":"Viewport y, in CSS pixels."},
-            "timeout":{"type":"string","description":"Default 30s."}}})
+            "timeout":timeout_schema(DEFAULT_SETTLE)}})
     }
     async fn run(&self, input: Value, shop: &Sandbox) -> ToolOutcome {
         let i: ClickAtInput = match parse(self.name(), input) {
@@ -625,7 +648,7 @@ impl Tool for BrowserType {
         "Focus an input and type through CDP keyboard events, not by assigning value, so React/Vue/Angular input handlers fire.".into()
     }
     fn input_schema(&self) -> Value {
-        json!({"type":"object","required":["selector","text"],"properties":{"selector":{"type":"string"},"text":{"type":"string"},"clear":{"type":"boolean"},"timeout":{"type":"string","description":"Default 30s."}}})
+        json!({"type":"object","required":["selector","text"],"properties":{"selector":{"type":"string"},"text":{"type":"string"},"clear":{"type":"boolean"},"timeout":timeout_schema(DEFAULT_SETTLE)}})
     }
     async fn run(&self, input: Value, shop: &Sandbox) -> ToolOutcome {
         let i: TypeInput = match parse(self.name(), input) {
@@ -779,6 +802,85 @@ mod tests {
 
     fn click_at(value: Value) -> Result<(f64, f64), String> {
         point_of(&serde_json::from_value(value).expect("the fixture parses"))
+    }
+
+    /// WO-304 and WO-306 both supplied a 30-second click timeout in milliseconds.
+    /// Check both budgets without actually waiting for a missing selector.
+    #[test]
+    fn browser_click_30000_means_thirty_seconds() {
+        let budgets = ["button:nth-of-type(13)", "select:nth-of-type(2)"].map(|selector| {
+            let input = json!({"selector": selector, "wait": true, "timeout": "30000"});
+            let reported = BrowserClick.waits_for(&input);
+            let click: ClickInput = serde_json::from_value(input).unwrap();
+            let actual = duration(click.timeout.as_deref(), DEFAULT_SETTLE).unwrap();
+            (actual, reported)
+        });
+        let expected = (
+            Duration::from_secs(30),
+            Some(WaitBudget::Deadline { seconds: 30 }),
+        );
+        assert_eq!(budgets, [expected; 2]);
+    }
+
+    #[test]
+    fn browser_timeouts_preserve_units_and_bound_the_converted_duration() {
+        for (input, millis) in [
+            ("30", 30_000),
+            ("500ms", 500),
+            ("30s", 30_000),
+            ("1m", 60_000),
+            ("1000", 1000),
+            ("120", 120_000),
+            ("2m", 120_000),
+            ("120000", 120_000),
+        ] {
+            assert_eq!(
+                duration(Some(input), DEFAULT_TIMEOUT).unwrap(),
+                Duration::from_millis(millis),
+                "{input}"
+            );
+        }
+        for input in [
+            "121",
+            "999",
+            "120000s",
+            "3m",
+            "120001",
+            "120001ms",
+            "bad",
+            "18446744073709551615m",
+            "18446744073709551616",
+        ] {
+            assert!(duration(Some(input), DEFAULT_TIMEOUT).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn browser_tools_share_timeout_units_and_keep_their_defaults() {
+        let tools: [(&dyn Tool, u64); 8] = [
+            (&BrowserNavigate, 15),
+            (&BrowserEval, 15),
+            (&BrowserTakeScreenshot, 15),
+            (&BrowserResize, 15),
+            (&BrowserWaitForSelector, 30),
+            (&BrowserClick, 30),
+            (&BrowserClickAt, 30),
+            (&BrowserType, 30),
+        ];
+        for (tool, seconds) in tools {
+            assert_eq!(
+                tool.waits_for(&json!({})),
+                Some(WaitBudget::Deadline { seconds })
+            );
+            assert_eq!(
+                tool.waits_for(&json!({"timeout":"5000"})),
+                Some(WaitBudget::Deadline { seconds: 5 })
+            );
+            assert_eq!(
+                tool.input_schema()["properties"]["timeout"],
+                timeout_schema(Duration::from_secs(seconds))
+            );
+        }
     }
 
     /// Each tool takes its own form of target.
