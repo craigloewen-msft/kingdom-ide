@@ -13,8 +13,7 @@
 use kingdom_core::{Outcome, Workspace, WorkspaceMode};
 use std::path::{Component, Path, PathBuf};
 
-/// Folder inside a city where isolated worktrees are cut.
-pub const WORKTREE_DIR: &str = ".kingdom";
+pub use native_ops::WORKTREE_DIR;
 
 /// Prefix for branches Kingdom creates, so they are obvious in `git branch`.
 const BRANCH_PREFIX: &str = "kingdom/";
@@ -274,7 +273,7 @@ async fn fresh_branch_at(
 
     let mut last = None;
     for branch in candidates {
-        let args = ["worktree", "add", "-b", &branch, dir_arg, from];
+        let args = native_ops::fresh_worktree(&branch, dir_arg, from);
         match git(city_root, &args).await {
             Ok(_) => return Ok(branch),
             // Only a name clash is worth another attempt. Anything else -- a

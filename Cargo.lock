@@ -1176,8 +1176,6 @@ dependencies = [
  "base64",
  "console_error_panic_hook",
  "dotenvy",
- "globset",
- "ignore",
  "js-sys",
  "kingdom-browser",
  "kingdom-core",
@@ -1186,6 +1184,7 @@ dependencies = [
  "leptos_meta",
  "leptos_router",
  "libc",
+ "native-ops",
  "portable-pty",
  "pulldown-cmark",
  "regex",
@@ -1579,6 +1578,19 @@ dependencies = [
  "mime",
  "spin",
  "version_check",
+]
+
+[[package]]
+name = "native-ops"
+version = "0.1.0"
+dependencies = [
+ "globset",
+ "ignore",
+ "libc",
+ "regex",
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

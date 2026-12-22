@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/kingdom-core",
     "crates/kingdom-app",
+    "crates/native-ops",
     "crates/kingdom-browser",
 ]
 
