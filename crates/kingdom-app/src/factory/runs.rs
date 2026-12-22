@@ -12,6 +12,7 @@
 //! report afterwards; nothing here decides what happens next.
 
 use crate::api::{lock, update};
+use crate::llm::catalogue;
 use kingdom_core::{
     Entry, ModelChoice, Plan, PlanId, Speaker, ToolCall, ToolOutcome, Turn, WorkItem, WorkItemId,
     WorkspaceMode,
@@ -41,12 +42,7 @@ pub async fn ensure(item: &WorkItem) -> Result<PlanId, String> {
 }
 
 async fn open(item: &WorkItem) -> Result<PlanId, String> {
-    let wanted = item
-        .line
-        .stages
-        .iter()
-        .find_map(|s| s.model.clone().map(|m| ModelChoice::new(m, s.effort)));
-    let choice = choose(wanted.as_ref()).await;
+    let choice = catalogue::run_choice(&catalogue::catalogue().await, &crate::profile::settings());
 
     let city_root = {
         let kingdom = lock().map_err(|e| e.to_string())?;
@@ -166,15 +162,6 @@ async fn open_on_pull_request(
         );
     }
     Ok(plan)
-}
-
-/// The model a stage names, checked against what is on offer. The mock is
-/// always served, so naming it needs no round trip to every provider.
-pub(crate) async fn choose(wanted: Option<&ModelChoice>) -> ModelChoice {
-    match wanted {
-        Some(c) if c.model == crate::llm::mock::MODEL_ID => c.clone(),
-        _ => crate::llm::catalogue::catalogue().await.resolve(wanted),
-    }
 }
 
 /// What the run is told at the start of a stage attempt.
@@ -402,14 +389,7 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
         return Err(format!("{id} has no stage {stage}."));
     };
 
-    let model_override = match &spec.model {
-        Some(m) => Some(choose(Some(&ModelChoice::new(m.clone(), spec.effort))).await),
-        None => routine_model(&run, spec.kind).await,
-    };
-    let effort = spec
-        .effort
-        .or_else(|| crate::profile::stage_effort(spec.kind));
-    let model_override = with_effort(model_override, effort, &run);
+    let model_override = routine_model(&run, &spec).await;
 
     raise_isolation(&run, &item).await?;
 
@@ -472,39 +452,17 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
     }
 }
 
-/// Applies a station's reasoning level to the model it runs on: the
-/// override's, or the run's own when the station keeps the run's model.
-/// `None` leaves the model's choice as it was.
-fn with_effort(
-    choice: Option<ModelChoice>,
-    effort: Option<kingdom_core::ModelEffort>,
-    run: &PlanId,
-) -> Option<ModelChoice> {
-    let Some(effort) = effort else {
-        return choice;
-    };
-    let mut choice = choice.or_else(|| crate::api::snapshot(run).map(|p| p.choice()));
-    if let Some(c) = choice.as_mut() {
-        c.effort = Some(effort);
-    }
-    choice
-}
-
-/// A cheaper model for a stage that does not need the run's strongest one,
-/// when the line names none; see `llm::catalogue::stage_model_id`.
-async fn routine_model(run: &PlanId, kind: kingdom_core::StageKind) -> Option<ModelChoice> {
-    let current = crate::api::snapshot(run)?.choice();
-    if current.model == crate::llm::mock::MODEL_ID {
+/// Re-read defaults on each attempt, even when the run predates a change.
+async fn routine_model(run: &PlanId, stage: &kingdom_core::Stage) -> Option<ModelChoice> {
+    if crate::api::snapshot(run)?.model == crate::llm::mock::MODEL_ID {
         return None;
     }
-    let catalogue = crate::llm::catalogue::catalogue().await;
-    let id = crate::llm::catalogue::stage_model_id(
-        &catalogue.options,
-        kind,
-        &current.model,
-        crate::profile::stage_model(kind).as_deref(),
-    )?;
-    Some(catalogue.resolve(Some(&ModelChoice::new(id, None))))
+    Some(catalogue::stage_choice(
+        &catalogue::catalogue().await,
+        &crate::profile::settings(),
+        stage,
+        None,
+    ))
 }
 
 /// Walls the run off further when the item now needs it -- the user gave it a
@@ -560,4 +518,72 @@ pub async fn retire(item: &WorkItem) {
         Err(e) => crate::worktree::Finish::Refused(e.to_string()),
     };
     let _ = crate::api::conclude(run, &workspace, &root, None, finish).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::catalogue::{tests::option, TEST_CATALOGUE};
+    use kingdom_core::{CityId, CredentialState, Isolation, ModelCatalogue, StageKind, Workspace};
+
+    #[tokio::test]
+    async fn build_inherits_the_saved_factory_model_instead_of_recommended_opus() {
+        let _gate = crate::api::tests::GLOBAL_KINGDOM.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _profile = crate::profile::testing::Profile::at(dir.path());
+        let astra = "copilot/gpt-6.3-astra";
+        let opus = "copilot/claude-opus-5.5";
+        let catalogue = ModelCatalogue {
+            options: vec![option(astra, false), option(opus, true)],
+            default_id: opus.into(),
+            credential: CredentialState::Ready,
+            detail: String::new(),
+        };
+        crate::profile::remember_preferences(&crate::api::Preferences {
+            model: Some(astra.into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(crate::profile::preferences().model.as_deref(), Some(astra));
+        assert_eq!(
+            crate::profile::settings().stage_model(StageKind::Build),
+            None
+        );
+
+        // Even a run opened on Astra can be switched to Opus at Build.
+        let run = PlanId::new("plan-inherit-model");
+        let current = ModelChoice::new(astra, None);
+        lock().unwrap().insert(Plan::opened(
+            run.clone(),
+            CityId::new("c1"),
+            "Add a greeting",
+            &current,
+            Workspace::in_place(dir.path().to_string_lossy()),
+            Isolation::Shared,
+        ));
+        let choice = TEST_CATALOGUE
+            .scope(
+                catalogue.clone(),
+                routine_model(&run, &kingdom_core::Stage::of(StageKind::Build)),
+            )
+            .await
+            .unwrap_or(current);
+        assert_eq!(choice.model, astra);
+
+        // Retrying on the same run must pick up a newly saved default.
+        crate::profile::remember_preferences(&crate::api::Preferences {
+            model: Some(opus.into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let retry = TEST_CATALOGUE
+            .scope(
+                catalogue,
+                routine_model(&run, &kingdom_core::Stage::of(StageKind::Build)),
+            )
+            .await
+            .unwrap_or(choice);
+        lock().unwrap().plans.retain(|p| p.id != run);
+        assert_eq!(retry.model, opus);
+    }
 }

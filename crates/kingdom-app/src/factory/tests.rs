@@ -107,6 +107,57 @@ async fn until(id: &WorkItemId, what: &str, done: impl Fn(&WorkItem) -> bool) ->
     }
 }
 
+#[tokio::test]
+async fn a_later_override_does_not_name_the_run_or_its_other_actions() {
+    use crate::llm::catalogue::{tests::option, TEST_CATALOGUE};
+    use kingdom_core::{
+        range, CredentialState, Entry, ModelCatalogue, Timestamp, ToolCall, ToolOutcome,
+    };
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let _floor = floor();
+    let catalogue = ModelCatalogue {
+        options: vec![option("astra", false), option("opus", true)],
+        default_id: "opus".into(),
+        credential: CredentialState::Ready,
+        detail: String::new(),
+    };
+    crate::profile::remember_preferences(&crate::api::Preferences {
+        model: Some("astra".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut line = Pipeline::feature();
+    line.stages
+        .iter_mut()
+        .find(|s| s.kind == StageKind::Review)
+        .unwrap()
+        .model = Some("opus".into());
+    let item = engine::create(&CityId::new("c1"), "Add a greeting", line).unwrap();
+    let run = TEST_CATALOGUE
+        .scope(catalogue, super::runs::ensure(&item))
+        .await
+        .unwrap();
+    {
+        let mut k = lock().unwrap();
+        let plan = k.plans.iter_mut().find(|p| p.id == run).unwrap();
+        assert_eq!(plan.model, "astra");
+        let legacy = ToolCall::started("old", "bash", serde_json::json!({}));
+        let review = ToolCall::started("new", "bash", serde_json::json!({})).by("opus");
+        for mut call in [legacy, review] {
+            call.outcome = Some(ToolOutcome::done("ok"));
+            plan.transcript.push(Entry::Tool(call));
+        }
+    }
+    let today = range::iso(range::day_of(Timestamp::now().unwrap()));
+    let insights = crate::factory_api::factory_insights(None, None, today.clone(), today)
+        .await
+        .unwrap();
+    assert_eq!(
+        insights.tools[0].by_model,
+        [("astra".into(), 1), ("opus".into(), 1)]
+    );
+}
+
 /// A line with a Spec stage carries what it proposed through to QC, where
 /// the user judges the result against it.
 #[tokio::test]

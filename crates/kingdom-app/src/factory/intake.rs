@@ -1217,37 +1217,33 @@ pub fn triage_prompt(
     out
 }
 
+async fn triage_choice(lines: &[Pipeline], source: Option<&str>) -> ModelChoice {
+    use kingdom_core::{Stage, StageKind};
+    let triage = lines
+        .iter()
+        .flat_map(|l| &l.stages)
+        .find(|s| s.kind == StageKind::Triage);
+    if source.or_else(|| triage.and_then(|s| s.model.as_deref()))
+        == Some(crate::llm::mock::MODEL_ID)
+    {
+        return ModelChoice::new(crate::llm::mock::MODEL_ID, None);
+    }
+    crate::llm::catalogue::stage_choice(
+        &crate::llm::catalogue::catalogue().await,
+        &crate::profile::settings(),
+        triage.unwrap_or(&Stage::of(StageKind::Triage)),
+        source,
+    )
+}
+
 async fn ask_model(
     request: &Request,
     project: &str,
     lines: &[Pipeline],
     candidates: &[(String, String)],
 ) -> Result<TriageReport, String> {
-    // The sources file's model, else one a line names for its Triage
-    // station, else the cheapest on offer: triage only classifies.
-    let wanted = sources()
-        .ok()
-        .and_then(|f| f.triage_model)
-        .or_else(|| {
-            lines
-                .iter()
-                .flat_map(|l| &l.stages)
-                .find(|s| s.kind == kingdom_core::StageKind::Triage)
-                .and_then(|s| s.model.clone())
-        })
-        .map(|m| ModelChoice::new(m, None));
-    let mut choice = super::runs::choose(wanted.as_ref()).await;
-    if wanted.is_none() {
-        let catalogue = crate::llm::catalogue::catalogue().await;
-        if let Some(id) = crate::llm::catalogue::stage_model_id(
-            &catalogue.options,
-            kingdom_core::StageKind::Triage,
-            &choice.model,
-            crate::profile::stage_model(kingdom_core::StageKind::Triage).as_deref(),
-        ) {
-            choice = catalogue.resolve(Some(&ModelChoice::new(id, None)));
-        }
-    }
+    let source = sources().ok().and_then(|f| f.triage_model);
+    let choice = triage_choice(lines, source.as_deref()).await;
     let model = crate::llm::open(&choice)
         .await
         .map_err(|e| format!("the triage model would not open: {e}"))?;
@@ -1629,6 +1625,62 @@ fn backfill_accepted(project: &CityId, base: &str) -> Result<(), String> {
         (next.reviewed != i.reviewed).then_some(next)
     })?;
     Ok(())
+}
+
+#[tokio::test]
+async fn triage_and_lines_inherit_the_same_saved_model_until_overridden() {
+    use crate::factory_api::{reset_stage_default, stage_defaults};
+    use crate::llm::catalogue::{tests::option, TEST_CATALOGUE};
+    use kingdom_core::{CredentialState, ModelCatalogue, ModelEffort, StageKind};
+    let dir = tempfile::tempdir().unwrap();
+    let _profile = crate::profile::testing::Profile::at(dir.path());
+    let catalogue = ModelCatalogue {
+        options: vec![
+            option("astra", false),
+            option("opus", true),
+            option("haiku", false),
+        ],
+        default_id: "opus".into(),
+        credential: CredentialState::Ready,
+        detail: String::new(),
+    };
+    TEST_CATALOGUE
+        .scope(catalogue, async {
+            crate::profile::remember_preferences(&crate::api::Preferences {
+                model: Some("astra".into()),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(triage_choice(&[], None).await.model, "astra");
+            let mut lines = [Pipeline::feature()];
+            lines[0].stages[0].model = Some("opus".into());
+            assert_eq!(triage_choice(&lines, None).await.model, "opus");
+            assert_eq!(triage_choice(&lines, Some("haiku")).await.model, "haiku");
+            crate::profile::remember_stage_model(StageKind::Review, Some("opus".into())).unwrap();
+            crate::profile::remember_stage_effort(StageKind::Review, Some(ModelEffort::Low))
+                .unwrap();
+            for row in stage_defaults().await.unwrap() {
+                assert_eq!(row.inherited, "astra");
+                assert!(row.from_profile);
+                assert_eq!(
+                    row.model,
+                    if row.kind == StageKind::Review {
+                        "opus"
+                    } else {
+                        "astra"
+                    }
+                );
+            }
+            reset_stage_default(StageKind::Review).await.unwrap();
+            assert!(stage_defaults()
+                .await
+                .unwrap()
+                .iter()
+                .all(|row| row.model == "astra" && row.effort.is_none()));
+            crate::profile::remember_preferences(&crate::api::Preferences::default()).unwrap();
+            assert_eq!(triage_choice(&[], None).await.model, "haiku");
+        })
+        .await;
 }
 
 #[cfg(test)]

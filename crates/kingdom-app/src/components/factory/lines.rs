@@ -138,9 +138,10 @@ fn FactoryDefaults(reload: Callback<String>) -> impl IntoView {
                 p.effort = (!e.is_empty()).then_some(e);
             }
             p.project = None;
-            match crate::api::save_preferences(p).await {
+            match crate::api::save_preferences(p.clone()).await {
                 Ok(()) => {
                     state.error.set(None);
+                    state.sync_model(&p);
                     prefs.refetch();
                     reload.run("Factory default saved.".to_string());
                 }
@@ -158,12 +159,16 @@ fn FactoryDefaults(reload: Callback<String>) -> impl IntoView {
                 let chosen = p.model.clone().unwrap_or_default();
                 let effort = p.effort.as_deref().and_then(ModelEffort::from_wire);
                 let ids: Vec<String> = m.options.iter().filter(|o| o.can_act).map(|o| o.id.clone()).collect();
+                let unavailable = !chosen.is_empty() && !ids.contains(&chosen);
                 let levels = levels_for(&m, Some(chosen.clone()).filter(|c| !c.is_empty()), effort);
                 view! {
                     <div class="default-model-row">
                         <span class="kind">"Every agent"</span>
                         <select class="stage-model" on:change=move |ev| { save.dispatch((Some(event_target_value(&ev)), None)); }>
                             <option value="" selected=chosen.is_empty()>"Recommended"</option>
+                            {unavailable.then(|| view! {
+                                <option value=chosen.clone() selected disabled>{format!("{chosen} (unavailable)")}</option>
+                            })}
                             {ids.into_iter().map(|id| {
                                 let on = id == chosen;
                                 view! { <option value=id.clone() selected=on>{id.clone()}</option> }
@@ -286,13 +291,25 @@ fn LineView(card: LineCard, reload: Callback<String>) -> impl IntoView {
 #[component]
 fn DefaultModels(reload: Callback<String>) -> impl IntoView {
     let state = expect_context::<KingdomState>();
+    let reset = Action::new(move |kind: &StageKind| {
+        let kind = *kind;
+        async move {
+            match crate::factory_api::reset_stage_default(kind).await {
+                Ok(()) => {
+                    state.error.set(None);
+                    reload.run(format!("{} now uses the factory defaults.", kind.label()));
+                }
+                Err(e) => state.error.set(Some(e.to_string())),
+            }
+        }
+    });
     let set_effort = Action::new(move |(kind, effort): &(StageKind, Option<ModelEffort>)| {
         let (kind, effort) = (*kind, *effort);
         async move {
             match crate::factory_api::set_stage_default_effort(kind, effort).await {
                 Ok(()) => {
                     state.error.set(None);
-                    let what = effort.map_or("its model's default", |e| e.wire_name());
+                    let what = effort.map_or("the inherited level", |e| e.wire_name());
                     reload.run(format!("{} now reasons at {what}.", kind.label()));
                 }
                 Err(e) => state.error.set(Some(e.to_string())),
@@ -307,7 +324,7 @@ fn DefaultModels(reload: Callback<String>) -> impl IntoView {
                 Ok(()) => {
                     state.error.set(None);
                     let what = if model.is_empty() {
-                        "its built-in default".to_string()
+                        "the factory setting".to_string()
                     } else {
                         model
                     };
@@ -339,12 +356,13 @@ fn DefaultModels(reload: Callback<String>) -> impl IntoView {
                     .map(|d| {
                         let kind = d.kind;
                         let chosen = d.chosen.clone().unwrap_or_default();
-                        let built_in = d
-                            .built_in
-                            .clone()
-                            .map(|b| format!("Built-in ({b})"))
-                            .unwrap_or_else(|| "Built-in (the run's model)".to_string());
-                        let now = d.model.clone().unwrap_or_else(|| "the run's model".to_string());
+                        let label = if d.from_profile { "Factory" } else { "Recommended" };
+                        let inherited = format!("{label} ({})", d.inherited);
+                        let now = if !chosen.is_empty() && chosen != d.model {
+                            format!("Using {} instead", d.model)
+                        } else {
+                            d.model.clone()
+                        };
                         let mut ids = ids.clone();
                         if !chosen.is_empty() && !ids.contains(&chosen) {
                             ids.push(chosen.clone());
@@ -360,7 +378,7 @@ fn DefaultModels(reload: Callback<String>) -> impl IntoView {
                                         set.dispatch((kind, event_target_value(&ev)));
                                     }
                                 >
-                                    <option value="" selected=!custom>{built_in}</option>
+                                    <option value="" selected=chosen.is_empty()>{inherited}</option>
                                     {ids
                                         .into_iter()
                                         .map(|id| {
@@ -370,13 +388,13 @@ fn DefaultModels(reload: Callback<String>) -> impl IntoView {
                                         .collect_view()}
                                 </select>
                                 <EffortPick
-                                    levels=levels_for(&m2, d.model.clone(), d.effort)
+                                    levels=levels_for(&m2, Some(d.model.clone()), d.effort)
                                     effort=d.effort
                                     on_pick=Callback::new(move |e| { set_effort.dispatch((kind, e)); })
                                 />
                                 <span class="now mono">{now}</span>
                                 {custom.then(|| view! {
-                                    <button class="btn sm" on:click=move |_| { set.dispatch((kind, String::new())); set_effort.dispatch((kind, None)); }>
+                                    <button class="btn sm" on:click=move |_| { reset.dispatch(kind); }>
                                         "Reset"
                                     </button>
                                 })}

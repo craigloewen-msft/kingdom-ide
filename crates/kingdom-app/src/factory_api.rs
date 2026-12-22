@@ -655,7 +655,7 @@ pub async fn factory_insights(
             tools.push(ToolUse {
                 item: item.to_string(),
                 tool: t.tool.clone(),
-                model: plan.model.clone(),
+                model: t.model.clone().unwrap_or_else(|| plan.model.clone()),
                 at: t.at,
                 ms: t.at.zip(t.settled_at).map(|(a, b)| (b.0 - a.0).max(0)),
                 refused,
@@ -746,14 +746,15 @@ pub async fn set_stage_effort(
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StageDefault {
     pub kind: kingdom_core::StageKind,
-    /// What a station of this kind left on its default runs on now; `None`
-    /// on the mock, where it runs on the run's own model.
-    pub model: Option<String>,
-    /// What it would run on with no choice of the user's.
-    pub built_in: Option<String>,
+    /// The effective model, including any station override.
+    pub model: String,
+    /// The model inherited without this station's override.
+    pub inherited: String,
+    /// Whether the inherited model is a valid explicit preference.
+    pub from_profile: bool,
     /// The user's own choice, if he made one.
     pub chosen: Option<String>,
-    /// The reasoning level he chose for it; `None` is the model's default.
+    /// The station's reasoning override, if any.
     pub effort: Option<kingdom_core::ModelEffort>,
 }
 
@@ -771,26 +772,31 @@ pub const MODEL_STAGE_KINDS: [kingdom_core::StageKind; 6] = [
 /// lines screen to show and edit.
 #[server(StageDefaults, "/api")]
 pub async fn stage_defaults() -> Result<Vec<StageDefault>, ServerFnError> {
-    use crate::llm::catalogue::stage_model_id;
-    let catalogue = crate::llm::catalogue::catalogue().await;
-    let run = crate::llm::catalogue::default_id(&catalogue.options, None);
+    use crate::llm::catalogue::{catalogue, run_choice, stage_choice};
+    let catalogue = catalogue().await;
+    let settings = crate::profile::settings();
+    let mut base = settings.clone();
+    base.stage_models.clear();
+    let run = run_choice(&catalogue, &base);
+    let from_profile = base.model.as_deref() == Some(&run.model);
     Ok(MODEL_STAGE_KINDS
         .into_iter()
         .map(|kind| {
-            let chosen = crate::profile::stage_model(kind);
+            let stage = kingdom_core::Stage::of(kind);
             StageDefault {
                 kind,
-                model: stage_model_id(&catalogue.options, kind, &run, chosen.as_deref()),
-                built_in: stage_model_id(&catalogue.options, kind, &run, None),
-                chosen,
-                effort: crate::profile::stage_effort(kind),
+                model: stage_choice(&catalogue, &settings, &stage, None).model,
+                inherited: stage_choice(&catalogue, &base, &stage, None).model,
+                from_profile,
+                chosen: settings.stage_model(kind).map(str::to_string),
+                effort: settings.stage_effort(kind),
             }
         })
         .collect())
 }
 
 /// Sets the user's default model for a kind of agent stage; empty returns it
-/// to the built-in default.
+/// to the inherited default.
 #[server(SetStageDefault, "/api")]
 pub async fn set_stage_default(
     kind: kingdom_core::StageKind,
@@ -805,8 +811,16 @@ pub async fn set_stage_default(
     crate::profile::remember_stage_model(kind, Some(model)).map_err(|e| fail(e.to_string()))
 }
 
-/// Sets the reasoning level for a kind of agent stage; `None` for the model's
-/// own default.
+/// Clear both overrides in one settings write so neither restores the other.
+#[server(ResetStageDefault, "/api")]
+pub async fn reset_stage_default(kind: kingdom_core::StageKind) -> Result<(), ServerFnError> {
+    let mut settings = crate::profile::settings();
+    settings.stage_models.remove(kind.key());
+    settings.stage_efforts.remove(kind.key());
+    crate::profile::save_settings(&settings).map_err(|e| fail(e.to_string()))
+}
+
+/// Sets the reasoning level for a kind of agent stage; `None` to inherit.
 #[server(SetStageDefaultEffort, "/api")]
 pub async fn set_stage_default_effort(
     kind: kingdom_core::StageKind,

@@ -327,13 +327,12 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub prompt_notes: std::collections::BTreeMap<String, String>,
     /// Per agent stage kind, by its key: the model a station the line names
-    /// none for runs on. A kind with no entry gets the built-in default
-    /// (`llm::catalogue::stage_model_id`).
+    /// none for runs on. A kind with no entry inherits the saved model.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub stage_models: std::collections::BTreeMap<String, String>,
     /// Per agent stage kind, by its key: the reasoning level, by wire name, a
     /// station the line names none for asks of its model. A kind with no
-    /// entry gets the model's own default.
+    /// entry inherits the saved effort.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub stage_efforts: std::collections::BTreeMap<String, String>,
 }
@@ -397,9 +396,13 @@ pub fn preferences() -> crate::api::Preferences {
 /// Records the King's standing choices, leaving every other setting alone.
 pub fn remember_preferences(p: &crate::api::Preferences) -> std::io::Result<()> {
     let mut s = settings();
-    s.model = p.model.clone();
-    s.effort = p.effort.clone();
-    s.isolation = p.isolation;
+    // Filter-only saves must not overwrite a model saved on Lines. A
+    // model reset from Lines has no project and still clears the choice.
+    if p.project.is_none() || !p.is_empty() {
+        s.model = p.model.clone();
+        s.effort = p.effort.clone();
+        s.isolation = p.isolation;
+    }
     // `None` is "not said", so a caller that knows nothing of the filter does
     // not clear it; an empty string is "every project".
     if let Some(project) = &p.project {
@@ -438,17 +441,22 @@ pub fn remember_browser_model(model: Option<String>) -> std::io::Result<()> {
     save_settings(&s)
 }
 
-/// The user's own default model for a kind of stage, if he set one.
-pub fn stage_model(kind: kingdom_core::StageKind) -> Option<String> {
-    settings()
-        .stage_models
-        .get(kind.key())
-        .map(|m| m.trim().to_string())
-        .filter(|m| !m.is_empty())
+impl Settings {
+    pub fn stage_model(&self, kind: kingdom_core::StageKind) -> Option<&str> {
+        self.stage_models
+            .get(kind.key())
+            .map(|m| m.trim())
+            .filter(|m| !m.is_empty())
+    }
+
+    pub fn stage_effort(&self, kind: kingdom_core::StageKind) -> Option<kingdom_core::ModelEffort> {
+        self.stage_efforts
+            .get(kind.key())
+            .and_then(|e| kingdom_core::ModelEffort::from_wire(e))
+    }
 }
 
-/// Records the default model for a kind of stage; `None` returns it to the
-/// built-in default.
+/// Records a station override; `None` restores inheritance.
 pub fn remember_stage_model(
     kind: kingdom_core::StageKind,
     model: Option<String>,
@@ -464,16 +472,7 @@ pub fn remember_stage_model(
     save_settings(&s)
 }
 
-/// The user's reasoning level for a kind of agent stage, if he chose one.
-pub fn stage_effort(kind: kingdom_core::StageKind) -> Option<kingdom_core::ModelEffort> {
-    settings()
-        .stage_efforts
-        .get(kind.key())
-        .and_then(|e| kingdom_core::ModelEffort::from_wire(e))
-}
-
-/// Records the reasoning level for a kind of agent stage; `None` returns it
-/// to the model's own default.
+/// Records a reasoning override; `None` restores inheritance.
 pub fn remember_stage_effort(
     kind: kingdom_core::StageKind,
     effort: Option<kingdom_core::ModelEffort>,
@@ -732,6 +731,12 @@ mod tests {
     fn several_projects_are_kept_and_every_project_clears_them() {
         let dir = tempfile::tempdir().unwrap();
         let _p = Profile::at(dir.path());
+        remember_preferences(&crate::api::Preferences {
+            model: Some("astra".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        })
+        .unwrap();
         let mut p = crate::api::Preferences {
             project: Some("agora,forum".into()),
             ..Default::default()
@@ -742,6 +747,8 @@ mod tests {
         p.project = Some(crate::app::ALL_PROJECTS.into());
         remember_preferences(&p).unwrap();
         assert_eq!(preferences().project, None);
+        assert_eq!(preferences().model.as_deref(), Some("astra"));
+        assert_eq!(preferences().effort.as_deref(), Some("high"));
     }
 
     #[test]

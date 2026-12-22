@@ -280,6 +280,26 @@ impl KingdomState {
         self.save_preferences();
     }
 
+    /// Keep a change saved from Lines in sync with the prompt bar and the
+    /// browser's copy, so later preference saves cannot restore an old model.
+    pub(crate) fn sync_model(&self, prefs: &crate::api::Preferences) {
+        let effort = prefs
+            .effort
+            .as_deref()
+            .and_then(kingdom_core::ModelEffort::from_wire);
+        let choice = prefs.model.as_ref().map(|id| ModelChoice::new(id, effort));
+        if let Some(c) = &choice {
+            store_choice(c);
+        } else {
+            #[cfg(feature = "hydrate")]
+            if let Some(storage) = local_storage() {
+                let _ = storage.remove_item(MODEL_KEY);
+                let _ = storage.remove_item(EFFORT_KEY);
+            }
+        }
+        self.choice.set(choice);
+    }
+
     /// Records how the next plan should be isolated, and remembers it.
     pub fn choose_workspace(&self, mode: WorkspaceMode) {
         store_workspace(&mode);
@@ -304,13 +324,7 @@ impl KingdomState {
                 .and_then(|c| c.effort)
                 .map(|e| e.wire_name().to_string()),
             isolation: Some(self.isolation.get_untracked()),
-            // `*` rather than an empty string: the form encoding a server function
-            // travels in reads an empty string back as "not said".
-            project: Some(
-                Some(self.project.get_untracked().to_query())
-                    .filter(|q| !q.is_empty())
-                    .unwrap_or_else(|| ALL_PROJECTS.to_string()),
-            ),
+            project: Some(self.project_query()),
         };
         send_preferences(preferences);
     }
@@ -323,9 +337,22 @@ impl KingdomState {
         self.project.set(project);
     }
 
+    // An empty string travels through form encoding as "not said".
+    fn project_query(&self) -> String {
+        let query = self.project.get_untracked().to_query();
+        if query.is_empty() {
+            ALL_PROJECTS.into()
+        } else {
+            query
+        }
+    }
+
     /// Records the current filter in the profile, so the next visit opens on it.
     pub fn remember_project(&self) {
-        self.save_preferences();
+        send_preferences(crate::api::Preferences {
+            project: Some(self.project_query()),
+            ..Default::default()
+        });
     }
 }
 
@@ -518,15 +545,7 @@ fn restore_preferences(state: KingdomState) {
                 }
                 return;
             }
-            if let Some(model) = stored.model {
-                let effort = stored
-                    .effort
-                    .as_deref()
-                    .and_then(kingdom_core::ModelEffort::from_wire);
-                let next = ModelChoice::new(model, effort);
-                store_choice(&next);
-                choice.set(Some(next));
-            }
+            state.sync_model(&stored);
             if let Some(mode) = stored.isolation {
                 store_isolation(&mode);
                 isolation.set(mode);

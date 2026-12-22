@@ -7,14 +7,25 @@
 //! together, and deciding what the user lands on before he has chosen.
 
 use super::providers;
-use kingdom_core::{CredentialState, ModelCatalogue};
+use kingdom_core::{CredentialState, ModelCatalogue, ModelChoice, ModelEffort, Stage};
 
 /// The last-resort default. Only reached if every provider offers nothing,
 /// which today cannot happen -- the mock always does.
 const FALLBACK_ID: &str = super::mock::MODEL_ID;
 
+// Only the scoped test task sees these models; never query providers for it.
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_CATALOGUE: ModelCatalogue;
+}
+
 /// Every model the user can choose between, from every backend.
 pub async fn catalogue() -> ModelCatalogue {
+    #[cfg(test)]
+    if let Ok(fixture) = TEST_CATALOGUE.try_with(Clone::clone) {
+        return fixture;
+    }
+
     let mut options = Vec::new();
     let mut credential = CredentialState::Ready;
     let mut details = Vec::new();
@@ -129,15 +140,64 @@ fn first_of(options: &[kingdom_core::ModelOption], tiers: &[&str]) -> Option<Str
     })
 }
 
-/// Which model an agent stage the line names no model for is handed to, or
-/// `None` for "the run's own".
-///
-/// `preferred` is the user's own default for this kind of stage (the Lines
-/// screen's "Default models"); it wins when it is on offer and can take
-/// tools. Otherwise each station has its tier: Triage the cheapest, and every
-/// stage that writes or judges code -- Reproduce, Design, Build, Integrate,
-/// Agent review -- the strongest on offer (Opus first). A run on the mock
-/// stays on the mock, so an offline rehearsal never reaches for a real model.
+/// A saved model is usable by an agent only while it still takes tools.
+fn available<'a>(catalogue: &ModelCatalogue, id: Option<&'a str>) -> Option<&'a str> {
+    id.map(str::trim)
+        .filter(|id| catalogue.option(id).is_some_and(|o| o.can_act))
+}
+
+/// A new run starts on the user's default, not a later stage's override.
+/// An offline catalogue (including a pinned mock) stays offline.
+pub(crate) fn run_choice(
+    catalogue: &ModelCatalogue,
+    prefs: &crate::profile::Settings,
+) -> ModelChoice {
+    if catalogue.default_id == FALLBACK_ID {
+        return ModelChoice::new(FALLBACK_ID, None);
+    }
+    let model = available(catalogue, prefs.model.as_deref())
+        .or_else(|| available(catalogue, Some(&catalogue.default_id)))
+        .or_else(|| {
+            catalogue
+                .options
+                .iter()
+                .find(|o| o.can_act)
+                .map(|o| o.id.as_str())
+        })
+        .unwrap_or(FALLBACK_ID);
+    let effort = prefs.effort.as_deref().and_then(ModelEffort::from_wire);
+    catalogue.resolve(Some(&ModelChoice::new(model, effort)))
+}
+
+/// Resolve overrides independently for model and effort. A stale model must
+/// not hide a usable lower-priority preference. Intake alone has a source.
+pub(crate) fn stage_choice(
+    catalogue: &ModelCatalogue,
+    prefs: &crate::profile::Settings,
+    stage: &Stage,
+    source: Option<&str>,
+) -> ModelChoice {
+    let run = run_choice(catalogue, prefs);
+    let station = prefs.stage_model(stage.kind);
+    let preferred = [
+        source,
+        stage.model.as_deref(),
+        station,
+        prefs.model.as_deref(),
+    ]
+    .into_iter()
+    .find_map(|id| available(catalogue, id));
+    let model =
+        stage_model_id(&catalogue.options, stage.kind, &run.model, preferred).unwrap_or(run.model);
+    let effort = stage
+        .effort
+        .or_else(|| prefs.stage_effort(stage.kind))
+        .or_else(|| prefs.effort.as_deref().and_then(ModelEffort::from_wire));
+    catalogue.resolve(Some(&ModelChoice::new(model, effort)))
+}
+
+/// Use the first valid preference, then the automatic tier: inexpensive for
+/// Triage, strongest for coding and review. `None` keeps the run's model.
 pub fn stage_model_id(
     options: &[kingdom_core::ModelOption],
     kind: kingdom_core::StageKind,
@@ -189,7 +249,7 @@ fn worse_of(a: CredentialState, b: CredentialState) -> CredentialState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use kingdom_core::ModelOption;
 
@@ -346,7 +406,79 @@ mod tests {
         );
     }
 
-    fn option(id: &str, recommended: bool) -> ModelOption {
+    #[test]
+    fn model_and_effort_inherit_independently_and_skip_unusable_models() {
+        use kingdom_core::{
+            ModelEffort::{High, Low},
+            StageKind,
+        };
+        let mut astra = option("astra", false);
+        astra.efforts = vec![High, Low];
+        let mut text = option("text", false);
+        text.can_act = false;
+        let mut catalogue = ModelCatalogue {
+            options: vec![
+                astra,
+                option("opus", true),
+                option("haiku", false),
+                text,
+                option("mock", false),
+            ],
+            default_id: "opus".into(),
+            credential: CredentialState::Ready,
+            detail: String::new(),
+        };
+        let mut settings = crate::profile::Settings {
+            model: Some("astra".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        let mut stage = Stage::of(StageKind::Build);
+        let pick =
+            |s: &crate::profile::Settings, stage: &Stage| stage_choice(&catalogue, s, stage, None);
+        assert_eq!(
+            run_choice(&catalogue, &settings),
+            ModelChoice::new("astra", Some(High))
+        );
+        for kind in crate::factory_api::MODEL_STAGE_KINDS {
+            assert_eq!(
+                pick(&settings, &Stage::of(kind)),
+                ModelChoice::new("astra", Some(High))
+            );
+        }
+        settings.stage_efforts.insert("build".into(), "low".into());
+        assert_eq!(
+            pick(&settings, &stage),
+            ModelChoice::new("astra", Some(Low))
+        );
+        settings.stage_models.insert("build".into(), "opus".into());
+        assert_eq!(pick(&settings, &stage), ModelChoice::new("opus", None));
+        stage.model = Some("astra".into());
+        stage.effort = Some(High);
+        assert_eq!(
+            pick(&settings, &stage),
+            ModelChoice::new("astra", Some(High))
+        );
+        stage.model = Some("retired".into());
+        assert_eq!(pick(&settings, &stage).model, "opus");
+        settings.stage_models.insert("build".into(), "text".into());
+        assert_eq!(pick(&settings, &stage).model, "astra");
+        settings.model = Some("text".into());
+        assert_eq!(pick(&settings, &stage).model, "opus");
+        settings.model = None;
+        assert_eq!(
+            pick(&settings, &Stage::of(StageKind::Triage)).model,
+            "haiku"
+        );
+        catalogue.default_id = "mock".into();
+        stage.model = Some("opus".into());
+        assert_eq!(
+            stage_choice(&catalogue, &settings, &stage, None).model,
+            "mock"
+        );
+    }
+
+    pub(crate) fn option(id: &str, recommended: bool) -> ModelOption {
         ModelOption {
             id: id.to_string(),
             label: id.to_string(),

@@ -2744,7 +2744,7 @@ pub struct Preferences {
 impl Preferences {
     /// Whether nothing has been recorded yet.
     pub fn is_empty(&self) -> bool {
-        self.model.is_none() && self.isolation.is_none()
+        self.model.is_none() && self.effort.is_none() && self.isolation.is_none()
     }
 }
 
@@ -2755,7 +2755,9 @@ pub async fn load_preferences() -> Result<Preferences, ServerFnError> {
 }
 
 /// Records the King's standing choices in `settings.json`.
-#[server(SavePreferences, "/api")]
+/// JSON keeps the all-`None` preference object when resetting to Recommended;
+/// form encoding would omit the entire argument.
+#[server(name = SavePreferences, prefix = "/api", input = leptos::server_fn::codec::Json)]
 pub async fn save_preferences(preferences: Preferences) -> Result<(), ServerFnError> {
     crate::profile::remember_preferences(&preferences)
         .map_err(|e| ServerFnError::new(format!("could not remember your choices: {e}")))
