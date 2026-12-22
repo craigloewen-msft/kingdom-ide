@@ -16,7 +16,7 @@ use super::{engine, lines};
 use crate::api::lock;
 use crate::github;
 use crate::llm::{Brief, Budget, CityBrief, Reply, SystemPrompt};
-use kingdom_core::intake::{decide, Decision};
+use kingdom_core::intake::{decide, Decision, DispatchReceipt, Estimate, IntakeAction};
 use kingdom_core::risk::{assess, RiskSignals};
 use kingdom_core::{
     CityId, External, IntakeOverview, ModelChoice, Pipeline, Request, RequestId, RequestState,
@@ -81,7 +81,7 @@ pub fn save(root: &Path, request: &Request) -> std::io::Result<()> {
 }
 
 /// Every request recorded for the factory at `root`, oldest first.
-pub fn load(root: &Path) -> Vec<Request> {
+pub fn load(root: &Path, items: &[WorkItem]) -> Vec<Request> {
     let Ok(entries) = std::fs::read_dir(requests_dir(root)) else {
         return Vec::new();
     };
@@ -92,7 +92,18 @@ pub fn load(root: &Path) -> Vec<Request> {
         .filter_map(|p| {
             let text = std::fs::read_to_string(&p).ok()?;
             match serde_json::from_str::<Request>(&text) {
-                Ok(r) => Some(r),
+                Ok(mut r) => {
+                    // Older failed assessments had no suggestion to review.
+                    if r.triage.is_none()
+                        && matches!(
+                            r.state,
+                            RequestState::NeedsYou { .. } | RequestState::Duplicate { .. }
+                        )
+                    {
+                        r.triage = Some(fallback(&r, &lines::all().0));
+                    }
+                    Some(r)
+                }
                 Err(e) => {
                     leptos::logging::warn!("skipping unreadable request {}: {e}", p.display());
                     None
@@ -100,6 +111,26 @@ pub fn load(root: &Path) -> Vec<Request> {
             }
         })
         .collect();
+    // An order can outlive a failed request write. Repair before the engine
+    // sees a stale Ready request, even if its file is still unwritable.
+    let receipts: HashMap<_, _> = items
+        .iter()
+        .filter_map(|item| {
+            let receipt = item.dispatch_receipt.as_deref()?;
+            Some((item.from_request.as_ref()?, (item, receipt)))
+        })
+        .collect();
+    for r in &mut requests {
+        let Some(&(item, receipt)) = receipts.get(&r.id) else {
+            continue;
+        };
+        if (r.state.is_open() || matches!(r.state, RequestState::Duplicate { .. }))
+            && r.decisions.len() == receipt.revision
+            && r.project == item.project
+        {
+            record_dispatch(root, r, item, receipt);
+        }
+    }
     requests.sort_by_key(Request::number);
     requests
 }
@@ -109,7 +140,10 @@ fn next_number(requests: &[Request]) -> u64 {
 }
 
 /// Changes one request under the lock, saves it, and returns it.
-fn change(id: &RequestId, f: impl FnOnce(&mut Request)) -> Result<Request, String> {
+fn change(
+    id: &RequestId,
+    f: impl FnOnce(&mut Request) -> Result<(), String>,
+) -> Result<Request, String> {
     let mut k = lock().map_err(|e| e.to_string())?;
     let root = PathBuf::from(&k.root);
     let request = k
@@ -117,10 +151,11 @@ fn change(id: &RequestId, f: impl FnOnce(&mut Request)) -> Result<Request, Strin
         .iter_mut()
         .find(|r| &r.id == id)
         .ok_or_else(|| format!("{} is not in this factory.", id.as_str()))?;
-    f(request);
-    request.updated_at = Timestamp::now();
-    let saved = request.clone();
+    let mut saved = request.clone();
+    f(&mut saved)?;
+    saved.updated_at = Timestamp::now();
     save(&root, &saved).map_err(|e| format!("Could not record {}: {e}", id.as_str()))?;
+    *request = saved.clone();
     Ok(saved)
 }
 
@@ -273,6 +308,7 @@ pub fn receive(arrival: Arrival) -> Result<Option<Request>, String> {
             since: arrival.since,
             state: RequestState::Triaging,
             triage: None,
+            decisions: Vec::new(),
             confirmed: false,
             not_duplicate_of: Vec::new(),
             trouble: None,
@@ -379,7 +415,7 @@ pub async fn review_pull_request(project: &CityId, number: u64) -> Result<WorkIt
         since,
     })?
     .ok_or("That pull request is already taken in; see Intake.")?;
-    confirm(&received.id, Some("pr-review")).inspect(|_| engine::nudge())
+    dispatch(&received.id, Dispatch::DirectReview)
 }
 
 /// `key`, or -- when `taken` says it is already recorded -- the first free
@@ -544,6 +580,7 @@ pub async fn fix_line(project: &CityId, pr: &External, title: &str, findings: &s
         since: None,
         state: RequestState::Triaging,
         triage: None,
+        decisions: Vec::new(),
         confirmed: true,
         trouble: None,
         received_at: None,
@@ -597,11 +634,15 @@ pub fn tick() {
 
     for (id, typed) in ready {
         if on || typed {
-            if let Err(e) = dispatch(&id, None) {
+            if let Err(e) = dispatch(&id, Dispatch::Automatic) {
                 let _ = change(&id, |r| {
+                    if r.state != RequestState::Ready {
+                        return Err(e);
+                    }
                     r.state = RequestState::NeedsYou {
                         why: format!("It could not go onto its line: {e}"),
                     };
+                    Ok(())
                 });
             }
         }
@@ -899,7 +940,7 @@ fn decline_waiting(project: &CityId, base: &str, reason: &str) -> Result<(), Str
             .collect()
     };
     for id in waiting {
-        decline(&id, reason)?;
+        close(&id, reason, None)?;
     }
     Ok(())
 }
@@ -1081,23 +1122,66 @@ pub(crate) fn latest_mark(
 /// that cannot be done leaves the request with the user, saying why.
 pub async fn triage(id: &RequestId) {
     let outcome = assess_request(id).await;
-    let _ = match outcome {
-        Ok((report, decision)) => change(id, |r| {
-            r.trouble = None;
-            r.state = match decision {
-                Decision::Dispatch => RequestState::Ready,
-                Decision::Duplicate { of } => RequestState::Duplicate { of },
-                Decision::NeedsYou { why } => RequestState::NeedsYou { why },
-            };
-            r.triage = Some(report);
-        }),
-        Err(e) => change(id, |r| {
-            r.trouble = Some(e.clone());
-            r.state = RequestState::NeedsYou {
-                why: format!("Triage could not read it: {e}"),
-            };
-        }),
+    let _ = change(id, |r| {
+        // A direct review or background reconciliation can finish first.
+        if r.state != RequestState::Triaging {
+            return Err("No longer triaging.".into());
+        }
+        let (report, decision) = match outcome {
+            Ok(result) => result,
+            Err(e) => {
+                r.trouble = Some(e);
+                (
+                    fallback(r, &lines::all().0),
+                    Decision::NeedsYou {
+                        why: "Triage failed. Review the provisional estimates before dispatch."
+                            .into(),
+                    },
+                )
+            }
+        };
+        r.state = match decision {
+            Decision::Dispatch => RequestState::Ready,
+            Decision::Duplicate { of } => RequestState::Duplicate { of },
+            Decision::NeedsYou { why } => RequestState::NeedsYou { why },
+        };
+        r.triage = Some(report);
+        Ok(())
+    });
+}
+
+fn fallback(request: &Request, lines: &[Pipeline]) -> TriageReport {
+    let default = match request.kind {
+        SourceKind::PullRequests | SourceKind::ReviewRequests => "pr-review",
+        _ => DEFAULT_LINE,
     };
+    let eligible = |id: &str| lines.iter().find(|l| l.id == id && request.can_use(l));
+    let line = request
+        .line_hint
+        .as_deref()
+        .and_then(eligible)
+        .or_else(|| eligible(default))
+        .or_else(|| lines.iter().find(|l| request.can_use(l)));
+    let size = Size::M;
+    let risk = assess(&RiskSignals {
+        size,
+        untrusted_work: request.trust == Trust::Untrusted && line.is_some_and(Pipeline::builds),
+        ..Default::default()
+    })
+    .risk;
+    TriageReport {
+        kind: "request".into(),
+        size,
+        risk,
+        confidence: 0.0,
+        duplicates: vec![],
+        line: line.map(|l| l.id.clone()).unwrap_or_default(),
+        priority: 3,
+        rationale: "Provisional: standard size and route, with risk based on size and source."
+            .into(),
+        reply: None,
+        model: "fallback".into(),
+    }
 }
 
 async fn assess_request(id: &RequestId) -> Result<(TriageReport, Decision), String> {
@@ -1136,7 +1220,7 @@ async fn assess_request(id: &RequestId) -> Result<(TriageReport, Decision), Stri
         )
     };
     let (lines, _) = lines::all();
-    let take = |id: &str| lines.iter().find(|l| l.id == id);
+    let take = |id: &str| lines.iter().find(|l| l.id == id && request.can_use(l));
 
     // A review request is exactly what it says; there is nothing to guess.
     let mut report = if matches!(
@@ -1171,6 +1255,12 @@ async fn assess_request(id: &RequestId) -> Result<(TriageReport, Decision), Stri
     report
         .duplicates
         .retain(|d| candidates.iter().any(|(id, _)| id == d));
+    if take(&report.line).is_none() {
+        let why = format!("The suggested line '{}' is unavailable for this request. Review the provisional route.", report.line);
+        report.line = fallback(&request, &lines).line;
+        report.model = "fallback".into();
+        return Ok((report, Decision::NeedsYou { why }));
+    }
     let decision = decide(
         &report,
         take(&report.line),
@@ -1281,54 +1371,72 @@ async fn ask_model(
 
 // --------------------------------------------------------------- decisions --
 
-/// Puts a request onto a line: `line` if given, else the one triage chose.
-/// Called by the tick for a cleared request, and by the user, whose press is
-/// the confirmation an untrusted request needs.
-pub fn dispatch(id: &RequestId, line: Option<&str>) -> Result<WorkItem, String> {
-    let (request, _root) = {
-        let k = lock().map_err(|e| e.to_string())?;
-        let request = k
-            .request(id)
-            .cloned()
-            .ok_or_else(|| format!("{} is not in this factory.", id.as_str()))?;
-        let city = k
-            .city(&request.project)
-            .ok_or("Its project is no longer in this factory.")?;
-        (request, Path::new(&k.root).join(&city.path))
-    };
-    let overruled = match &request.state {
-        RequestState::Duplicate { of } => Some(of.clone()),
-        _ => None,
-    };
-    if !request.state.is_open() && overruled.is_none() {
-        return Err(format!(
-            "{} is already {}.",
-            id.as_str(),
-            request.state.label().to_lowercase()
-        ));
-    }
-    let line_id = line
-        .map(str::to_string)
-        .or_else(|| request.triage.as_ref().map(|t| t.line.clone()))
-        .or_else(|| request.line_hint.clone())
-        .unwrap_or_else(|| DEFAULT_LINE.to_string());
-    let line = lines::find(&line_id)?;
-    let is_pull = request
-        .external
-        .as_ref()
-        .is_some_and(|e| e.key.starts_with("pr:"));
-    if line.needs_pull_request() && !is_pull {
-        return Err(format!(
-            "The {} line works on a pull request, and this request is not one.",
-            line.name
-        ));
-    }
+enum Dispatch {
+    Automatic,
+    DirectReview,
+    Manual { revision: usize, estimate: Estimate },
+}
 
-    let (size, triage_risk) = request
-        .triage
-        .as_ref()
-        .map(|t| (t.size, t.risk))
-        .unwrap_or_default();
+pub fn confirm(id: &RequestId, revision: usize, estimate: Estimate) -> Result<WorkItem, String> {
+    dispatch(id, Dispatch::Manual { revision, estimate })
+}
+
+/// Validate and record under one lock so a tick and a click cannot both win.
+fn dispatch(id: &RequestId, mode: Dispatch) -> Result<WorkItem, String> {
+    let mut k = lock().map_err(|e| e.to_string())?;
+    let index = k
+        .requests
+        .iter()
+        .position(|r| &r.id == id)
+        .ok_or("Request not found.")?;
+    let mut request = k.requests[index].clone();
+    let overruled = matches!(request.state, RequestState::Duplicate { .. });
+    let decision = match mode {
+        Dispatch::Automatic if request.state == RequestState::Ready => {
+            Some(request.decision(IntakeAction::AutoDispatch))
+        }
+        // The PR screen explicitly requests a review, not acceptance of an estimate.
+        Dispatch::DirectReview
+            if matches!(request.state, RequestState::Triaging | RequestState::Ready) =>
+        {
+            None
+        }
+        Dispatch::Manual { revision, estimate }
+            if revision == request.decisions.len()
+                && (matches!(
+                    request.state,
+                    RequestState::Ready | RequestState::NeedsYou { .. }
+                ) || overruled)
+                && request.triage.is_some() =>
+        {
+            let mut decision = request.decision(if overruled {
+                IntakeAction::DispatchAnyway
+            } else {
+                IntakeAction::Dispatch
+            });
+            decision.submitted = Some(estimate);
+            Some(decision)
+        }
+        _ => return Err("This request changed. Review it again before dispatching.".into()),
+    };
+    let estimate = match &decision {
+        Some(d) => d
+            .submitted
+            .clone()
+            .or_else(|| d.suggested.clone())
+            .ok_or("Triage is incomplete.")?,
+        None => Estimate {
+            size: Size::M,
+            risk: Default::default(),
+            line: "pr-review".into(),
+        },
+    };
+    let line = lines::find(&estimate.line)?;
+    if !request.can_use(&line) {
+        return Err(format!("This request cannot use the {} line.", line.name));
+    }
+    let size = estimate.size;
+    let triage_risk = estimate.risk;
     let untrusted_work = request.trust == Trust::Untrusted && line.builds();
     let assessed = assess(&RiskSignals {
         size,
@@ -1337,17 +1445,28 @@ pub fn dispatch(id: &RequestId, line: Option<&str>) -> Result<WorkItem, String> 
     });
     let mut reasons = assessed.reasons;
     if triage_risk > assessed.risk {
-        reasons.insert(0, format!("Triage judged it {} risk.", triage_risk.label()));
+        reasons.insert(
+            0,
+            format!("Estimated at dispatch: {} risk.", triage_risk.label()),
+        );
     }
     let risk = triage_risk.max(assessed.risk);
 
     let text = request.as_brief();
-    let item = engine::create_with(&request.project, &text, line, |item| {
+    let item = engine::create_locked(&mut k, &request.project, &text, line, |item| {
         item.title = request.title.clone();
         item.size = size;
         item.risk = risk;
         item.risk_reasons = reasons;
         item.from_request = Some(request.id.clone());
+        item.dispatch_receipt = Some(Box::new(DispatchReceipt {
+            revision: request.decisions.len(),
+            decision: decision.map(|mut d| {
+                d.applied = Some(Estimate { risk, ..estimate });
+                d.item = Some(item.id.clone());
+                d
+            }),
+        }));
         item.external = request.external.clone();
         item.fixes = request.fixes.clone();
         item.since = request.since.clone();
@@ -1357,23 +1476,45 @@ pub fn dispatch(id: &RequestId, line: Option<&str>) -> Result<WorkItem, String> 
             item.isolation = Some(kingdom_core::Isolation::Sealed);
         }
     })?;
-    let item_id = item.id.clone();
-    change(id, |r| {
-        // Dispatching a duplicate is the user overruling triage.
-        if let Some(of) = overruled {
-            if !r.not_duplicate_of.contains(&of) {
-                r.not_duplicate_of.push(of);
-            }
-        }
-        r.state = RequestState::Dispatched { item: item_id }
-    })?;
+    record_dispatch(
+        Path::new(&k.root),
+        &mut request,
+        &item,
+        item.dispatch_receipt
+            .as_deref()
+            .expect("set at order creation"),
+    );
+    k.requests[index] = request;
+    engine::nudge();
     Ok(item)
 }
 
-/// The user's dispatch: his press is the confirmation.
-pub fn confirm(id: &RequestId, line: Option<&str>) -> Result<WorkItem, String> {
-    change(id, |r| r.confirmed = true)?;
-    dispatch(id, line)
+fn record_dispatch(root: &Path, request: &mut Request, item: &WorkItem, receipt: &DispatchReceipt) {
+    if let RequestState::Duplicate { of } = &request.state {
+        if !request.not_duplicate_of.contains(of) {
+            request.not_duplicate_of.push(of.clone());
+        }
+    }
+    request.confirmed |= !matches!(
+        receipt.decision.as_ref().map(|d| d.action),
+        Some(IntakeAction::AutoDispatch)
+    );
+    if let Some(d) = &receipt.decision {
+        request.decisions.push(d.clone());
+    }
+    request.state = RequestState::Dispatched {
+        item: item.id.clone(),
+    };
+    request.updated_at = item.created_at;
+    // The order and its receipt are already durable. Don't report a failed
+    // dispatch to the caller or invite another attempt.
+    if let Err(e) = save(root, request) {
+        leptos::logging::warn!(
+            "Could not save dispatch of {} to {}: {e}; will recover on open",
+            request.id,
+            item.id
+        );
+    }
 }
 
 /// What a pull request or issue set aside as seen is closed with.
@@ -1444,18 +1585,29 @@ pub async fn set_aside(id: &RequestId) -> Result<Request, String> {
             note: SEEN_NOTE.into(),
         },
     )?;
-    decline(id, "Seen, no action.")
+    close(id, "Seen, no action.", Some(IntakeAction::Seen))
 }
 
 pub fn decline(id: &RequestId, reason: &str) -> Result<Request, String> {
+    close(id, reason, Some(IntakeAction::Decline))
+}
+
+fn close(id: &RequestId, reason: &str, action: Option<IntakeAction>) -> Result<Request, String> {
     let reason = reason.trim();
     if reason.is_empty() {
         return Err("Say why it is declined, for the record.".into());
     }
     change(id, |r| {
+        if !r.state.is_open() && !matches!(r.state, RequestState::Duplicate { .. }) {
+            return Err("No longer waiting in intake.".into());
+        }
+        if let Some(action) = action {
+            r.decisions.push(r.decision(action));
+        }
         r.state = RequestState::Declined {
             reason: reason.to_string(),
-        }
+        };
+        Ok(())
     })
 }
 
@@ -1518,11 +1670,17 @@ pub async fn restart(id: &RequestId) -> Result<Request, String> {
             )?;
         }
     }
+    let previous = r.state;
     let r = change(id, |r| {
+        if r.state != previous {
+            return Err("This request changed.".into());
+        }
+        r.decisions.push(r.decision(IntakeAction::Restart));
         r.state = RequestState::Triaging;
         r.triage = None;
         r.trouble = None;
         r.confirmed = false;
+        Ok(())
     })?;
     engine::nudge();
     Ok(r)
@@ -1549,12 +1707,12 @@ pub(crate) fn claimed_repeats(r: &Request) -> Vec<String> {
 /// The user says a request triage held as a repeat is not one: it is
 /// triaged again on its own, and never named a repeat of that one again.
 pub fn overrule_duplicate(id: &RequestId) -> Result<Request, String> {
-    let r = request(id).ok_or_else(|| format!("{} is not in this factory.", id.as_str()))?;
-    let repeats = claimed_repeats(&r);
-    if repeats.is_empty() {
-        return Err(format!("{} is not held as a repeat.", id.as_str()));
-    }
     let r = change(id, |r| {
+        let repeats = claimed_repeats(r);
+        if repeats.is_empty() {
+            return Err(format!("{} is not held as a repeat.", id.as_str()));
+        }
+        r.decisions.push(r.decision(IntakeAction::NotDuplicate));
         for of in &repeats {
             if !r.not_duplicate_of.contains(of) {
                 r.not_duplicate_of.push(of.clone());
@@ -1563,6 +1721,7 @@ pub fn overrule_duplicate(id: &RequestId) -> Result<Request, String> {
         r.state = RequestState::Triaging;
         r.triage = None;
         r.trouble = None;
+        Ok(())
     })?;
     engine::nudge();
     Ok(r)
@@ -1571,9 +1730,17 @@ pub fn overrule_duplicate(id: &RequestId) -> Result<Request, String> {
 /// Sends a request back through triage.
 pub fn retriage(id: &RequestId) -> Result<Request, String> {
     let r = change(id, |r| {
+        if !matches!(
+            r.state,
+            RequestState::NeedsYou { .. } | RequestState::Ready | RequestState::Duplicate { .. }
+        ) {
+            return Err("No longer awaiting a decision.".into());
+        }
+        r.decisions.push(r.decision(IntakeAction::Retriage));
         r.state = RequestState::Triaging;
         r.triage = None;
         r.trouble = None;
+        Ok(())
     })?;
     engine::nudge();
     Ok(r)
@@ -1787,6 +1954,30 @@ mod pr_tests {
         assert!(items[0].reviewed.is_none());
         let (_, local) = Local::of(&items, &p, base).unwrap();
         assert_eq!(reconcile(&moved, Some(&local)), None);
+    }
+
+    #[test]
+    fn provisional_estimates_use_compatible_hints_and_source_risk() {
+        use kingdom_core::{Request, Risk, Size};
+        let mut r: Request = serde_json::from_value(serde_json::json!({
+            "id":"RQ-1", "project":"p", "source":"issues", "kind":"github-issues",
+            "title":"Broken link", "body":"", "trust":"untrusted", "state":"Triaging",
+            "line_hint":"change"
+        }))
+        .unwrap();
+        let lines = Pipeline::built_ins();
+        let report = super::fallback(&r, &lines);
+        assert_eq!((report.size, report.risk), (Size::M, Risk::High));
+        assert_eq!(report.line, "change");
+        assert!(matches!(
+            kingdom_core::intake::decide(&report, Some(&Pipeline::change()), r.trust, false),
+            kingdom_core::intake::Decision::NeedsYou { .. }
+        ));
+        r.line_hint = Some("pr-review".into());
+        assert_eq!(super::fallback(&r, &lines).line, "bug-fix");
+        assert!(super::fallback(&r, &[Pipeline::pr_review()])
+            .line
+            .is_empty());
     }
 
     #[test]

@@ -15,6 +15,11 @@
 .request-detail h2 { margin: 0; flex: 1; }
 .request-detail h3 { margin: 14px 0 4px; }
 .request-detail .actions { margin-top: 12px; gap: 6px; }
+.request-detail .estimate-fields { margin-top: 14px; align-items: flex-end; gap: 10px; }
+.request-detail .estimate-fields label { display: grid; gap: 4px; font-size: 12px; max-width: 100%; }
+.request-detail .estimate-fields label.edited { color: var(--blue); }
+.request-detail .estimate-fields label.edited select { border-color: currentColor; }
+.request-detail .estimate-fields select { min-width: 98px; max-width: 100%; }
 .request-detail .request-body {
   white-space: pre-wrap; max-height: 220px; overflow: auto;
   background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px; font-size: 12px;

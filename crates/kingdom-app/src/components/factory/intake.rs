@@ -7,7 +7,10 @@
 use super::badges::{rail_clock, since};
 use super::project_href;
 use crate::app::KingdomState;
-use kingdom_core::{IntakeOverview, Request, RequestId, RequestState, Risk, SourceKind, Trust};
+use kingdom_core::intake::Estimate;
+use kingdom_core::{
+    IntakeOverview, Request, RequestId, RequestState, Risk, Size, SourceKind, Trust,
+};
 use leptos::prelude::*;
 use leptos_router::hooks::{use_navigate, use_query_map};
 
@@ -186,6 +189,14 @@ pub fn IntakePage() -> impl IntoView {
         mine.with(|all| chosen.and_then(|c| all.iter().find(|r| r.id == c).cloned()))
     });
 
+    // The table can rerender as other requests arrive. Only a change to
+    // the selected request should discard its unsubmitted edits.
+    let draft = RwSignal::new(None::<Estimate>);
+    Effect::new(move |_| {
+        current.track();
+        draft.set(None);
+    });
+
     let switch = Action::new(move |on: &bool| {
         let on = *on;
         async move {
@@ -242,7 +253,7 @@ pub fn IntakePage() -> impl IntoView {
                     move || {
                         sel().then(|| {
                             current.get().map(|r| view! {
-                                <tr class="request-detail-row"><td colspan="5"><RequestDetail request=r/></td></tr>
+                                <tr class="request-detail-row"><td colspan="5"><RequestDetail request=r draft=draft/></td></tr>
                             })
                         })
                     }
@@ -560,31 +571,29 @@ fn Sources(overview: IntakeOverview) -> impl IntoView {
 }
 
 #[component]
-fn RequestDetail(request: Request) -> impl IntoView {
+fn RequestDetail(request: Request, draft: RwSignal<Option<Estimate>>) -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let id = request.id.as_str().to_string();
     let project = request.project.clone();
-    let (line, set_line) = signal(
-        request
-            .triage
-            .as_ref()
-            .map(|t| t.line.clone())
-            .or_else(|| request.line_hint.clone())
-            .unwrap_or_default(),
-    );
+    let revision = request.decisions.len();
+    let original = StoredValue::new(request.triage.as_ref().map(|t| t.estimate()));
+    let selected = Memo::new(move |_| draft.get().or_else(|| original.get_value()));
+    let changed = move || selected.get() != original.get_value();
     let (reason, set_reason) = signal(String::new());
     let (declining, set_declining) = signal(false);
 
     let lines = LocalResource::new({
-        let project = project.clone();
+        let request = request.clone();
         move || {
             let project = project.to_string();
+            let request = request.clone();
             async move {
                 crate::factory_api::list_lines(project)
                     .await
                     .unwrap_or_default()
                     .into_iter()
-                    .map(|l| (l.id, l.name))
+                    .filter(|l| request.can_use(l))
+                    .map(|l| (l.builds(), l.id, l.name))
                     .collect::<Vec<_>>()
             }
         }
@@ -592,11 +601,16 @@ fn RequestDetail(request: Request) -> impl IntoView {
 
     let act = Action::new(move |(what, id, arg): &(&'static str, String, String)| {
         let (what, id, arg) = (*what, id.clone(), arg.clone());
+        let estimate = selected.get_untracked();
         async move {
             let done = match what {
-                "dispatch" => crate::factory_api::dispatch_request(id, Some(arg))
-                    .await
-                    .map(|_| ()),
+                "dispatch" => crate::factory_api::dispatch_request(
+                    id,
+                    revision,
+                    estimate.expect("dispatch requires estimates"),
+                )
+                .await
+                .map(|_| ()),
                 "decline" => crate::factory_api::decline_request(id, arg)
                     .await
                     .map(|_| ()),
@@ -727,37 +741,87 @@ fn RequestDetail(request: Request) -> impl IntoView {
                         </dl>
                     }
                 })}
+            {request.decisions.last().and_then(|d| d.applied.as_ref()).map(|applied| view! {
+                <div class="callout small">
+                    {format!("Dispatched: {} risk · size {} · {}", applied.risk.label(), applied.size.label(), applied.line)}
+                </div>
+            })}
             <Show when=move || open>
+                <div class="estimate-fields row wrap">
+                    <label class:edited=move || selected.get().map(|e| e.risk) != original.get_value().map(|e| e.risk)>
+                        "Risk"
+                        <select class="input" prop:value=move || selected.get().map(|e| e.risk.label()).unwrap_or_default() on:change=move |ev| {
+                            if let Some(mut e) = selected.get_untracked() {
+                                e.risk = match event_target_value(&ev).as_str() {
+                                    "HIGH" => Risk::High, "MED" => Risk::Medium, _ => Risk::Low,
+                                };
+                                draft.set(Some(e));
+                            }
+                        }>
+                            {[(Risk::Low,"Low"), (Risk::Medium,"Medium"), (Risk::High,"High")].into_iter().map(|(risk, name)| view! {
+                                <option value=risk.label() selected=original.get_value().is_some_and(|e| e.risk == risk)>{name}</option>
+                            }).collect_view()}
+                        </select>
+                    </label>
+                    <label class:edited=move || selected.get().map(|e| e.size) != original.get_value().map(|e| e.size)>
+                        "T-shirt size"
+                        <select class="input" prop:value=move || selected.get().map(|e| e.size.label()).unwrap_or_default() on:change=move |ev| {
+                            if let Some(mut e) = selected.get_untracked() {
+                                e.size = match event_target_value(&ev).as_str() {
+                                    "S" => Size::S, "L" => Size::L, "XL" => Size::XL, _ => Size::M,
+                                };
+                                draft.set(Some(e));
+                            }
+                        }>
+                            {[Size::S, Size::M, Size::L, Size::XL].into_iter().map(|size| view! {
+                                <option value=size.label() selected=original.get_value().is_some_and(|e| e.size == size)>{size.label()}</option>
+                            }).collect_view()}
+                        </select>
+                    </label>
+                    <Suspense fallback=|| view! { <span class="muted">"Loading lines…"</span> }>
+                        {move || lines.get().map(|ls| {
+                            view! {
+                                <label class:edited=move || selected.get().map(|e| e.line) != original.get_value().map(|e| e.line)>
+                                    "Production line"
+                                    <select class="input" prop:value=move || selected.get().map(|e| e.line).unwrap_or_default() on:change=move |ev| {
+                                        if let Some(mut e) = selected.get_untracked() {
+                                            e.line = event_target_value(&ev);
+                                            draft.set(Some(e));
+                                        }
+                                    }>
+                                        <option value="" disabled>"Choose a line"</option>
+                                        {ls.into_iter().map(|(_, id, name)| view! {
+                                            <option value=id.clone() selected=selected.get_untracked().is_some_and(|e| e.line == id)>{name}</option>
+                                        }).collect_view()}
+                                    </select>
+                                </label>
+                            }
+                        })}
+                    </Suspense>
+                    <button class="btn ghost" disabled=move || !changed() on:click=move |_| draft.set(None)>
+                        "Reset to suggestion"
+                    </button>
+                </div>
+                {move || {
+                    let e = selected.get()?;
+                    let ls = lines.get()?;
+                    let Some((builds, _, _)) = ls.iter().find(|(_, id, _)| id == &e.line) else {
+                        return Some(view! { <div class="callout red small">"Select an available line before dispatching."</div> }.into_any());
+                    };
+                    let rule = kingdom_core::risk::assess(&kingdom_core::risk::RiskSignals {
+                        size: e.size, untrusted_work: *builds && untrusted, ..Default::default()
+                    });
+                    (rule.risk > e.risk).then(|| view! {
+                        <div class="callout small">{format!("Dispatch will raise risk to {}: {}.", rule.risk.label(), rule.reasons.join(", "))}</div>
+                    }.into_any())
+                }}
                 <div class="row wrap actions">
-                    <select
-                        class="input"
-                        prop:value=move || line.get()
-                        on:change=move |ev| set_line.set(event_target_value(&ev))
-                    >
-                        <Suspense>
-                            {move || {
-                                lines
-                                    .get()
-                                    .map(|ls| {
-                                        ls.into_iter()
-                                            .map(|(lid, name)| {
-                                                let selected = {
-                                                    let lid = lid.clone();
-                                                    move || line.get() == lid
-                                                };
-                                                view! { <option value=lid selected=selected>{name}</option> }
-                                            })
-                                            .collect_view()
-                                    })
-                            }}
-                        </Suspense>
-                    </select>
                     <button
                         class="btn primary"
-                        disabled=move || act.pending().get()
+                        disabled=move || act.pending().get() || !selected.get().is_some_and(|e| lines.get().is_some_and(|ls| ls.iter().any(|(_, id, _)| *id == e.line)))
                         title="Put it on this line. For an untrusted request this is your confirmation."
                         on:click=move |_| {
-                            act.dispatch(("dispatch", id.get_value(), line.get_untracked()));
+                            act.dispatch(("dispatch", id.get_value(), String::new()));
                         }
                     >
                         {if held_as_repeat { "Dispatch anyway" } else { "Dispatch" }}
@@ -809,7 +873,7 @@ fn RequestDetail(request: Request) -> impl IntoView {
                         />
                         <button
                             class="btn danger"
-                            disabled=move || reason.with(|r| r.trim().is_empty())
+                            disabled=move || act.pending().get() || reason.with(|r| r.trim().is_empty())
                             on:click=move |_| {
                             act.dispatch(("decline", id.get_value(), reason.get_untracked()));
                         }
@@ -965,6 +1029,7 @@ mod tests {
             since: None,
             state,
             triage: None,
+            decisions: Vec::new(),
             confirmed: false,
             not_duplicate_of: Vec::new(),
             trouble: None,

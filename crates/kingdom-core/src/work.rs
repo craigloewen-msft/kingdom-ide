@@ -683,6 +683,9 @@ pub struct WorkItem {
     /// The intake request it was dispatched from, if it came through intake.
     #[serde(default)]
     pub from_request: Option<crate::intake::RequestId>,
+    /// Recovery record for the corresponding intake update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_receipt: Option<Box<crate::intake::DispatchReceipt>>,
     /// The issue or pull request it is about, if any.
     #[serde(default)]
     pub external: Option<crate::intake::External>,
@@ -841,6 +844,7 @@ impl WorkItem {
             cost: Cost::default(),
             spend: Vec::new(),
             from_request: None,
+            dispatch_receipt: None,
             external: None,
             issue_verdict: None,
             fixes: None,

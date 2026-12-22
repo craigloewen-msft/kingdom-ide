@@ -787,32 +787,41 @@ pub fn create_with(
     line: kingdom_core::Pipeline,
     shape: impl FnOnce(&mut WorkItem),
 ) -> Result<WorkItem, String> {
+    let mut k = lock().map_err(|e| e.to_string())?;
+    let item = create_locked(&mut k, project, request, line, shape)?;
+    nudge();
+    Ok(item)
+}
+
+/// Intake holds the same lock from checking a request to recording its order.
+pub(super) fn create_locked(
+    k: &mut kingdom_core::Kingdom,
+    project: &CityId,
+    request: &str,
+    line: kingdom_core::Pipeline,
+    shape: impl FnOnce(&mut WorkItem),
+) -> Result<WorkItem, String> {
     let request = request.trim();
     if request.is_empty() {
         return Err("A request cannot be empty.".into());
     }
-    let item = {
-        let mut k = lock().map_err(|e| e.to_string())?;
-        if k.city(project).is_none() {
-            return Err("No such project in this factory.".into());
-        }
-        let root = std::path::PathBuf::from(&k.root);
-        let number = store::next_number(&k.items);
-        let at = Timestamp::now();
-        let mut item = WorkItem::new(
-            WorkItemId::new(format!("{}{number}", WorkItemId::PREFIX)),
-            project.clone(),
-            request,
-            line,
-            at,
-        );
-        shape(&mut item);
-        flow::enter(&mut item, 0, at);
-        store::save(&root, &item).map_err(|e| format!("Could not record the order: {e}"))?;
-        k.items.push(item.clone());
-        item
-    };
-    nudge();
+    if k.city(project).is_none() {
+        return Err("No such project in this factory.".into());
+    }
+    let root = std::path::PathBuf::from(&k.root);
+    let number = store::next_number(&k.items);
+    let at = Timestamp::now();
+    let mut item = WorkItem::new(
+        WorkItemId::new(format!("{}{number}", WorkItemId::PREFIX)),
+        project.clone(),
+        request,
+        line,
+        at,
+    );
+    shape(&mut item);
+    flow::enter(&mut item, 0, at);
+    store::save(&root, &item).map_err(|e| format!("Could not record the order: {e}"))?;
+    k.items.push(item.clone());
     Ok(item)
 }
 

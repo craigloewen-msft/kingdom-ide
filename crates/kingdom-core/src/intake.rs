@@ -452,6 +452,59 @@ struct RawReport {
     reply: Option<String>,
 }
 
+/// The three editable fields, independent of the evidence in the report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Estimate {
+    pub risk: Risk,
+    pub size: Size,
+    pub line: String,
+}
+
+impl TriageReport {
+    pub fn estimate(&self) -> Estimate {
+        Estimate {
+            risk: self.risk,
+            size: self.size,
+            line: self.line.clone(),
+        }
+    }
+}
+
+/// Only AutoDispatch is performed without a user decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum IntakeAction {
+    AutoDispatch,
+    Dispatch,
+    DispatchAnyway,
+    NotDuplicate,
+    Retriage,
+    Decline,
+    Seen,
+    Restart,
+}
+
+/// A completed decision. Keep the inputs even if a later retry replaces the report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntakeDecision {
+    pub at: Option<Timestamp>,
+    pub action: IntakeAction,
+    /// The model id, "rule" or "fallback".
+    pub model: Option<String>,
+    pub suggested: Option<Estimate>,
+    pub submitted: Option<Estimate>,
+    pub applied: Option<Estimate>,
+    pub item: Option<WorkItemId>,
+}
+
+/// Saved atomically with the order so a failed request write can be replayed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchReceipt {
+    /// Number of decisions before dispatch. A restart advances this revision.
+    pub revision: usize,
+    /// Direct PR reviews bypass triage and have no decision to count.
+    pub decision: Option<IntakeDecision>,
+}
+
 /// One request that might become work.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -483,6 +536,8 @@ pub struct Request {
     pub state: RequestState,
     #[serde(default)]
     pub triage: Option<TriageReport>,
+    #[serde(default)]
+    pub decisions: Vec<IntakeDecision>,
     /// The user has said it may be worked, untrusted or not.
     #[serde(default)]
     pub confirmed: bool,
@@ -500,6 +555,29 @@ pub struct Request {
 }
 
 impl Request {
+    /// PR-only lines need a pull request, and feedback on one's own PR
+    /// enters separately from requests to review someone else's work.
+    pub fn can_use(&self, line: &Pipeline) -> bool {
+        !line.needs_pull_request()
+            || (line.reviews_pull_request()
+                && self
+                    .external
+                    .as_ref()
+                    .is_some_and(|e| e.key.starts_with("pr:")))
+    }
+
+    pub fn decision(&self, action: IntakeAction) -> IntakeDecision {
+        IntakeDecision {
+            at: Timestamp::now(),
+            action,
+            model: self.triage.as_ref().map(|t| t.model.clone()),
+            suggested: self.triage.as_ref().map(TriageReport::estimate),
+            submitted: None,
+            applied: None,
+            item: None,
+        }
+    }
+
     pub fn number(&self) -> u64 {
         self.id.number().unwrap_or(0)
     }
@@ -842,6 +920,7 @@ mod tests {
             since: None,
             state: RequestState::Triaging,
             triage: None,
+            decisions: Vec::new(),
             confirmed: false,
             not_duplicate_of: Vec::new(),
             trouble: None,
@@ -879,6 +958,7 @@ mod tests {
             since: None,
             state,
             triage: None,
+            decisions: Vec::new(),
             confirmed: false,
             not_duplicate_of: Vec::new(),
             trouble: None,

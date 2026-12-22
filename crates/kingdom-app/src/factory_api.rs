@@ -483,12 +483,14 @@ pub async fn submit_request(project: String, text: String) -> Result<Request, Se
     crate::factory::intake::order(&project, &text).map_err(fail)
 }
 
-/// The user's dispatch: onto `line`, or the one triage chose. His press is
-/// the confirmation an untrusted request needs.
-#[server(DispatchRequest, "/api")]
-pub async fn dispatch_request(id: String, line: Option<String>) -> Result<WorkItem, ServerFnError> {
-    let line = line.filter(|l| !l.trim().is_empty());
-    crate::factory::intake::confirm(&request_id(id), line.as_deref()).map_err(fail)
+/// Dispatch also confirms that an untrusted request may be worked.
+#[server(name = DispatchRequest, prefix = "/api", input = leptos::server_fn::codec::Json)]
+pub async fn dispatch_request(
+    id: String,
+    revision: usize,
+    estimate: kingdom_core::intake::Estimate,
+) -> Result<WorkItem, ServerFnError> {
+    crate::factory::intake::confirm(&request_id(id), revision, estimate).map_err(fail)
 }
 
 #[server(DeclineRequest, "/api")]
@@ -611,20 +613,22 @@ pub async fn factory_metrics(
     to: String,
 ) -> Result<kingdom_core::Metrics, ServerFnError> {
     let project = kingdom_core::ProjectFilter::from_query(&project);
-    let items: Vec<WorkItem> = crate::api::lock()?
+    let now = kingdom_core::Timestamp::now().ok_or_else(|| fail("The clock is unreadable."))?;
+    let range = date_range(&from, &to, now)?;
+    let (start, end) = (range.start(), range.end(now));
+    let k = crate::api::lock()?;
+    let items: Vec<_> = k
         .items
         .iter()
         .filter(|i| project.includes(&i.project))
         .cloned()
         .collect();
-    let now = kingdom_core::Timestamp::now().ok_or_else(|| fail("The clock is unreadable."))?;
-    let range = date_range(&from, &to, now)?;
-    Ok(kingdom_core::metrics::compute_between(
-        &items,
-        range.start(),
-        range.end(now),
-        range.days(),
-    ))
+    let triage = kingdom_core::metrics::triage_between(&k.requests, &project, start, end);
+    drop(k);
+    Ok(kingdom_core::Metrics {
+        triage,
+        ..kingdom_core::metrics::compute_between(&items, start, end, range.days())
+    })
 }
 
 /// Where decisions, tokens, time and tool calls went over the last `days`,

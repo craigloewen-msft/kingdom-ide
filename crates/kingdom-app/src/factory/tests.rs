@@ -496,6 +496,7 @@ async fn an_orphaned_effect_is_picked_up_after_a_restart() {
 // ------------------------------------------------------------------ intake --
 
 use super::intake;
+use kingdom_core::intake::IntakeAction;
 use kingdom_core::{RequestId, RequestState, Risk};
 
 /// A fake `gh` answering from files in `dir`: `issues.json`, `pulls.json`
@@ -597,6 +598,136 @@ fn requests() -> Vec<kingdom_core::Request> {
     lock().unwrap().requests.clone()
 }
 
+#[tokio::test]
+async fn dispatch_survives_a_failed_request_write_and_retry() {
+    use kingdom_core::Size;
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    sources(&floor, "");
+    let root = floor._dir.path().join("dev");
+    let id = intake::order(&CityId::new("c1"), "Fix the search bug")
+        .unwrap()
+        .id;
+    intake::triage(&id).await;
+    let ready = intake::request(&id).unwrap();
+    assert_eq!(ready.state, RequestState::Ready);
+    let mut submitted = ready.triage.unwrap().estimate();
+    submitted.size = Size::XL;
+    submitted.risk = Risk::Medium;
+
+    // Block just the request's atomic write, leaving its Ready file and the
+    // order directory intact. This also works when tests run as root.
+    let tmp = super::store::drawer(&root)
+        .join("requests")
+        .join(format!(".{id}.tmp"));
+    std::fs::create_dir(&tmp).unwrap();
+    let item = intake::confirm(&id, 0, submitted.clone()).unwrap();
+    assert_eq!(item.risk, Risk::High);
+    let item = item.id;
+    let reopen = || {
+        let mut k = lock().unwrap();
+        k.items = super::store::load(&root);
+        k.requests = intake::load(&root, &k.items);
+    };
+    reopen();
+    std::fs::remove_dir(tmp).unwrap();
+    assert!(intake::confirm(&id, 0, submitted.clone()).is_err());
+    reopen();
+    let recovered = intake::request(&id).unwrap();
+    assert_eq!(
+        recovered.state,
+        RequestState::Dispatched { item: item.clone() }
+    );
+    assert!(recovered.confirmed);
+    assert_eq!(recovered.decisions.len(), 1);
+    let decision = &recovered.decisions[0];
+    assert_eq!(decision.item.as_ref(), Some(&item));
+    assert_eq!(decision.submitted.as_ref(), Some(&submitted));
+    assert_eq!(decision.applied.as_ref().unwrap().risk, Risk::High);
+    let persisted = intake::load(&root, &[]);
+    assert_eq!(persisted, vec![recovered]);
+    intake::restart(&id).await.unwrap();
+    reopen();
+    assert_eq!(intake::request(&id).unwrap().state, RequestState::Triaging);
+    assert_eq!(lock().unwrap().items.len(), 1);
+}
+
+#[tokio::test]
+async fn edits_are_applied_once_and_measured_against_the_original_estimate() {
+    use kingdom_core::intake::Estimate;
+    use kingdom_core::{Size, Timestamp};
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    sources(&floor, "");
+    let id = intake::order(&CityId::new("c1"), "Fix the alert [[triage:risky]]")
+        .unwrap()
+        .id;
+    intake::triage(&id).await;
+    let original = intake::request(&id).unwrap().triage.unwrap().estimate();
+    assert_eq!(original.risk, Risk::High);
+    let edit = Estimate {
+        risk: Risk::Medium,
+        size: Size::M,
+        line: "change".into(),
+    };
+    for line in ["missing", "pr-review"] {
+        assert!(intake::confirm(
+            &id,
+            0,
+            Estimate {
+                line: line.into(),
+                ..edit.clone()
+            }
+        )
+        .is_err());
+    }
+    let unchanged = intake::request(&id).unwrap();
+    assert!(!unchanged.confirmed && unchanged.decisions.is_empty());
+    let retry = intake::retriage(&id).unwrap();
+    assert_eq!(retry.decisions[0].suggested.as_ref(), Some(&original));
+    assert!(retry.triage.is_none());
+    intake::triage(&id).await;
+    assert!(
+        intake::confirm(&id, 0, edit.clone()).is_err(),
+        "stale revision"
+    );
+    let item = crate::factory_api::dispatch_request(id.to_string(), 1, edit.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        (item.size, item.risk, item.line.id.as_str()),
+        (Size::M, Risk::Medium, "change")
+    );
+    assert!(intake::confirm(&id, 1, edit.clone()).is_err());
+    assert_eq!(lock().unwrap().items.len(), 1);
+    let saved = intake::load(&floor._dir.path().join("dev"), &[])
+        .pop()
+        .unwrap();
+    assert_eq!(saved.triage.unwrap().estimate(), original);
+    assert_eq!(saved.decisions.len(), 2);
+    let d = &saved.decisions[1];
+    assert_eq!(d.submitted.as_ref(), Some(&edit));
+    assert_eq!(d.applied.as_ref(), Some(&edit));
+    assert_eq!(d.item.as_ref(), Some(&item.id));
+
+    let other = intake::order(&CityId::new("c1"), "New menu [[triage:unsure]]").unwrap();
+    intake::triage(&other.id).await;
+    intake::decline(&other.id, "not needed").unwrap();
+    let today = kingdom_core::range::iso(kingdom_core::range::day_of(Timestamp::now().unwrap()));
+    let stats = crate::factory_api::factory_metrics("c1".into(), today.clone(), today)
+        .await
+        .unwrap()
+        .triage;
+    assert_eq!(stats.actions[&IntakeAction::Decline], 1);
+    assert_eq!(stats.actions[&IntakeAction::Retriage], 1);
+    assert_eq!(stats.actions[&IntakeAction::Dispatch], 1);
+    assert_eq!((stats.as_suggested, stats.adjusted), (0, 1));
+    assert_eq!(
+        (stats.risk_changed, stats.size_changed, stats.line_changed),
+        (1, 1, 1)
+    );
+}
+
 /// A labelled issue from a trusted source is polled, triaged by the model,
 /// cleared, and put on its line without anyone pressing anything -- and the
 /// next poll does not take it in twice.
@@ -645,6 +776,9 @@ async fn a_trusted_issue_is_triaged_and_dispatched_on_its_own() {
     assert_eq!(requests().len(), 1);
 
     let restarted = intake::restart(&id).await.unwrap();
+    assert_eq!(restarted.decisions[0].action, IntakeAction::AutoDispatch);
+    assert!(restarted.decisions[0].submitted.is_none());
+    assert_eq!(restarted.decisions[1].action, IntakeAction::Restart);
     assert!(!restarted.confirmed, "a restart needs the go-ahead again");
     assert!(
         matches!(
@@ -724,7 +858,12 @@ async fn an_untrusted_issue_waits_for_the_user_and_then_runs_high() {
         "an overruled repeat is not held as one again: {second:#?}"
     );
 
-    let item = intake::confirm(&first.id, None).unwrap();
+    assert_eq!(back.decisions[0].action, IntakeAction::NotDuplicate);
+    let proposed = first.triage.as_ref().unwrap().estimate();
+    let item = intake::confirm(&first.id, 0, proposed.clone()).unwrap();
+    let record = &intake::request(&first.id).unwrap().decisions[0];
+    assert_eq!(record.submitted.as_ref(), Some(&proposed));
+    assert_eq!(record.applied.as_ref().unwrap().risk, Risk::High);
     assert_eq!(item.risk, Risk::High);
     assert!(!item.risk_reasons.is_empty());
     assert_eq!(

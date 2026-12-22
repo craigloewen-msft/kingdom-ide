@@ -1,6 +1,6 @@
 //! What the factory has done, measured (SPEC §11).
 //!
-//! Everything here is computed from the items themselves -- their trails,
+//! Order metrics come from the items themselves -- their trails,
 //! verdicts, costs and outcomes -- so a number on the metrics screen can
 //! always be traced to the orders behind it. [`compute`] is pure: items and a
 //! time in, figures out.
@@ -10,6 +10,7 @@
 //! days before it. A day outside its limits is flagged, with the likely cause
 //! when the data shows one (the build model changed).
 
+use crate::intake::{IntakeAction, Request};
 use crate::pipeline::StageKind;
 use crate::work::{ItemState, TrailKind, Verdict, WatchOutcome, WorkItem};
 use crate::Timestamp;
@@ -30,6 +31,8 @@ pub struct Metrics {
     /// The span measured, in days back from `now`.
     pub days: i64,
     pub flow: Flow,
+    #[serde(default)]
+    pub triage: TriageMetrics,
     pub quality: Quality,
     pub cost: Spend,
     /// Where an average finished item's time went.
@@ -41,6 +44,49 @@ pub struct Metrics {
     pub model_usage: Vec<ModelUsage>,
     /// First-pass yield, one point per day.
     pub chart: Vec<ChartDay>,
+}
+
+/// Decisions in the selected period, including requests with no work order.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct TriageMetrics {
+    pub actions: BTreeMap<IntakeAction, usize>,
+    pub as_suggested: usize,
+    pub adjusted: usize,
+    pub risk_changed: usize,
+    pub size_changed: usize,
+    pub line_changed: usize,
+    pub fallback_dispatches: usize,
+}
+
+pub fn triage_between(
+    requests: &[Request],
+    project: &crate::ProjectFilter,
+    start: Timestamp,
+    end: Timestamp,
+) -> TriageMetrics {
+    let mut counts = TriageMetrics::default();
+    for decision in requests
+        .iter()
+        .filter(|r| project.includes(&r.project))
+        .flat_map(|r| &r.decisions)
+        .filter(|d| d.at.is_some_and(|at| (start..=end).contains(&at)))
+    {
+        *counts.actions.entry(decision.action).or_default() += 1;
+        // Compare the user's final choices, never a policy-adjusted risk.
+        if let (Some(before), Some(after)) = (&decision.suggested, &decision.submitted) {
+            counts.fallback_dispatches +=
+                usize::from(decision.model.as_deref() == Some("fallback"));
+            if before == after {
+                counts.as_suggested += 1;
+            } else {
+                counts.adjusted += 1;
+                counts.risk_changed += usize::from(before.risk != after.risk);
+                counts.size_changed += usize::from(before.size != after.size);
+                counts.line_changed += usize::from(before.line != after.line);
+            }
+        }
+    }
+    counts
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -222,6 +268,7 @@ pub fn compute_between(items: &[WorkItem], start: Timestamp, now: Timestamp, day
 
     Metrics {
         days,
+        triage: TriageMetrics::default(),
         flow,
         quality,
         cost,
@@ -671,6 +718,72 @@ mod tests {
     use crate::CityId;
 
     const H: i64 = 60 * 60 * 1000;
+
+    #[test]
+    fn triage_counts_final_choices_by_decision_time_and_project() {
+        use crate::intake::Estimate;
+        use crate::{ProjectFilter, Risk, Size};
+        let mut r: Request = serde_json::from_value(serde_json::json!({
+            "id":"RQ-1", "project":"p", "source":"typed", "kind":"manual",
+            "title":"t", "body":"b", "trust":"trusted", "state":"Triaging"
+        }))
+        .unwrap();
+        assert!(
+            r.decisions.is_empty(),
+            "old records have no inferred history"
+        );
+        let estimate = Estimate {
+            risk: Risk::Low,
+            size: Size::S,
+            line: "bug-fix".into(),
+        };
+        let mut d = r.decision(IntakeAction::Dispatch);
+        d.at = Some(Timestamp(5));
+        d.suggested = Some(estimate.clone());
+        d.submitted = Some(estimate.clone());
+        d.applied = Some(Estimate {
+            risk: Risk::High,
+            ..estimate.clone()
+        });
+        r.decisions.push(d.clone());
+        d.action = IntakeAction::DispatchAnyway;
+        d.at = Some(Timestamp(10));
+        d.model = Some("fallback".into());
+        d.submitted = Some(Estimate {
+            size: Size::XL,
+            ..estimate
+        });
+        r.decisions.push(d);
+        for (time, action) in [
+            (4, IntakeAction::Decline),
+            (7, IntakeAction::AutoDispatch),
+            (11, IntakeAction::Seen),
+        ] {
+            let mut d = r.decision(action);
+            d.at = Some(Timestamp(time));
+            r.decisions.push(d);
+        }
+        let mut other = r.clone();
+        other.project = CityId::new("other");
+        let counts = triage_between(
+            &[r, other],
+            &ProjectFilter::from_query("p"),
+            Timestamp(5),
+            Timestamp(10),
+        );
+        assert_eq!(counts.actions.len(), 3);
+        assert_eq!(counts.actions[&IntakeAction::AutoDispatch], 1);
+        assert_eq!((counts.as_suggested, counts.adjusted), (1, 1));
+        assert_eq!(
+            (
+                counts.risk_changed,
+                counts.size_changed,
+                counts.line_changed
+            ),
+            (0, 1, 0)
+        );
+        assert_eq!(counts.fallback_dispatches, 1);
+    }
 
     #[test]
     fn build_model_is_the_model_that_actually_ran() {

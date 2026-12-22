@@ -529,6 +529,9 @@ fn RequestCard(request: Request) -> impl IntoView {
                 <span class="faint tiny">{request.id.to_string()}" "</span>
                 {request.title.clone()}
             </div>
+            {request.triage.as_ref().map(|t| view! {
+                <div class="tiny muted">{format!("{} risk · {} · {}", t.risk.label(), t.size.label(), t.line)}</div>
+            })}
             <div class="meta">
                 <span class="tag chore">{kind}</span>
                 <span class="proj">{request.source.clone()}</span>
