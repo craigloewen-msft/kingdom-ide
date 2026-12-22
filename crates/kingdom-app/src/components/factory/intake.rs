@@ -30,13 +30,25 @@ const HISTORY: &[(&str, &str)] = &[
 
 fn in_tab(r: &Request, tab: &str) -> bool {
     match tab {
-        "open" => matches!(
-            r.state,
-            RequestState::NeedsYou { .. } | RequestState::Triaging | RequestState::Ready
-        ),
+        "open" => r.state.is_open(),
         "triaging" => matches!(r.state, RequestState::Triaging | RequestState::Ready),
         key => r.state.key() == key,
     }
+}
+
+// A linked request may first arrive on a later poll, already in history.
+fn active_tab(
+    preferred: ReadSignal<&'static str>,
+    current: Memo<Option<Request>>,
+) -> Memo<&'static str> {
+    Memo::new(move |_| {
+        let tab = preferred.get();
+        current.with(|r| match r.as_ref().filter(|r| !in_tab(r, tab)) {
+            Some(r) if r.state.is_open() => "open",
+            Some(r) => r.state.key(),
+            None => tab,
+        })
+    })
 }
 
 pub(crate) fn risk_class(risk: Risk) -> &'static str {
@@ -139,29 +151,16 @@ fn TakePullRequest() -> impl IntoView {
 pub fn IntakePage() -> impl IntoView {
     let state = expect_context::<KingdomState>();
     let query = use_query_map();
-    let (tab, set_tab) = signal("open");
+    let (preferred, set_tab) = signal("open");
     let (chosen, set_chosen) = signal(None::<RequestId>);
+    let linked = Memo::new(move |_| {
+        query
+            .with(|q| q.get("request"))
+            .filter(|r| !r.is_empty())
+            .map(RequestId::new)
+    });
     Effect::new(move |_| {
-        if let Some(r) = query.with(|q| q.get("request")).filter(|r| !r.is_empty()) {
-            let id = RequestId::new(r);
-            // Open the tab that holds it, so a link always shows its request.
-            if let Some(found) = state
-                .requests
-                .with_untracked(|rs| rs.iter().find(|x| x.id == id).cloned())
-            {
-                if !in_tab(&found, tab.get_untracked()) {
-                    let key = TABS
-                        .iter()
-                        .chain(HISTORY)
-                        .map(|(k, _)| *k)
-                        .find(|k| in_tab(&found, k));
-                    if let Some(k) = key {
-                        set_tab.set(k);
-                    }
-                }
-            }
-            set_chosen.set(Some(id));
-        }
+        set_chosen.set(linked.get());
     });
 
     let overview = LocalResource::new(|| async { crate::factory_api::intake_status().await });
@@ -177,16 +176,17 @@ pub fn IntakePage() -> impl IntoView {
         list.reverse();
         list
     });
+    let current = Memo::new(move |_| {
+        let chosen = chosen.get();
+        mine.with(|all| chosen.and_then(|c| all.iter().find(|r| r.id == c).cloned()))
+    });
+    let tab = active_tab(preferred, current);
     let shown = Memo::new(move |_| {
         let tab = tab.get();
         mine.get()
             .into_iter()
             .filter(|r| in_tab(r, tab))
             .collect::<Vec<_>>()
-    });
-    let current = Memo::new(move |_| {
-        let chosen = chosen.get();
-        mine.with(|all| chosen.and_then(|c| all.iter().find(|r| r.id == c).cloned()))
     });
 
     // The table can rerender as other requests arrive. Only a change to
@@ -219,7 +219,12 @@ pub fn IntakePage() -> impl IntoView {
                 let key = *key;
                 let count = move || mine.with(|all| all.iter().filter(|r| in_tab(r, key)).count());
                 view! {
-                    <a class:active=move || tab.get() == key on:click=move |_| set_tab.set(key)>
+                    <a class:active=move || tab.get() == key on:click=move |_| {
+                        if tab.get_untracked() != key {
+                            set_chosen.set(None);
+                            set_tab.set(key);
+                        }
+                    }>
                         {*label}
                         <span class="count">{count}</span>
                     </a>
@@ -261,6 +266,7 @@ pub fn IntakePage() -> impl IntoView {
                 view! {
                     <tr class:sel=sel.clone() on:click=move |_| {
                         let again = chosen.get_untracked().as_ref() == Some(&id);
+                        set_tab.set(tab.get_untracked());
                         set_chosen.set((!again).then(|| id.clone()));
                     }>
                         <td class="faint">{source_icon(r.kind)}</td>
@@ -728,7 +734,7 @@ fn RequestDetail(request: Request, draft: RwSignal<Option<Estimate>>) -> impl In
                             <dt>"Why"</dt>
                             <dd>{t.rationale.clone()}</dd>
                             {(!t.duplicates.is_empty())
-                                .then(|| view! { <dt>"Repeats"</dt><dd>{t.duplicates.join(", ")}</dd> })}
+                                .then(|| view! { <dt>"Possible repeats"</dt><dd>{t.duplicates.join(", ")}</dd> })}
                             {t.reply.clone().map(|r| view! {
                                 <dt>"Drafted reply"</dt>
                                 <dd class="small">
@@ -1036,6 +1042,30 @@ mod tests {
             received_at: None,
             updated_at: None,
         }
+    }
+
+    #[test]
+    fn a_link_follows_late_arrival_triage_and_dispatch_until_deselected() {
+        Owner::new().with(|| {
+            let (preferred, set_tab) = signal("open");
+            let (selected, select) = signal(true);
+            let (latest, poll) = signal(None::<Request>);
+            let current = Memo::new(move |_| if selected.get() { latest.get() } else { None });
+            let tab = active_tab(preferred, current);
+            assert_eq!(tab.get_untracked(), "open");
+            poll.set(Some(request(RequestState::Duplicate { of: "WO-2".into() })));
+            assert_eq!(tab.get_untracked(), "duplicate");
+            poll.set(Some(request(RequestState::Triaging)));
+            assert_eq!(tab.get_untracked(), "open");
+            poll.set(Some(request(RequestState::Dispatched {
+                item: WorkItemId::numbered(3),
+            })));
+            assert_eq!(tab.get_untracked(), "dispatched");
+            select.set(false);
+            set_tab.set("needs-you");
+            poll.set(Some(request(RequestState::Triaging)));
+            assert_eq!(tab.get_untracked(), "needs-you");
+        });
     }
 
     #[test]

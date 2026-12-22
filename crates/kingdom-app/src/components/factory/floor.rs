@@ -333,10 +333,17 @@ fn OrderComposer() -> impl IntoView {
                     Ok(r) => {
                         set_request.set(String::new());
                         state.error.set(None);
-                        let href = project_href(
-                            &format!("/intake?request={}", r.id.as_str()),
-                            &state.project.get_untracked(),
-                        );
+                        let mut filter = state.project.get_untracked();
+                        if !filter.includes(&r.project) {
+                            filter.toggle(&r.project);
+                        }
+                        let href = project_href(&format!("/intake?request={}", r.id), &filter);
+                        // A poll may already have a newer triage result.
+                        state.requests.update(|requests| {
+                            if !requests.iter().any(|old| old.id == r.id) {
+                                requests.push(r);
+                            }
+                        });
                         navigate(&href, Default::default());
                     }
                     Err(e) => state.error.set(Some(e.to_string())),

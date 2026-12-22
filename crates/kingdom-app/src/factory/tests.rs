@@ -599,6 +599,7 @@ fn requests() -> Vec<kingdom_core::Request> {
 }
 
 #[tokio::test]
+<<<<<<< Updated upstream
 async fn dispatch_survives_a_failed_request_write_and_retry() {
     use kingdom_core::Size;
     let _gate = GLOBAL_KINGDOM.lock().await;
@@ -726,6 +727,47 @@ async fn edits_are_applied_once_and_measured_against_the_original_estimate() {
         (stats.risk_changed, stats.size_changed, stats.line_changed),
         (1, 1, 1)
     );
+=======
+async fn a_manual_report_citing_affected_orders_stays_open_despite_a_confident_duplicate_call() {
+    let _gate = GLOBAL_KINGDOM.lock().await;
+    let floor = floor();
+    sources(&floor, "");
+    // A common prefix gives the mock matching titles, forcing the same
+    // confident false positive as a model copying IDs out of the report.
+    let prefix = "Please investigate the following problem in the browser test runner:";
+    let project = CityId::new("c1");
+    let first = engine::create(&project, &format!("{prefix} layout"), line()).unwrap();
+    let second = engine::create(&project, &format!("{prefix} colors"), line()).unwrap();
+
+    let other = intake::order(&project, &format!("{prefix} layout on {}0", first.id)).unwrap();
+    intake::triage(&other.id).await;
+    assert_eq!(
+        intake::request(&other.id).unwrap().state,
+        RequestState::Duplicate {
+            of: first.id.to_string()
+        },
+        "a longer ID is not a reference to the original order"
+    );
+
+    let text = format!("{prefix} fix hangs in ({}) and {}.", first.id, second.id);
+    let r = crate::factory_api::submit_request(project.to_string(), text)
+        .await
+        .unwrap();
+    intake::triage(&r.id).await;
+    let (all, _) = crate::factory_api::list_requests().await.unwrap();
+    let found = all.iter().find(|found| found.id == r.id).unwrap();
+    assert!(
+        matches!(found.state, RequestState::NeedsYou { .. }),
+        "{found:#?}"
+    );
+    assert_eq!(
+        intake::claimed_repeats(found),
+        [first.id.to_string(), second.id.to_string()]
+    );
+    intake::overrule_duplicate(&r.id).unwrap();
+    intake::triage(&r.id).await;
+    assert_eq!(intake::request(&r.id).unwrap().state, RequestState::Ready);
+>>>>>>> Stashed changes
 }
 
 /// A labelled issue from a trusted source is polled, triaged by the model,

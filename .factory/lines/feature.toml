@@ -18,11 +18,9 @@ gate = "always"
 
 [[stage]]
 kind = "build"
-model = "copilot/claude-opus-5.5"
 
 [[stage]]
 kind = "review"
-model = "copilot/mai-code-2"
 
 [[stage]]
 kind = "qc"

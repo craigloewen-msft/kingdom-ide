@@ -1255,6 +1255,7 @@ async fn assess_request(id: &RequestId) -> Result<(TriageReport, Decision), Stri
     report
         .duplicates
         .retain(|d| candidates.iter().any(|(id, _)| id == d));
+<<<<<<< Updated upstream
     if take(&report.line).is_none() {
         let why = format!("The suggested line '{}' is unavailable for this request. Review the provisional route.", report.line);
         report.line = fallback(&request, &lines).line;
@@ -1267,7 +1268,32 @@ async fn assess_request(id: &RequestId) -> Result<(TriageReport, Decision), Stri
         request.trust,
         request.confirmed,
     );
+=======
+    let decision = decide_request(&request, &report, take(&report.line));
+>>>>>>> Stashed changes
     Ok((report, decision))
+}
+
+fn decide_request(request: &Request, report: &TriageReport, line: Option<&Pipeline>) -> Decision {
+    let decision = decide(report, line, request.trust, request.confirmed);
+    // A model can copy the IDs of affected work into `duplicates` even
+    // when it correctly diagnoses a different problem in its rationale.
+    if let Decision::Duplicate { of } = &decision {
+        if request.kind == SourceKind::Manual
+            && request
+                .body
+                .split(|c: char| !c.is_alphanumeric() && c != '-')
+                .any(|word| word.eq_ignore_ascii_case(of))
+        {
+            return Decision::NeedsYou {
+                why: format!(
+                    "You mentioned {of}. Triage thinks this repeats it. If this is new work, \
+                     choose Not a duplicate or dispatch it."
+                ),
+            };
+        }
+    }
+    decision
 }
 
 /// What triage is asked. The request is fenced by `Request::as_brief`.
@@ -1283,7 +1309,10 @@ pub fn triage_prompt(
          {{\"kind\": \"bug|feature|chore|question|out-of-scope\", \"size\": \"S|M|L|XL\", \
          \"risk\": \"LOW|MED|HIGH\", \"confidence\": 0.0-1.0, \"duplicates\": [ids it \
          repeats], \"line\": \"<a line id below>\", \"priority\": 1-4, \"rationale\": \"one \
-         or two sentences\", \"reply\": \"a short reply to the reporter, or null\"}}\n\n\
+         or two sentences\", \"reply\": \"a short reply to the reporter, or null\"}}\n\
+         Only list duplicates that ask for the same work. IDs mentioned as examples, \
+         evidence of a problem, or context for follow-up work are not duplicates. \
+         If none match, use [].\n\n\
          Lines:\n",
         request.id.as_str()
     );
