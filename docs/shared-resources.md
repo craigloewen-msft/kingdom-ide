@@ -429,5 +429,10 @@ with `--rm` and labelled `kingdom.scope=plan`. When the work order ends, the
 container and its network are removed, and its named volume is kept. If the
 server restarted in between, the next reconcile removes them anyway: it looks
 for any finished plan's container or `kingdom-<plan key>` network in an open
-project. A container that failed to start also has its container and network
+project. On WSL the Factory reads `wslc` JSON listings and checks container
+names against the project and service labels. This also covers older copies
+without a scope label. If a listing fails, the Factory logs the failure and
+tries again at the next reconciliation.
+
+A container that failed to start also has its container and network
 removed. Shared project and user resources are only ever stopped, never removed.

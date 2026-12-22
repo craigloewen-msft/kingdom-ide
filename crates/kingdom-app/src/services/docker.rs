@@ -668,7 +668,9 @@ pub(super) fn leftovers(
     let dead = |key: &str| {
         is_plan_key(key)
             && !live.contains(key)
-            && cities.iter().any(|c| key.starts_with(&format!("{c}-")))
+            && key
+                .rsplit_once('-')
+                .is_some_and(|(city, _)| cities.iter().any(|c| c == city))
     };
     let gone_containers = containers
         .iter()
@@ -690,36 +692,105 @@ pub(super) async fn sweep_leftovers(cities: &[String], live: &HashSet<String>) {
     if cities.is_empty() || check_runtime().is_err() {
         return;
     }
-    let Ok(listed) = docker(&[
+    if let Err(e) = sweep_runtime(cities, live).await {
+        leptos::logging::warn!(
+            "could not list leftover resources with {}: {e}",
+            command_prefix()
+        );
+    }
+}
+
+async fn sweep_runtime(cities: &[String], live: &HashSet<String>) -> Result<(), String> {
+    let wsl = wslc::selected()?;
+    let template = format!("{{{{.Names}}}}\t{{{{.Label \"{LABEL_CITY}\"}}}}");
+    let listed = docker(&[
         "ps",
         "-a",
         "--filter",
         &format!("label={LABEL_CITY}"),
         "--format",
-        &format!("{{{{.Names}}}}\t{{{{.Label \"{LABEL_CITY}\"}}}}"),
+        if wsl { "json" } else { &template },
     ])
-    .await
-    else {
-        return;
+    .await?;
+    let nets = docker(&[
+        "network",
+        "ls",
+        "--format",
+        if wsl { "json" } else { "{{.Name}}" },
+    ])
+    .await?;
+    let containers: Vec<_> = if wsl {
+        wsl_containers(&listed)?
+    } else {
+        listed
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .map(|(n, k)| (n.trim().to_string(), k.trim().to_string()))
+            .collect()
     };
-    let containers: Vec<(String, String)> = listed
-        .lines()
-        .filter_map(|l| l.split_once('\t'))
-        .map(|(n, k)| (n.trim().to_string(), k.trim().to_string()))
-        .collect();
-    let networks: Vec<String> = docker(&["network", "ls", "--format", "{{.Name}}"])
-        .await
-        .unwrap_or_default()
-        .lines()
-        .map(|l| l.trim().to_string())
-        .collect();
+    let networks: Vec<_> = if wsl {
+        #[derive(serde::Deserialize)]
+        struct Network {
+            #[serde(rename = "Name")]
+            name: String,
+        }
+        nets.lines()
+            .map(|line| serde_json::from_str::<Network>(line).map(|n| n.name))
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("invalid network listing: {e}"))?
+    } else {
+        nets.lines().map(|l| l.trim().to_string()).collect()
+    };
     let (containers, networks) = leftovers(&containers, &networks, cities, live);
     for name in containers {
-        let _ = docker(&["rm", "-f", &name]).await;
+        if let Err(e) = docker(&["rm", "-f", &name]).await {
+            leptos::logging::warn!("could not remove leftover container {name}: {e}");
+        }
     }
     for name in networks {
-        let _ = docker(&["network", "rm", &name]).await;
+        if let Err(e) = docker(&["network", "rm", &name]).await {
+            leptos::logging::warn!("could not remove leftover network {name}: {e}");
+        }
     }
+    Ok(())
+}
+
+/// `wslc ps --format json` emits one object per line. Labels are flattened,
+/// including commas inside WSL metadata. Require unique ownership fields and
+/// a matching name; older plan containers predate the scope label.
+fn wsl_containers(listed: &str) -> Result<Vec<(String, String)>, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Container {
+        names: String,
+        labels: String,
+    }
+    let mut containers = Vec::new();
+    for line in listed.lines() {
+        let Container { names, labels } =
+            serde_json::from_str(line).map_err(|e| format!("invalid container listing: {e}"))?;
+        let mut city = None;
+        let mut service = None;
+        let mut scope = None;
+        for (key, value) in labels.split(',').filter_map(|l| l.split_once('=')) {
+            let field = match key {
+                LABEL_CITY => &mut city,
+                LABEL_SERVICE => &mut service,
+                "kingdom.scope" => &mut scope,
+                _ => continue,
+            };
+            if value.is_empty() || field.replace(value).is_some() {
+                return Err(format!("ambiguous {key} label on {names}"));
+            }
+        }
+        let (Some(city), Some(service)) = (city, service) else {
+            continue;
+        };
+        if scope.is_none_or(|s| s == "plan") && names == container_name(city, service) {
+            containers.push((names, city.to_string()));
+        }
+    }
+    Ok(containers)
 }
 
 /// What to tell the user when wslc lists a network it cannot use or remove.
@@ -1142,6 +1213,34 @@ mod tests {
 
     /// WO-291: only a finished plan's copy in an open project is swept.
     #[test]
+    fn wsl_sweep_recognizes_legacy_names_but_not_conflicting_ownership() {
+        let row = |labels: &str| {
+            serde_json::json!({
+                "Names": "kingdom-p-0011aabb-12345678-db",
+                "Labels": labels,
+            })
+            .to_string()
+        };
+        let legacy = "kingdom.service=db,kingdom.city=p-0011aabb-12345678";
+        let rows = [
+            row(legacy),
+            row(&format!("{legacy},kingdom.scope=project")),
+            row("kingdom.service=db"),
+            row("kingdom.service=other,kingdom.city=p-0011aabb-12345678"),
+        ]
+        .join("\r\n");
+        assert_eq!(
+            wsl_containers(&rows).unwrap(),
+            vec![(
+                "kingdom-p-0011aabb-12345678-db".to_string(),
+                "p-0011aabb-12345678".to_string()
+            )]
+        );
+        assert!(wsl_containers(&row(&format!("{legacy},kingdom.city=host"))).is_err());
+        assert!(wsl_containers(&format!("{rows}\nnot json")).is_err());
+    }
+
+    #[test]
     fn leftovers_are_only_finished_plans_in_open_projects() {
         let containers = vec![
             (
@@ -1167,6 +1266,7 @@ mod tests {
             "kingdom-p-0011aabb-00000002",
             "kingdom-p-0011aabb",
             "kingdom-host",
+            "kingdom-p-0011aabb-extra-12345678-00000002",
             "bridge",
         ]
         .map(String::from)
