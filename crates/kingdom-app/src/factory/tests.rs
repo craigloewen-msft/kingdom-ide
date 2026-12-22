@@ -489,16 +489,16 @@ impl Drop for FakeGh {
     }
 }
 
-/// Writes the user's `sources.toml` and a project line, so nothing the test
+/// Writes the user's `sources.toml` and his lines, so nothing the test
 /// dispatches reaches a real model.
-fn sources(floor: &Floor, toml: &str) {
+fn sources(_floor: &Floor, toml: &str) {
     std::fs::create_dir_all(crate::profile::home()).unwrap();
     std::fs::write(
         crate::profile::home().join("sources.toml"),
         format!("triage_model = \"mock\"\n{toml}"),
     )
     .unwrap();
-    let lines = floor.project.join(".factory").join("lines");
+    let lines = crate::profile::home().join("lines");
     std::fs::create_dir_all(&lines).unwrap();
     std::fs::write(
         lines.join("bug-fix.toml"),
@@ -1444,7 +1444,7 @@ async fn a_reverted_ship_escapes() {
         escaped.outcome
     );
     assert!(
-        !super::lines::project_file(&floor.project, "bug-fix").exists(),
+        !super::lines::own_file("bug-fix").exists(),
         "an escape does not rewrite the line"
     );
 

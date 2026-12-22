@@ -190,6 +190,9 @@ pub struct Stage {
     /// The model for this station's agent; `None` uses the factory default.
     #[serde(default)]
     pub model: Option<String>,
+    /// How hard this station's model reasons; `None` is the model's default.
+    #[serde(default)]
+    pub effort: Option<crate::ModelEffort>,
     pub permissions: Permissions,
     #[serde(default)]
     pub gate: GatePolicy,
@@ -207,6 +210,7 @@ impl Stage {
         Self {
             kind,
             model: None,
+            effort: None,
             permissions: kind.default_permissions(),
             gate: GatePolicy::default(),
             instructions: None,
@@ -522,6 +526,9 @@ impl Pipeline {
             if let Some(model) = &stage.model {
                 out.push_str(&format!("model = {}\n", quote(model)));
             }
+            if let Some(effort) = stage.effort {
+                out.push_str(&format!("effort = {}\n", quote(effort.wire_name())));
+            }
             if stage.permissions != stage.kind.default_permissions() {
                 out.push_str(&format!(
                     "permissions = {}\n",
@@ -672,6 +679,8 @@ struct RawStage {
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
     permissions: Option<String>,
     #[serde(default)]
     gate: Option<String>,
@@ -780,6 +789,17 @@ impl RawLine {
                     }
                 },
             };
+            let effort = match raw.effort.as_deref() {
+                None => None,
+                Some(e) => Some(crate::ModelEffort::from_wire(e).ok_or_else(|| {
+                    bad(
+                        at("effort"),
+                        format!(
+                            "\"{e}\" is not one of none, minimal, low, medium, high, xhigh, max"
+                        ),
+                    )
+                })?),
+            };
             let gate = match raw.gate.as_deref().map(str::to_ascii_lowercase) {
                 None => GatePolicy::default(),
                 Some(g) => {
@@ -831,6 +851,7 @@ impl RawLine {
             stages.push(Stage {
                 kind,
                 model: raw.model,
+                effort,
                 permissions,
                 gate,
                 instructions: raw.instructions,
@@ -894,6 +915,16 @@ pub const PR_REVIEW_BRIEF: &str =
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A station can ask for high reasoning effort, and the line keeps it.
+    #[test]
+    fn a_stage_can_ask_for_high_reasoning_effort() {
+        let text = "name = \"Effort\"\n\n[[stage]]\nkind = \"build\"\nmodel = \"mock\"\neffort = \"high\"\n";
+        let line = Pipeline::from_toml("effort", "effort.toml", text, LineOrigin::BuiltIn)
+            .expect("a stage with effort = \"high\" parses");
+        let stage = serde_json::to_value(&line.stages[0]).unwrap();
+        assert_eq!(stage["effort"], "high", "effort was dropped: {stage}");
+    }
 
     /// A feature request is not a small fix: its line must stop at a Spec
     /// stage so the user reviews the proposal before anything is built.

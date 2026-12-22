@@ -331,6 +331,11 @@ pub struct Settings {
     /// (`llm::catalogue::stage_model_id`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub stage_models: std::collections::BTreeMap<String, String>,
+    /// Per agent stage kind, by its key: the reasoning level, by wire name, a
+    /// station the line names none for asks of its model. A kind with no
+    /// entry gets the model's own default.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub stage_efforts: std::collections::BTreeMap<String, String>,
 }
 
 fn settings_path() -> PathBuf {
@@ -455,6 +460,30 @@ pub fn remember_stage_model(
     {
         Some(m) => s.stage_models.insert(kind.key().to_string(), m),
         None => s.stage_models.remove(kind.key()),
+    };
+    save_settings(&s)
+}
+
+/// The user's reasoning level for a kind of agent stage, if he chose one.
+pub fn stage_effort(kind: kingdom_core::StageKind) -> Option<kingdom_core::ModelEffort> {
+    settings()
+        .stage_efforts
+        .get(kind.key())
+        .and_then(|e| kingdom_core::ModelEffort::from_wire(e))
+}
+
+/// Records the reasoning level for a kind of agent stage; `None` returns it
+/// to the model's own default.
+pub fn remember_stage_effort(
+    kind: kingdom_core::StageKind,
+    effort: Option<kingdom_core::ModelEffort>,
+) -> std::io::Result<()> {
+    let mut s = settings();
+    match effort {
+        Some(e) => s
+            .stage_efforts
+            .insert(kind.key().to_string(), e.wire_name().to_string()),
+        None => s.stage_efforts.remove(kind.key()),
     };
     save_settings(&s)
 }

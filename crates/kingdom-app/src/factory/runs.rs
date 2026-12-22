@@ -45,8 +45,7 @@ async fn open(item: &WorkItem) -> Result<PlanId, String> {
         .line
         .stages
         .iter()
-        .find_map(|s| s.model.clone())
-        .map(|m| ModelChoice::new(m, None));
+        .find_map(|s| s.model.clone().map(|m| ModelChoice::new(m, s.effort)));
     let choice = choose(wanted.as_ref()).await;
 
     let city_root = {
@@ -404,9 +403,13 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
     };
 
     let model_override = match &spec.model {
-        Some(m) => Some(choose(Some(&ModelChoice::new(m.clone(), None))).await),
+        Some(m) => Some(choose(Some(&ModelChoice::new(m.clone(), spec.effort))).await),
         None => routine_model(&run, spec.kind).await,
     };
+    let effort = spec
+        .effort
+        .or_else(|| crate::profile::stage_effort(spec.kind));
+    let model_override = with_effort(model_override, effort, &run);
 
     raise_isolation(&run, &item).await?;
 
@@ -467,6 +470,24 @@ pub async fn run_stage(id: &WorkItemId, stage: usize, attempt: u32) -> Result<()
             Ok(())
         }
     }
+}
+
+/// Applies a station's reasoning level to the model it runs on: the
+/// override's, or the run's own when the station keeps the run's model.
+/// `None` leaves the model's choice as it was.
+fn with_effort(
+    choice: Option<ModelChoice>,
+    effort: Option<kingdom_core::ModelEffort>,
+    run: &PlanId,
+) -> Option<ModelChoice> {
+    let Some(effort) = effort else {
+        return choice;
+    };
+    let mut choice = choice.or_else(|| crate::api::snapshot(run).map(|p| p.choice()));
+    if let Some(c) = choice.as_mut() {
+        c.effort = Some(effort);
+    }
+    choice
 }
 
 /// A cheaper model for a stage that does not need the run's strongest one,

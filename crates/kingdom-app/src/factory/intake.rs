@@ -471,7 +471,7 @@ pub async fn take_pull_request(url: &str) -> Result<WorkItem, String> {
             "#{number} has no open comments from anyone else, so there is nothing to answer."
         ));
     }
-    let line = lines::find(&root, "pr-feedback")?;
+    let line = lines::find("pr-feedback")?;
     let pr = External {
         key: base,
         number,
@@ -523,10 +523,10 @@ pub async fn fix_line(project: &CityId, pr: &External, title: &str, findings: &s
         let city = k.city(project)?;
         Some((city.name.clone(), Path::new(&k.root).join(&city.path)))
     })();
-    let Some((name, root)) = found else {
+    let Some((name, _root)) = found else {
         return Pipeline::bug_fix();
     };
-    let (lines, _) = lines::for_project(&root);
+    let (lines, _) = lines::all();
     let request = Request {
         id: RequestId::new("RQ-0"),
         project: project.clone(),
@@ -1101,7 +1101,7 @@ pub async fn triage(id: &RequestId) {
 }
 
 async fn assess_request(id: &RequestId) -> Result<(TriageReport, Decision), String> {
-    let (request, project_name, project_root, candidates) = {
+    let (request, project_name, _project_root, candidates) = {
         let k = lock().map_err(|e| e.to_string())?;
         let request = k
             .request(id)
@@ -1135,7 +1135,7 @@ async fn assess_request(id: &RequestId) -> Result<(TriageReport, Decision), Stri
             candidates,
         )
     };
-    let (lines, _) = lines::for_project(&project_root);
+    let (lines, _) = lines::all();
     let take = |id: &str| lines.iter().find(|l| l.id == id);
 
     // A review request is exactly what it says; there is nothing to guess.
@@ -1289,7 +1289,7 @@ async fn ask_model(
 /// Called by the tick for a cleared request, and by the user, whose press is
 /// the confirmation an untrusted request needs.
 pub fn dispatch(id: &RequestId, line: Option<&str>) -> Result<WorkItem, String> {
-    let (request, root) = {
+    let (request, _root) = {
         let k = lock().map_err(|e| e.to_string())?;
         let request = k
             .request(id)
@@ -1316,7 +1316,7 @@ pub fn dispatch(id: &RequestId, line: Option<&str>) -> Result<WorkItem, String> 
         .or_else(|| request.triage.as_ref().map(|t| t.line.clone()))
         .or_else(|| request.line_hint.clone())
         .unwrap_or_else(|| DEFAULT_LINE.to_string());
-    let line = lines::find(&root, &line_id)?;
+    let line = lines::find(&line_id)?;
     let is_pull = request
         .external
         .as_ref()

@@ -34,12 +34,13 @@ pub async fn get_item(id: String) -> Result<WorkItem, ServerFnError> {
         .ok_or_else(|| fail("That work order is not in this factory."))
 }
 
-/// The lines a project can take work on: its own, the user's, the built-ins.
+/// The lines work can run on: the user's, then the built-ins. The same for
+/// every project; `project` is only checked to exist.
 /// A line that would not parse is left out here and named in the server log.
 #[server(ListLines, "/api")]
 pub async fn list_lines(project: String) -> Result<Vec<Pipeline>, ServerFnError> {
-    let root = project_root(&kingdom_core::CityId::new(project))?;
-    let (lines, errors) = crate::factory::lines::for_project(&root);
+    project_root(&kingdom_core::CityId::new(project))?;
+    let (lines, errors) = crate::factory::lines::all();
     for e in errors {
         leptos::logging::warn!("a line did not load: {e:?}");
     }
@@ -54,11 +55,11 @@ pub async fn create_work_item(
     line: Option<String>,
 ) -> Result<WorkItem, ServerFnError> {
     let project = kingdom_core::CityId::new(project);
-    let root = project_root(&project)?;
+    project_root(&project)?;
     let line_id = line
         .filter(|l| !l.trim().is_empty())
         .unwrap_or_else(|| "bug-fix".to_string());
-    let line = crate::factory::lines::find(&root, &line_id).map_err(fail)?;
+    let line = crate::factory::lines::find(&line_id).map_err(fail)?;
     if line.needs_pull_request() {
         return Err(fail(format!(
             "The {} line works on a pull request; start it from the pull requests screen.",
@@ -375,8 +376,8 @@ pub async fn plant_status(project: String) -> Result<kingdom_core::PlantStatus, 
         (k.root.clone(), projects)
     };
     let mut lines = Vec::new();
-    for (name, path) in projects {
-        let (found, _) = crate::factory::lines::for_project(&path);
+    for (name, _path) in projects {
+        let (found, _) = crate::factory::lines::all();
         lines.extend(found.into_iter().map(|l| LineIsolation {
             project: name.clone(),
             line: l.name,
@@ -552,9 +553,9 @@ pub async fn accept_batch(ids: Vec<String>) -> Result<usize, ServerFnError> {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LineCard {
     pub line: Pipeline,
-    /// The file the project would run it from, as text.
+    /// The file every project runs it from, as text.
     pub raw: String,
-    /// Whether the project already has its own file for it.
+    /// Whether the user already has his own file for it.
     pub own_file: bool,
     pub in_flight: usize,
 }
@@ -675,21 +676,19 @@ pub async fn factory_insights(
     ))
 }
 
-/// A project's lines.
+/// Every line, for the lines screen. Lines are global: one set for all projects.
 #[server(LineCards, "/api")]
-pub async fn line_cards(project: String) -> Result<(Vec<LineCard>, Vec<String>), ServerFnError> {
-    let project = kingdom_core::CityId::new(project);
-    let root = project_root(&project)?;
+pub async fn line_cards() -> Result<(Vec<LineCard>, Vec<String>), ServerFnError> {
     let items = crate::api::lock()?.items.clone();
-    let (lines, errors) = crate::factory::lines::for_project(&root);
+    let (lines, errors) = crate::factory::lines::all();
     let cards = lines
         .into_iter()
         .map(|line| LineCard {
-            raw: crate::factory::lines::raw(&root, &line.id).unwrap_or_default(),
-            own_file: crate::factory::lines::project_file(&root, &line.id).exists(),
+            raw: crate::factory::lines::raw(&line.id).unwrap_or_default(),
+            own_file: crate::factory::lines::own_file(&line.id).exists(),
             in_flight: items
                 .iter()
-                .filter(|i| i.project == project && i.line.id == line.id && !i.state.is_settled())
+                .filter(|i| i.line.id == line.id && !i.state.is_settled())
                 .count(),
             line,
         })
@@ -697,29 +696,22 @@ pub async fn line_cards(project: String) -> Result<(Vec<LineCard>, Vec<String>),
     Ok((cards, errors.iter().map(|e| e.to_string()).collect()))
 }
 
-/// Sets fields of a line for one project, by key. See `lines::set_fields`.
+/// Sets fields of a line, by key. See `lines::set_fields`.
 #[server(SetLineFields, "/api")]
 pub async fn set_line_fields(
-    project: String,
     line: String,
     edits: Vec<(String, String)>,
 ) -> Result<Pipeline, ServerFnError> {
-    let root = project_root(&kingdom_core::CityId::new(project))?;
     let edits: Vec<(&str, &str)> = edits
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    crate::factory::lines::set_fields(&root, &line, &edits).map_err(fail)
+    crate::factory::lines::set_fields(&line, &edits).map_err(fail)
 }
 
-/// Replaces a project's line file with `text`, if it reads as a line.
+/// Replaces the user's line file with `text`, if it reads as a line.
 #[server(SaveLineRaw, "/api")]
-pub async fn save_line_raw(
-    project: String,
-    line: String,
-    text: String,
-) -> Result<Pipeline, ServerFnError> {
-    let root = project_root(&kingdom_core::CityId::new(project))?;
+pub async fn save_line_raw(line: String, text: String) -> Result<Pipeline, ServerFnError> {
     Pipeline::from_toml(
         &line,
         &format!("{line}.toml"),
@@ -727,19 +719,27 @@ pub async fn save_line_raw(
         kingdom_core::LineOrigin::default(),
     )
     .map_err(|e| fail(e.to_string()))?;
-    crate::factory::lines::write_raw(&root, &line, &text).map_err(fail)
+    crate::factory::lines::write_raw(&line, &text).map_err(fail)
 }
 
 /// Sets the model one station of a line runs on; empty for the default.
 #[server(SetStageModel, "/api")]
 pub async fn set_stage_model(
-    project: String,
     line: String,
     stage: usize,
     model: String,
 ) -> Result<Pipeline, ServerFnError> {
-    let root = project_root(&kingdom_core::CityId::new(project))?;
-    crate::factory::lines::set_stage_model(&root, &line, stage, model.trim()).map_err(fail)
+    crate::factory::lines::set_stage_model(&line, stage, model.trim()).map_err(fail)
+}
+
+/// Sets how hard one station's model reasons; `None` for the model's default.
+#[server(SetStageEffort, "/api")]
+pub async fn set_stage_effort(
+    line: String,
+    stage: usize,
+    effort: Option<kingdom_core::ModelEffort>,
+) -> Result<Pipeline, ServerFnError> {
+    crate::factory::lines::set_stage_effort(&line, stage, effort).map_err(fail)
 }
 
 /// One kind of agent stage's default model, for the lines screen.
@@ -753,6 +753,8 @@ pub struct StageDefault {
     pub built_in: Option<String>,
     /// The user's own choice, if he made one.
     pub chosen: Option<String>,
+    /// The reasoning level he chose for it; `None` is the model's default.
+    pub effort: Option<kingdom_core::ModelEffort>,
 }
 
 /// The agent stage kinds a model can be chosen for, in line order.
@@ -781,6 +783,7 @@ pub async fn stage_defaults() -> Result<Vec<StageDefault>, ServerFnError> {
                 model: stage_model_id(&catalogue.options, kind, &run, chosen.as_deref()),
                 built_in: stage_model_id(&catalogue.options, kind, &run, None),
                 chosen,
+                effort: crate::profile::stage_effort(kind),
             }
         })
         .collect())
@@ -802,6 +805,22 @@ pub async fn set_stage_default(
     crate::profile::remember_stage_model(kind, Some(model)).map_err(|e| fail(e.to_string()))
 }
 
+/// Sets the reasoning level for a kind of agent stage; `None` for the model's
+/// own default.
+#[server(SetStageDefaultEffort, "/api")]
+pub async fn set_stage_default_effort(
+    kind: kingdom_core::StageKind,
+    effort: Option<kingdom_core::ModelEffort>,
+) -> Result<(), ServerFnError> {
+    if !MODEL_STAGE_KINDS.contains(&kind) {
+        return Err(ServerFnError::new(format!(
+            "{} does not run on a model",
+            kind.label()
+        )));
+    }
+    crate::profile::remember_stage_effort(kind, effort).map_err(|e| fail(e.to_string()))
+}
+
 /// The user saying shipped work was wrong after all.
 #[server(ReportEscape, "/api")]
 pub async fn report_escape(id: String, signal: String) -> Result<WorkItem, ServerFnError> {
@@ -817,7 +836,7 @@ pub async fn agent_recipe(project: String) -> Result<Recipe, ServerFnError> {
     let root = project_root(&kingdom_core::CityId::new(project))?;
     let factory_root = std::path::PathBuf::from(&crate::api::lock()?.root);
     let charter = std::fs::read_to_string(root.join(CHARTER_FILE)).ok();
-    let (lines, _) = crate::factory::lines::for_project(&root);
+    let (lines, _) = crate::factory::lines::all();
     let mut stages: Vec<(String, String)> = Vec::new();
     for stage in lines.iter().flat_map(|l| &l.stages) {
         let label = stage.kind.label().to_string();

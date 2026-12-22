@@ -1,42 +1,34 @@
-//! Finding the lines a project's work can run on.
+//! Finding the lines work runs on.
 //!
-//! Three layers, the nearest winning by id: the project's own
-//! `<project>/.factory/lines/*.toml`, the user's `~/.factory/lines/*.toml`,
-//! then the built-in lines compiled into `kingdom_core::pipeline`. A file that
-//! does not parse is reported and left out; the layers beneath still apply.
+//! Lines are global settings: the user's `~/.factory/lines/*.toml`, then the
+//! built-in lines compiled into `kingdom_core::pipeline`, the profile's winning
+//! by id. A file that does not parse is reported and left out; the built-in
+//! line beneath still applies. A project's own `.factory/lines/` is not read:
+//! one project must not run differently from the rest.
 //!
-//! Changes are written to the project's own file. A built-in or profile line
-//! is first copied there whole (`materialise`), so a change made for one
-//! project never reaches another. Fields are edited with `toml_edit`, which
-//! keeps the user's comments and layout, and the result must parse as a line
-//! before it replaces the file.
+//! Changes are written to the profile's file. A built-in line is first copied
+//! there whole (`materialise`). Fields are edited with `toml_edit`, which keeps
+//! the user's comments and layout, and the result must parse as a line before
+//! it replaces the file.
 
 use kingdom_core::pipeline::layered;
-use kingdom_core::{LineError, LineOrigin, Pipeline};
+use kingdom_core::{LineError, LineOrigin, ModelEffort, Pipeline};
 use std::path::{Path, PathBuf};
 
-/// The lines available to a project, and any files that could not be read.
-pub fn for_project(project_root: &Path) -> (Vec<Pipeline>, Vec<LineError>) {
+/// Every line, and any files that could not be read.
+pub fn all() -> (Vec<Pipeline>, Vec<LineError>) {
     let mut errors = Vec::new();
-    let project = read_dir(
-        &project_root.join(".factory").join("lines"),
-        LineOrigin::Project,
-        &mut errors,
-    );
-    let profile = read_dir(
-        &crate::profile::home().join("lines"),
-        LineOrigin::Profile,
-        &mut errors,
-    );
-    (
-        layered(vec![project, profile, Pipeline::built_ins()]),
-        errors,
-    )
+    let profile = read_dir(&lines_dir(), LineOrigin::Profile, &mut errors);
+    (layered(vec![profile, Pipeline::built_ins()]), errors)
+}
+
+fn lines_dir() -> PathBuf {
+    crate::profile::home().join("lines")
 }
 
 /// One line by id, or why not.
-pub fn find(project_root: &Path, id: &str) -> Result<Pipeline, String> {
-    let (lines, errors) = for_project(project_root);
+pub fn find(id: &str) -> Result<Pipeline, String> {
+    let (lines, errors) = all();
     lines.into_iter().find(|l| l.id == id).ok_or_else(|| {
         match errors
             .iter()
@@ -48,81 +40,89 @@ pub fn find(project_root: &Path, id: &str) -> Result<Pipeline, String> {
     })
 }
 
-/// Where a project's own copy of a line lives.
-pub fn project_file(project_root: &Path, id: &str) -> PathBuf {
-    project_root
-        .join(".factory")
-        .join("lines")
-        .join(format!("{id}.toml"))
+/// Where the user's own copy of a line lives.
+pub fn own_file(id: &str) -> PathBuf {
+    lines_dir().join(format!("{id}.toml"))
 }
 
-/// Makes sure the project has its own file for `id`, copying the line it
-/// sees now (profile or built-in) if not. Returns the file's path.
-pub fn materialise(project_root: &Path, id: &str) -> Result<PathBuf, String> {
-    let path = project_file(project_root, id);
+/// Makes sure the profile has its own file for `id`, copying the built-in
+/// line if not. Returns the file's path.
+pub fn materialise(id: &str) -> Result<PathBuf, String> {
+    let path = own_file(id);
     if path.exists() {
         return Ok(path);
     }
-    let line = find(project_root, id)?;
+    let line = find(id)?;
     write_checked(&path, id, &line.to_toml())?;
     Ok(path)
 }
 
-/// The text of the project's file for `id`, or what it would be once copied.
-pub fn raw(project_root: &Path, id: &str) -> Result<String, String> {
-    let path = project_file(project_root, id);
+/// The text of the profile's file for `id`, or what it would be once copied.
+pub fn raw(id: &str) -> Result<String, String> {
+    let path = own_file(id);
     if path.exists() {
         return std::fs::read_to_string(&path).map_err(|e| e.to_string());
     }
-    Ok(find(project_root, id)?.to_toml())
+    Ok(find(id)?.to_toml())
 }
 
-/// Replaces the project's file for `id` with `text`, if it reads as a line.
-pub fn write_raw(project_root: &Path, id: &str, text: &str) -> Result<Pipeline, String> {
-    write_checked(&project_file(project_root, id), id, text)
+/// Replaces the profile's file for `id` with `text`, if it reads as a line.
+pub fn write_raw(id: &str, text: &str) -> Result<Pipeline, String> {
+    write_checked(&own_file(id), id, text)
 }
 
 /// Sets fields of a line, by key: `isolation`, `wip`, `repair_loops`, `auto_dispatch`, `name`, `budget.usd`,
 /// `budget.wall_minutes`. An empty value removes an optional field.
-pub fn set_fields(
-    project_root: &Path,
-    id: &str,
-    edits: &[(&str, &str)],
-) -> Result<Pipeline, String> {
-    let path = materialise(project_root, id)?;
-    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let mut doc: toml_edit::DocumentMut = text
-        .parse()
-        .map_err(|e| format!("{id}.toml is not TOML: {e}"))?;
-    for (key, value) in edits {
-        set_one(&mut doc, key, value.trim())?;
-    }
-    write_checked(&path, id, &doc.to_string())
+pub fn set_fields(id: &str, edits: &[(&str, &str)]) -> Result<Pipeline, String> {
+    edit(id, |doc| {
+        for (key, value) in edits {
+            set_one(doc, key, value.trim())?;
+        }
+        Ok(())
+    })
 }
 
-/// Sets the model stage `index` of a line runs on, for one project; an empty
-/// `model` removes it, so the station's default applies.
-pub fn set_stage_model(
-    project_root: &Path,
+/// Sets the model stage `index` of a line runs on; an empty `model` removes
+/// it, so the station's default applies.
+pub fn set_stage_model(id: &str, index: usize, model: &str) -> Result<Pipeline, String> {
+    set_stage_key(id, index, "model", model)
+}
+
+/// Sets how hard stage `index`'s model reasons; `None` is the model's default.
+pub fn set_stage_effort(
     id: &str,
     index: usize,
-    model: &str,
+    effort: Option<ModelEffort>,
 ) -> Result<Pipeline, String> {
-    let path = materialise(project_root, id)?;
+    set_stage_key(id, index, "effort", effort.map_or("", |e| e.wire_name()))
+}
+
+fn set_stage_key(id: &str, index: usize, key: &str, value: &str) -> Result<Pipeline, String> {
+    edit(id, |doc| {
+        let stage = doc
+            .get_mut("stage")
+            .and_then(|s| s.as_array_of_tables_mut())
+            .and_then(|a| a.get_mut(index))
+            .ok_or_else(|| format!("The {id} line has no stage {}.", index + 1))?;
+        if value.is_empty() {
+            stage.remove(key);
+        } else {
+            stage[key] = toml_edit::value(value);
+        }
+        Ok(())
+    })
+}
+
+fn edit(
+    id: &str,
+    change: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<(), String>,
+) -> Result<Pipeline, String> {
+    let path = materialise(id)?;
     let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let mut doc: toml_edit::DocumentMut = text
         .parse()
         .map_err(|e| format!("{id}.toml is not TOML: {e}"))?;
-    let stage = doc
-        .get_mut("stage")
-        .and_then(|s| s.as_array_of_tables_mut())
-        .and_then(|a| a.get_mut(index))
-        .ok_or_else(|| format!("The {id} line has no stage {}.", index + 1))?;
-    if model.is_empty() {
-        stage.remove("model");
-    } else {
-        stage["model"] = toml_edit::value(model);
-    }
+    change(&mut doc)?;
     write_checked(&path, id, &doc.to_string())
 }
 
@@ -173,7 +173,7 @@ fn write_checked(path: &Path, id: &str, text: &str) -> Result<Pipeline, String> 
         id,
         &file,
         text,
-        LineOrigin::Project(path.display().to_string()),
+        LineOrigin::Profile(path.display().to_string()),
     )
     .map_err(|e| e.to_string())?;
     let dir = path.parent().ok_or("A line file needs a folder.")?;
@@ -230,32 +230,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_station_model_is_written_and_cleared() {
+    fn a_station_model_and_effort_are_written_and_cleared() {
         let dir = tempfile::tempdir().unwrap();
         let _p = crate::profile::testing::Profile::at(&dir.path().join("profile"));
-        let project = dir.path().join("web");
-        let line = set_stage_model(&project, "feature", 1, "copilot/claude-opus-5.5").unwrap();
+        let line = set_stage_model("feature", 1, "copilot/claude-opus-5.5").unwrap();
         assert_eq!(
             line.stages[1].model.as_deref(),
             Some("copilot/claude-opus-5.5")
         );
+        let line = set_stage_effort("feature", 1, Some(ModelEffort::High)).unwrap();
+        assert_eq!(line.stages[1].effort, Some(ModelEffort::High));
+        let found = find("feature").unwrap();
+        assert_eq!(found.stages[1].effort, Some(ModelEffort::High));
         assert_eq!(
-            find(&project, "feature").unwrap().stages[1]
-                .model
-                .as_deref(),
+            found.stages[1].model.as_deref(),
             Some("copilot/claude-opus-5.5")
         );
-        let line = set_stage_model(&project, "feature", 1, "").unwrap();
+        let line = set_stage_model("feature", 1, "").unwrap();
         assert_eq!(line.stages[1].model, None);
-        assert!(set_stage_model(&project, "feature", 99, "x").is_err());
+        let line = set_stage_effort("feature", 1, None).unwrap();
+        assert_eq!(line.stages[1].effort, None);
+        assert!(set_stage_model("feature", 99, "x").is_err());
     }
 
     #[test]
-    fn a_project_line_overrides_the_built_in_and_a_bad_file_is_reported() {
+    fn a_project_file_is_ignored_and_a_bad_profile_file_is_reported() {
         let dir = tempfile::tempdir().unwrap();
-        let _p = crate::profile::testing::Profile::at(&dir.path().join("profile"));
-        let project = dir.path().join("web");
-        let lines = project.join(".factory").join("lines");
+        let profile = dir.path().join("profile");
+        let _p = crate::profile::testing::Profile::at(&profile);
+        let project_lines = dir.path().join("web").join(".factory").join("lines");
+        std::fs::create_dir_all(&project_lines).unwrap();
+        std::fs::write(
+            project_lines.join("bug-fix.toml"),
+            "name = \"Bug fix (project)\"\n[[stage]]\nkind = \"build\"\n",
+        )
+        .unwrap();
+        let lines = profile.join("lines");
         std::fs::create_dir_all(&lines).unwrap();
         std::fs::write(
             lines.join("bug-fix.toml"),
@@ -265,52 +275,43 @@ mod tests {
         .unwrap();
         std::fs::write(lines.join("broken.toml"), "[[stage]]\nkind = \"weld\"\n").unwrap();
 
-        let (found, errors) = for_project(&project);
+        let (found, errors) = all();
         let ours = found.iter().find(|l| l.id == "bug-fix").unwrap();
         assert_eq!(ours.name, "Bug fix (ours)");
-        assert!(matches!(ours.origin, LineOrigin::Project(_)));
+        assert!(matches!(ours.origin, LineOrigin::Profile(_)));
         assert!(found.iter().any(|l| l.id == "change"), "built-ins remain");
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].file, "broken.toml");
-        assert!(find(&project, "broken")
-            .unwrap_err()
-            .contains("broken.toml"));
+        assert!(find("broken").unwrap_err().contains("broken.toml"));
     }
 
     #[test]
-    fn a_setting_copies_the_line_into_the_project_and_keeps_its_comments() {
+    fn a_setting_copies_the_line_into_the_profile_and_keeps_its_comments() {
         let dir = tempfile::tempdir().unwrap();
         let _p = crate::profile::testing::Profile::at(&dir.path().join("profile"));
-        let project = dir.path().join("web");
-        std::fs::create_dir_all(&project).unwrap();
 
-        let line = set_fields(
-            &project,
-            "bug-fix",
-            &[("isolation", "isolated"), ("wip", "2")],
-        )
-        .unwrap();
+        let line = set_fields("bug-fix", &[("isolation", "isolated"), ("wip", "2")]).unwrap();
         assert_eq!(line.isolation, kingdom_core::Isolation::Isolated);
         assert_eq!(line.wip, Some(2));
-        let path = project_file(&project, "bug-fix");
-        assert!(path.exists(), "the built-in was copied into the project");
+        let path = own_file("bug-fix");
+        assert!(path.exists(), "the built-in was copied into the profile");
 
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::write(&path, format!("# ours\n{text}")).unwrap();
-        let line = set_fields(&project, "bug-fix", &[("repair_loops", "3")]).unwrap();
+        let line = set_fields("bug-fix", &[("repair_loops", "3")]).unwrap();
         assert_eq!(line.repair_loops, 3);
-        let line = set_fields(&project, "bug-fix", &[("budget.usd", "2.5"), ("wip", "")]).unwrap();
+        let line = set_fields("bug-fix", &[("budget.usd", "2.5"), ("wip", "")]).unwrap();
         assert_eq!(line.budget.usd, Some(2.5));
         assert_eq!(line.wip, None);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("# ours"), "{text}");
-        assert_eq!(find(&project, "bug-fix").unwrap().repair_loops, 3);
+        assert_eq!(find("bug-fix").unwrap().repair_loops, 3);
 
-        assert!(set_fields(&project, "bug-fix", &[("autonomy", "2")]).is_err());
-        assert!(set_fields(&project, "bug-fix", &[("colour", "red")]).is_err());
-        assert!(write_raw(&project, "bug-fix", "[[stage]]\nkind = \"weld\"\n").is_err());
+        assert!(set_fields("bug-fix", &[("autonomy", "2")]).is_err());
+        assert!(set_fields("bug-fix", &[("colour", "red")]).is_err());
+        assert!(write_raw("bug-fix", "[[stage]]\nkind = \"weld\"\n").is_err());
         assert_eq!(
-            find(&project, "bug-fix").unwrap().repair_loops,
+            find("bug-fix").unwrap().repair_loops,
             3,
             "a bad edit is not written"
         );
